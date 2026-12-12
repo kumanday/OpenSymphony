@@ -452,7 +452,7 @@ server is disabled, the runner falls back to direct local memory reads.
 Read commands use the existing graph. The supervised server holds a graph
 handle throughout its lifetime. A writer checks the instance schema in
 `GraphMeta` and serializes changes in transactions. The generation advances
-with each commit. Project records, their support and code versions have
+with each commit. An administrator can read `graphGeneration` on `/health` with the configured admin bearer token. Worker and unauthenticated probes omit it. Instance readers share up to eight materialized code views, keyed by repository, revision and committed write epoch. Project records, their support and code versions have
 separate identities. The [graph upgrade guide](graph-upgrade.md) describes
 the offline import, verification, activation and review commands.
 

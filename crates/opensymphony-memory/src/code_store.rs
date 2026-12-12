@@ -138,12 +138,11 @@ impl CodeView {
         run_query(c,"MATCH (r:Repository {id:$repo}) SET r.head=$id",vec![("repo",param(&self.repo)),("id",param(&snap))])?;
         Ok(())
     })?;
-        db.1.lock().map_err(graph_error)?.clear();
         Ok(())
     }
 }
 
-type ViewCache = Mutex<BTreeMap<(String, String), Arc<CodeView>>>;
+type ViewCache = Mutex<lru::LruCache<(u64, String, String), Arc<CodeView>>>;
 impl GraphHandle {
     fn repos(&self) -> Result<Vec<String>, MemoryError> {
         self.read(
@@ -155,8 +154,12 @@ impl GraphHandle {
         .collect()
     }
     fn view(&self, repo: &str, rev: &str) -> Result<Arc<CodeView>, MemoryError> {
-        let key = (repo.to_owned(), rev.to_owned());
-        if let Some(v) = self.1.lock().map_err(graph_error)?.get(&key) {
+        let key = (
+            self.0.epoch.load(Ordering::Acquire),
+            repo.to_owned(),
+            rev.to_owned(),
+        );
+        if let Some(v) = self.0.views.lock().map_err(graph_error)?.get(&key) {
             return Ok(v.clone());
         }
         let mut args = vec![("repo", param(repo))];
@@ -185,10 +188,11 @@ impl GraphHandle {
             data.refresh();
         }
         let data = Arc::new(data);
-        self.1
+        self.0
+            .views
             .lock()
             .map_err(graph_error)?
-            .insert(key, data.clone());
+            .put(key, data.clone());
         Ok(data)
     }
 }

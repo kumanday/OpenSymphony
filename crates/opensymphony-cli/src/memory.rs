@@ -3966,8 +3966,28 @@ fn memory_marker_owner_alive(raw: &str) -> bool {
 
 async fn memory_server_health(
     axum::extract::State(state): axum::extract::State<MemoryServerState>,
+    headers: axum::http::HeaderMap,
 ) -> axum::Json<Value> {
     let mut payload = memory_server_health_payload(&state.auth);
+    // A global generation reveals activity outside individual worker grants.
+    if non_empty_str(state.auth.admin_token.as_deref()).is_some()
+        && authorize_memory_request_with_scoped_grant(
+            &headers,
+            &state.auth,
+            MemoryServerAccess::Admin,
+            None,
+        )
+        .is_ok()
+    {
+        let config = state.config.clone();
+        if let Ok(Ok(generation)) = tokio::task::spawn_blocking(move || {
+            crate::opensymphony_memory::memory_generation(&config)
+        })
+        .await
+        {
+            payload["graphGeneration"] = json!(generation);
+        }
+    }
     if let Some(generation) = state.config_generation.as_deref() {
         payload["configGeneration"] = json!(generation);
     }
@@ -13786,7 +13806,8 @@ Public memory concept.
             scope_grants: MemoryScopeGrantRegistry::default(),
         };
 
-        let axum::Json(payload) = memory_server_health(axum::extract::State(state)).await;
+        let axum::Json(payload) =
+            memory_server_health(axum::extract::State(state), axum::http::HeaderMap::new()).await;
         assert_eq!(payload["configGeneration"], "sha256:pinned-generation");
     }
 

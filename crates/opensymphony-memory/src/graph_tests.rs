@@ -262,3 +262,33 @@ fn graph_withdrawal_and_conflict_preserve_independent_owner_data() {
     );
     assert_eq!(remaining[0].title, "Maintenance APP-22");
 }
+
+#[test]
+fn graph_reader_guards_and_generations_survive_rollback_and_reopen() {
+    let tmp = TempDir::new().expect("temp repo");
+    let config = config_for(tmp.path());
+    let writer = open_index(&config).expect("open for writing");
+    let reader = open_existing_index_read_only(&config)
+        .expect("open reader")
+        .expect("instance");
+    assert!(reader.write(|_| Ok(())).is_err());
+    let before = reader.view("repo", "").expect("uncached");
+    assert!(Arc::ptr_eq(
+        &before,
+        &writer.view("repo", "").expect("shared")
+    ));
+    assert!(
+        writer
+            .write::<()>(|_| Err(graph_error("cancelled")))
+            .is_err()
+    );
+    assert_eq!(memory_generation(&config).expect("generation"), 0);
+    writer.write(|_| Ok(())).expect("commit");
+    assert!(!Arc::ptr_eq(
+        &before,
+        &reader.view("repo", "").expect("fresh")
+    ));
+    drop(reader);
+    drop(writer);
+    assert_eq!(memory_generation(&config).expect("reopen"), 1);
+}

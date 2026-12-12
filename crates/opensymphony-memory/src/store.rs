@@ -5,13 +5,15 @@ use std::sync::{Arc, Weak};
 struct GraphStore {
     db: Database,
     writer: Mutex<()>,
+    views: ViewCache,
+    epoch: AtomicU64,
     read_only: bool,
 }
 type Session<'a> = lbug::Connection<'a>;
 type Bindings<'a> = Vec<(&'a str, Param)>;
 type GraphRows = Vec<Vec<Param>>;
 #[derive(Clone)]
-pub struct GraphHandle(Arc<GraphStore>, Arc<ViewCache>);
+pub struct GraphHandle(Arc<GraphStore>, bool);
 type Connection = GraphHandle;
 static GRAPHS: OnceLock<Mutex<BTreeMap<PathBuf, Weak<GraphStore>>>> = OnceLock::new();
 const GRAPH_SCHEMA: &str = include_str!("schema.cypher");
@@ -71,11 +73,13 @@ impl GraphHandle {
         &self,
         f: impl FnOnce(&Session<'_>) -> Result<T, MemoryError>,
     ) -> Result<T, MemoryError> {
-        if self.0.read_only {
+        if self.1 || self.0.read_only {
             return Err(graph_error("database is read-only"));
         }
         let _guard = self.0.writer.lock().map_err(graph_error)?;
-        transaction(&self.session()?, f)
+        let value = transaction(&self.session()?, f)?;
+        self.0.epoch.fetch_add(1, Ordering::Release);
+        Ok(value)
     }
 }
 pub fn open_memory_graph(config: &MemoryConfig) -> Result<GraphHandle, MemoryError> {
@@ -122,7 +126,7 @@ fn open_graph(path: &Path, read_only: bool) -> Result<GraphHandle, MemoryError> 
         if !read_only && store.read_only {
             return Err(graph_error("read-only owner is active"));
         }
-        return Ok(GraphHandle(store, Default::default()));
+        return Ok(GraphHandle(store, read_only));
     }
     let settings = SystemConfig::default()
         .read_only(read_only)
@@ -130,9 +134,13 @@ fn open_graph(path: &Path, read_only: bool) -> Result<GraphHandle, MemoryError> 
         .max_num_threads(2)
         .enable_multi_writes(false)
         .throw_on_wal_replay_failure(true);
+    let initialized = path.metadata().is_ok_and(|m| m.len() > 0);
     let db = Database::new(&path, settings).map_err(graph_error)?;
     {
         let c = Session::new(&db).map_err(graph_error)?;
+        if initialized {
+            check_graph_schema(&c)?;
+        }
         if !read_only {
             for ddl in GRAPH_SCHEMA
                 .split(';')
@@ -142,22 +150,21 @@ fn open_graph(path: &Path, read_only: bool) -> Result<GraphHandle, MemoryError> 
                 statement(&c, ddl)?;
             }
         }
-        let row = run_query(
-            &c,
-            "MATCH (m:GraphMeta {id:'instance'}) RETURN m.schemaVersion",
-            vec![],
-        )?;
-        if !matches!(row.first().and_then(|r| r.first()), Some(Param::Int64(1))) {
-            return Err(graph_error("unsupported graph schema"));
+        if !initialized {
+            check_graph_schema(&c)?;
         }
     }
     let store = Arc::new(GraphStore {
         db,
         writer: Mutex::new(()),
+        views: Mutex::new(lru::LruCache::new(
+            std::num::NonZeroUsize::new(8).expect("positive view capacity"),
+        )),
+        epoch: AtomicU64::new(0),
         read_only,
     });
     registry.insert(path, Arc::downgrade(&store));
-    Ok(GraphHandle(store, Default::default()))
+    Ok(GraphHandle(store, read_only))
 }
 fn keyed_id(parts: &[&str]) -> String {
     sha256_bytes_hex(&serde_json::to_vec(parts).expect("string tuple"))
@@ -208,4 +215,30 @@ pub(crate) fn inspect_symbols(config: &MemoryConfig, revision: &str) -> Vec<Code
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+fn check_graph_schema(c: &Session<'_>) -> Result<(), MemoryError> {
+    let row = run_query(
+        c,
+        "MATCH (m:GraphMeta {id:'instance'}) RETURN m.schemaVersion",
+        vec![],
+    )?;
+    if !matches!(row.first().and_then(|r| r.first()), Some(Param::Int64(1))) {
+        return Err(graph_error("unsupported graph schema"));
+    }
+    Ok(())
+}
+
+pub fn memory_generation(config: &MemoryConfig) -> Result<u64, MemoryError> {
+    let Some(db) = open_existing_index_read_only(config)? else {
+        return Ok(0);
+    };
+    let rows = db.read(
+        "MATCH (m:GraphMeta {id:'instance'}) RETURN m.generation",
+        vec![],
+    )?;
+    match rows.first().and_then(|r| r.first()) {
+        Some(Param::Int64(v)) => u64::try_from(*v).map_err(graph_error),
+        _ => Err(graph_error("missing graph generation")),
+    }
 }
