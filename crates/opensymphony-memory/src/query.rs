@@ -267,10 +267,18 @@ pub fn search_with_scope(
             indexed.body
         )
         .to_ascii_lowercase();
-        let score = terms
+        let matches = terms
             .iter()
             .filter(|term| haystack.contains(term.as_str()))
             .count();
+        // Break bag-of-words ties with phrase evidence. Two unrelated
+        // clauses mentioning both terms should not outrank the exact subject.
+        let score = 2 * matches
+            + usize::from(
+                matches > 0
+                    && terms.len() > 1
+                    && haystack.contains(&query.trim().to_ascii_lowercase()),
+            );
         if score > 0 {
             scored.push((
                 score,

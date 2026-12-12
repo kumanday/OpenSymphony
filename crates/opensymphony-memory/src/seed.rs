@@ -810,12 +810,47 @@ fn local_findings(excerpt: &SourceExcerpt) -> Vec<Lesson> {
             } else {
                 return None;
             };
+            // Keep the source clause for every derived field. A changed test
+            // is a concrete place to check the claim, never a passing result.
+            let (applies, finding) = if (finding.starts_with("When ") || finding.starts_with("If "))
+                && let Some((condition, action)) = finding.split_once(", ")
+                && condition.len() >= 10
+                && action.len() >= 12
+            {
+                (condition.split_once(' ').map(|(_, s)| s), action)
+            } else {
+                (None, finding)
+            };
+            let (finding, why) = [" because ", " so that ", " to prevent ", " to avoid "]
+                .into_iter()
+                .filter_map(|cue| finding.find(cue).map(|at| (at, cue)))
+                .min_by_key(|(at, _)| *at)
+                .filter(|(at, _)| *at >= 12 && finding.len() - *at >= 12)
+                .map_or((finding, None), |(at, _)| {
+                    (&finding[..at], Some(finding[at + 1..].into()))
+                });
+            let check = excerpt
+                .context
+                .changed_tests
+                .iter()
+                .find(|path| {
+                    path.len() < 240
+                        && !path.starts_with('/')
+                        && !path.contains("..")
+                        && !sensitive_evidence(path)
+                })
+                .map_or_else(
+                    || "Verify against the current revision and its tests".to_string(),
+                    |path| format!("Inspect {path} on the target revision before relying on this"),
+                );
             let item = Lesson {
                 kind,
-                applies_when: format!("revisiting {}", excerpt.locator),
+                applies_when: applies
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("revisiting {}", excerpt.locator)),
                 finding: finding.into(),
-                why: None,
-                next_check: "Verify against the current revision and its tests".into(),
+                why,
+                next_check: check,
                 quote: line.into(),
             };
             validate_lesson(&item, excerpt).ok().map(|()| item)

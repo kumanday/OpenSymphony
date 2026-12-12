@@ -600,3 +600,230 @@ fn graph_dispatch_and_test_evidence_respect_observation_cutoff() {
     assert!(related("github:team/app").to_string().contains("test_file"));
     assert_eq!(related("github:team/other")["items"], seed_json!([]));
 }
+
+// Fixed, synthetic PR-only corpus. Consumers, search questions and expected
+// action fragments never enter the source. Each case owns a distinct chain.
+#[test]
+fn graph_private_transfer_corpus() {
+    let constraints = [
+        (
+            "When the socket reconnects, reconcile the backlog because notifications can be lost.",
+            "reconcile the backlog",
+        ),
+        (
+            "When a runtime is detached, check its session before retrying to prevent duplicate turns.",
+            "check its session",
+        ),
+        (
+            "If the repository changes, invalidate cached paths because checkout identity matters.",
+            "invalidate cached paths",
+        ),
+        (
+            "When a capture is pending, retry the read before editing to avoid missing constraints.",
+            "retry the read",
+        ),
+        (
+            "If a file is oversized, report missing coverage because empty output can mislead.",
+            "report missing coverage",
+        ),
+        (
+            "When operator input arrives, preserve the event order to prevent stale approvals.",
+            "preserve the event order",
+        ),
+        (
+            "When retry capacity is full, defer dispatch because the scheduler owns capacity.",
+            "defer dispatch",
+        ),
+        (
+            "If parsing fails, retain fallback diagnostics because the AST may be incomplete.",
+            "retain fallback diagnostics",
+        ),
+        (
+            "When a run resumes, send only changes to avoid repeating the initial prompt.",
+            "send only changes",
+        ),
+        (
+            "When restoring a backup, verify its digest to prevent partial activation.",
+            "verify its digest",
+        ),
+        (
+            "If the root disappears, partition the remaining records so that orphans remain reachable.",
+            "partition the remaining records",
+        ),
+        (
+            "When the reviewer disputes advice, withhold the assertion to prevent misleading successors.",
+            "withhold the assertion",
+        ),
+        (
+            "When a source is revoked, drop its evidence because grants have changed.",
+            "drop its evidence",
+        ),
+        (
+            "If a provider times out, retain the reservation because billing is unknown.",
+            "retain the reservation",
+        ),
+        (
+            "When opening a symbol, qualify the repository to prevent sibling collisions.",
+            "qualify the repository",
+        ),
+        (
+            "If an import is interrupted, reopen its staging file to avoid overwriting live data.",
+            "reopen its staging file",
+        ),
+        (
+            "When changing profiles, discard late responses to prevent cross-project disclosure.",
+            "discard late responses",
+        ),
+        (
+            "When reviewing validation, inspect the exact revision because test names prove no outcome.",
+            "inspect the exact revision",
+        ),
+        (
+            "When a conversation starts, wait for readiness because an early event can be missed.",
+            "wait for readiness",
+        ),
+        (
+            "If an attachment is inaccessible, preserve the stored PR to avoid losing recovery evidence.",
+            "preserve the stored PR",
+        ),
+    ];
+    let architecture = [
+        (
+            "Use a single scheduler writer because two owners can race.",
+            "scheduler writer",
+            "two owners",
+        ),
+        (
+            "Retain unknown payloads because wire schemas evolve.",
+            "unknown payloads",
+            "schemas evolve",
+        ),
+        (
+            "Keep source grants local because worker credentials are scoped.",
+            "source grants",
+            "credentials",
+        ),
+        (
+            "Separate issue capsules from guidance because suggestions need review.",
+            "capsules guidance",
+            "need review",
+        ),
+        (
+            "Store immutable membership because snapshots share files.",
+            "immutable membership",
+            "share files",
+        ),
+        (
+            "Preserve reference hints because unresolved calls lack a trustworthy target.",
+            "reference hints",
+            "unresolved calls",
+        ),
+        (
+            "Cache views by generation because mutable results become stale.",
+            "views generation",
+            "mutable results",
+        ),
+        (
+            "Prefer an HTML overlay when native painting fails because keyboard support must survive.",
+            "overlay painting",
+            "keyboard support",
+        ),
+        (
+            "Treat observed timestamps separately because merge dates can predate discovery.",
+            "observed timestamps",
+            "predate discovery",
+        ),
+        (
+            "Scope file versions by repository because identical paths can have different owners.",
+            "file versions",
+            "different owners",
+        ),
+    ];
+    let tmp = TempDir::new().expect("root");
+    let cfg = config_for(tmp.path());
+    let db = open_index(&cfg).expect("store");
+    let mut proposals = Vec::new();
+    let started = std::time::Instant::now();
+    for (i, text) in constraints
+        .iter()
+        .map(|c| c.0)
+        .chain(architecture.iter().map(|c| c.0))
+        .enumerate()
+    {
+        let item = archived_capture(&format!("CASE-{i}"));
+        let mut consumer = archived_capture(&format!("NEXT-{i}"));
+        consumer.blocked_by.push(item.issue.issue_key.clone());
+        let capture = keyed_id(&["source", &item.issue.concept_id, &item.issue.source_hash]);
+        let excerpt = SourceExcerpt {
+            locator: format!("https://github.com/team/app/pull/{}", 1000 + i),
+            revision: format!("{i:040x}"),
+            origin: "fixture".into(),
+            context: ReviewContext {
+                changed_tests: vec![format!("tests/contract_{i}.rs")],
+                ..Default::default()
+            },
+            text: format!("Maintenance\nFile list\n{text}\nNo check reported."),
+        };
+        let notes = local_findings(&excerpt);
+        assert_eq!(notes.len(), 1, "case {i}");
+        let id = db
+            .write(|c| {
+                item.insert(c, "source", "github:team/app")?;
+                consumer.insert(c, "source", "github:team/app")?;
+                record_lesson(c, &capture, &excerpt, &notes[0])
+            })
+            .expect("stage");
+        proposals.push(id);
+    }
+    let context = |i| {
+        context_for_issue(&cfg, &SourceFile::default(), &format!("NEXT-{i}"), 3).expect("context")
+    };
+    for (i, (_, expected)) in constraints.iter().enumerate() {
+        assert!(!context(i).contains(expected), "unreviewed guidance leaked");
+    }
+    for id in proposals {
+        review_guidance(&cfg, "accept", Some(&id), None).expect("fixture review");
+    }
+    for (i, (_, expected)) in constraints.iter().enumerate() {
+        let result = context(i);
+        let note = result
+            .split_once("Reviewed guidance\n")
+            .expect("reviewed")
+            .1
+            .lines()
+            .next()
+            .expect("first");
+        assert!(
+            note.contains(expected)
+                && note.contains(&format!("contract_{i}.rs"))
+                && note.len() < 800,
+            "dependency {i}"
+        );
+        assert!(!note.contains("passed"));
+    }
+    for (i, (_, question, expected)) in architecture.iter().enumerate() {
+        let hits = search(&cfg, question, 3).expect("search");
+        let answer = brief(&cfg, &hits.first().expect("top").issue_key).expect("brief");
+        assert!(
+            answer.contains(expected) && answer.contains(&format!("pull/{}", 1020 + i)),
+            "question {i}"
+        );
+    }
+    assert!(
+        search_with_scope(
+            &cfg,
+            "scheduler writer",
+            3,
+            &MemoryScopeFilter {
+                max_visibility: Some(MemoryVisibility::Public),
+                ..Default::default()
+            }
+        )
+        .expect("public")
+        .is_empty()
+    );
+    eprintln!(
+        "Synthetic dependency 20/20, architecture 10/10, elapsed {:?}",
+        started.elapsed()
+    );
+}
