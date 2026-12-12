@@ -13807,7 +13807,8 @@ Public memory concept.
         };
 
         let axum::Json(payload) =
-            memory_server_health(axum::extract::State(state), axum::http::HeaderMap::new()).await;
+            memory_server_health(axum::extract::State(state), HeaderMap::new()).await;
+        assert!(payload.get("graphGeneration").is_none());
         assert_eq!(payload["configGeneration"], "sha256:pinned-generation");
     }
 
