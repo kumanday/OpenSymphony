@@ -189,7 +189,9 @@ or graph algorithms beyond these deterministic DTO metrics.
 The default visibility posture is private memory with optional public docs.
 Private capsules may include Linear comments, review context, and source
 snapshots, while public docs should contain public source refs such as issue
-identifiers, PR URLs, and commit SHAs. Public docs must not link directly to
+identifiers, PR URLs, and commit SHAs. Managed public topics use the issue
+identifier and leading PR number for private work. They omit the capsule
+title, body, handoff, advice and feedback. Public docs must not link directly to
 private capsule paths. Public memory is supported only by explicit
 configuration, and generated indexes such as LadybugDB should remain local unless a
 project deliberately publishes them.

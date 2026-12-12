@@ -146,7 +146,10 @@ fn memory_reindex_from_okf_preserves_query_commands() {
     assert_success(&sync_docs, "sync-docs after OKF reindex");
     let synced_docs =
         fs::read_to_string(repo.path().join("docs/openhands-runtime.md")).expect("synced docs");
-    assert!(synced_docs.contains("OKF catalog rebuild"));
+    assert!(synced_docs.contains("COE-123"));
+    assert!(synced_docs.contains("Private work item"));
+    assert!(!synced_docs.contains("OKF catalog rebuild"));
+    assert!(!synced_docs.contains("Rebuild catalog rows"));
     assert!(!synced_docs.contains(".opensymphony/memory/issues"));
 
     let help = run(repo.path(), ["memory", "reindex", "--help"]);
