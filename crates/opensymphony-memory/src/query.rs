@@ -241,6 +241,16 @@ pub fn search_with_scope(
     limit: usize,
     scope: &MemoryScopeFilter,
 ) -> Result<Vec<SearchResult>, MemoryError> {
+    search_under(config, query, limit, scope, scope)
+}
+
+fn search_under(
+    config: &MemoryConfig,
+    query: &str,
+    limit: usize,
+    scope: &MemoryScopeFilter,
+    grant: &MemoryScopeFilter,
+) -> Result<Vec<SearchResult>, MemoryError> {
     let terms = normalize_query_terms(query);
     if terms.is_empty() {
         return Err(MemoryError::InvalidInput(
@@ -249,10 +259,11 @@ pub fn search_with_scope(
     }
 
     let mut scored = Vec::new();
-    let issues = scoped_issues(config, None, scope)?;
-    let reviewed = guidance(
+    let scopes = [scope, grant];
+    let issues = scoped_issues_under(config, None, &scopes)?;
+    let reviewed = guidance_under(
         config,
-        scope,
+        &scopes,
         &issues.iter().map(|i| i.issue_key.clone()).collect(),
     )?;
     for mut indexed in issues {
@@ -423,6 +434,16 @@ pub fn related_by_paths_with_scope(
     limit: usize,
     scope: &MemoryScopeFilter,
 ) -> Result<Vec<SearchResult>, MemoryError> {
+    related_by_paths_under(config, paths, limit, scope, scope)
+}
+
+fn related_by_paths_under(
+    config: &MemoryConfig,
+    paths: &[PathBuf],
+    limit: usize,
+    scope: &MemoryScopeFilter,
+    grant: &MemoryScopeFilter,
+) -> Result<Vec<SearchResult>, MemoryError> {
     let mut direct = Vec::new();
     let mut seen = BTreeSet::new();
     if let Some(db) = open_existing_index_read_only(config)? {
@@ -438,7 +459,7 @@ pub fn related_by_paths_with_scope(
             for row in db.read("MATCH (c:Capture)-[:TOUCHED]->(p:CodePath {path:$path}) WHERE c.active RETURN c.payload ORDER BY c.observed DESC,c.workKey",vec![("path",param(path))])?{
                 let record:StoredCapture=serde_json::from_str(string_col(&row[0])?)?;
                 let issue=record.issue;
-                if !indexed_issue_matches_scope(config,&issue,scope)||!seen.insert(issue.issue_key.clone()){continue}
+                if !indexed_issue_matches_scope(config,&issue,scope)||!indexed_issue_matches_scope(config,&issue,grant)||!seen.insert(issue.issue_key.clone()){continue}
                 direct.push(SearchResult{issue_key:issue.issue_key.clone(),title:issue.title.clone(),capsule_path:display_capsule_path(config,&issue,scope).into(),areas:issue.areas_for_scope(config,scope),snippet:format!("Changed {path}")});
                 if direct.len()>=limit.max(1){return Ok(direct)}
             }
@@ -452,7 +473,7 @@ pub fn related_by_paths_with_scope(
         })
         .filter_map(|v| normalize_optional(&v))
         .collect::<Vec<_>>();
-    let fallback = search_with_scope(config, &terms.join(" "), limit, scope)?;
+    let fallback = search_under(config, &terms.join(" "), limit, scope, grant)?;
     direct.extend(
         fallback
             .into_iter()
@@ -679,10 +700,10 @@ pub fn context_for_issue_with_options_and_scope(
 ) -> Result<String, MemoryError> {
     let issue_key = normalize_issue_key(&options.issue);
     let max_total = options.limit.clamp(1, 20);
-    let indexed_issues = scoped_issues(config, None, scope)?
-        .into_iter()
-        .filter(|issue| indexed_issue_matches_scope(config, issue, scope))
-        .collect::<Vec<_>>();
+    // Match both boundaries on the same owner before merging shared
+    // work-item keys. This also applies to path hints and claim evidence.
+    let scopes = [&options.scope, scope];
+    let indexed_issues = scoped_issues_under(config, None, &scopes)?;
     let indexed_by_key = indexed_issues
         .iter()
         .map(|issue| (issue.issue_key.clone(), issue))
@@ -808,11 +829,12 @@ pub fn context_for_issue_with_options_and_scope(
     }
 
     if !options.paths.is_empty() {
-        for result in related_by_paths_with_scope(
+        for result in related_by_paths_under(
             config,
             &options.paths,
             ContextBucket::PathMatches.cap(),
             &options.scope,
+            scope,
         )? {
             add_context_candidate(
                 &mut candidates,
@@ -862,9 +884,9 @@ pub fn context_for_issue_with_options_and_scope(
         }
     }
 
-    let reviewed = guidance(
+    let reviewed = guidance_under(
         config,
-        scope,
+        &scopes,
         &selected.iter().map(|b| b.issue_key.clone()).collect(),
     )?;
     // Reserve at most 800 UTF-8 bytes for extra guidance. This is also a

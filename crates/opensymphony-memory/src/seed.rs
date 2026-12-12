@@ -472,8 +472,20 @@ fn guidance(
     scope: &MemoryScopeFilter,
     keys: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Vec<String>>, MemoryError> {
+    guidance_under(config, &[scope], keys)
+}
+
+fn guidance_under(
+    config: &MemoryConfig,
+    scopes: &[&MemoryScopeFilter],
+    keys: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Vec<String>>, MemoryError> {
     let mut result = BTreeMap::<String, Vec<String>>::new();
-    if keys.is_empty() || scope.max_visibility == Some(MemoryVisibility::Public) {
+    if keys.is_empty()
+        || scopes
+            .iter()
+            .any(|scope| scope.max_visibility == Some(MemoryVisibility::Public))
+    {
         return Ok(result);
     }
     let Some(db) = open_existing_index_read_only(config)? else {
@@ -491,7 +503,9 @@ fn guidance(
             continue;
         }
         let capture: StoredCapture = serde_json::from_str(string_col(&row[4])?)?;
-        if !indexed_issue_matches_scope(config, &capture.issue, scope)
+        if !scopes
+            .iter()
+            .all(|scope| indexed_issue_matches_scope(config, &capture.issue, scope))
             || capture.issue.freshness != MemoryFreshness::Current
         {
             continue;

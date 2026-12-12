@@ -234,8 +234,20 @@ fn scoped_issues(
     key: Option<&str>,
     scope: &MemoryScopeFilter,
 ) -> Result<Vec<IndexedIssue>, MemoryError> {
+    scoped_issues_under(config, key, &[scope])
+}
+
+fn scoped_issues_under(
+    config: &MemoryConfig,
+    key: Option<&str>,
+    scopes: &[&MemoryScopeFilter],
+) -> Result<Vec<IndexedIssue>, MemoryError> {
     let mut records = load_captures(config, key)?;
-    records.retain(|r| indexed_issue_matches_scope(config, &r.issue, scope));
+    records.retain(|r| {
+        scopes
+            .iter()
+            .all(|scope| indexed_issue_matches_scope(config, &r.issue, scope))
+    });
     Ok(project_captures(records))
 }
 #[cfg(test)]

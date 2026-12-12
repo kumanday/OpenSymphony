@@ -1334,3 +1334,66 @@ fn okf_completion_does_not_backdate_observation() {
             .any(|v| v.issue.captured_at.parse::<DateTime<Utc>>().expect("time") >= before)
     );
 }
+
+#[test]
+fn context_intersects_grant_and_request_on_each_claim_and_path() {
+    let root = TempDir::new().expect("root");
+    let cfg = config_for(root.path());
+    let db = open_index(&cfg).expect("graph");
+    let mut options = MemoryContextOptions::for_issue("APP-2", 4);
+    options.explicit_includes.push("APP-1".into());
+    options.scope.repo = Some("github:team/one".into());
+    let render = |opts: &MemoryContextOptions, grant: &MemoryScopeFilter| {
+        context_for_issue_with_options_and_scope(&cfg, &SourceFile::default(), opts, grant)
+            .expect("context")
+    };
+    let mut first = None;
+    for name in ["one", "two"] {
+        let repo = format!("github:team/{name}");
+        let mut source = archived_capture("APP-1");
+        source.issue.scope_refs.push(KnowledgeScope {
+            kind: KnowledgeScopeKind::Repository,
+            id: repo.clone(),
+            label: None,
+        });
+        source.issue.changed_files = vec![format!("exclusive-{name}.rs").into()];
+        let id = keyed_id(&[&repo, &source.issue.concept_id, &source.issue.source_hash]);
+        let excerpt = SourceExcerpt {
+            locator: format!("https://github.com/team/{name}/pull/27"),
+            revision: "fixture".into(),
+            origin: "test".into(),
+            context: Default::default(),
+            text: format!("Warning: This private constraint belongs to repository {name}"),
+        };
+        let note = local_findings(&excerpt).pop().expect("note");
+        let revision = db
+            .write(|c| {
+                source.insert(c, &repo, &repo)?;
+                record_lesson(c, &id, &excerpt, &note)
+            })
+            .expect("insert");
+        review_guidance(&cfg, "accept", Some(&revision), None).expect("accept");
+        let result = render(&options, &MemoryScopeFilter::default());
+        assert!(result.contains("repository one"));
+        assert!(!result.contains("repository two"));
+        if let Some(before) = &first {
+            assert_eq!(before, &result)
+        }
+        first = Some(result);
+    }
+    let grant = MemoryScopeFilter {
+        authorized_repositories: Some(BTreeSet::from(["github:team/one".into()])),
+        ..Default::default()
+    };
+    options.scope.repo = Some("github:team/two".into());
+    assert!(!render(&options, &grant).contains("private constraint"));
+    options.scope = MemoryScopeFilter {
+        max_visibility: Some(MemoryVisibility::Public),
+        ..Default::default()
+    };
+    assert!(!render(&options, &MemoryScopeFilter::default()).contains("Reviewed guidance"));
+    options.scope = MemoryScopeFilter::default();
+    options.explicit_includes.clear();
+    options.paths = vec!["exclusive-two.rs".into()];
+    assert!(!render(&options, &grant).contains("APP-1"));
+}
