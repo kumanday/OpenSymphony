@@ -360,17 +360,7 @@ pub fn code_graph_context(
         }
         let diagnostics = if let Some(overlay) = overlay {
             if is_live_overlay_path(Some(overlay), &symbol.path) {
-                overlay
-                    .diagnostics
-                    .get(&symbol.path)
-                    .into_iter()
-                    .flatten()
-                    .filter(|diagnostic| {
-                        diagnostic.span.start_line <= symbol.end_line
-                            && diagnostic.span.end_line >= symbol.start_line
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>()
+                diagnostics_in_span(&overlay.diagnostics, symbol)
             } else if let Some(connection) = connection.as_ref() {
                 query_symbol_diagnostics(connection, config, symbol, false)?
             } else {
@@ -2084,7 +2074,6 @@ fn render_workspace_graph_snapshot(
     overlay: CodeWorkspaceOverlay,
 ) -> Result<CodeGraphSnapshot, CodeGraphProjectionError> {
     let connection = open_existing_index_read_only(config)?;
-    let diagnostics_ready = connection.is_some();
     let mode = options.mode;
     let mut paths = BTreeSet::new();
     let mut selected_keys = BTreeSet::new();
@@ -2248,15 +2237,17 @@ fn render_workspace_graph_snapshot(
         let Some(symbol) = symbol else {
             continue;
         };
-        let mut node = if diagnostics_ready {
-            symbol_node(
-                connection
-                    .as_ref()
-                    .expect("diagnostics require an index connection"),
-                config,
-                symbol,
-                options.include_stale,
-            )?
+        let mut node = if !tombstoned_file && is_live_overlay_path(Some(&overlay), &symbol.path) {
+            let diagnostics = diagnostics_in_span(&overlay.diagnostics, symbol);
+            let mut node = workspace_symbol_node(symbol);
+            node.diagnostic_count = diagnostics.len();
+            node.diagnostic_severity = diagnostics
+                .iter()
+                .max_by_key(|d| diagnostic_severity_rank(&d.severity))
+                .map(|d| d.severity.clone());
+            node
+        } else if let Some(connection) = connection.as_ref() {
+            symbol_node(connection, config, symbol, options.include_stale)?
         } else {
             workspace_symbol_node(symbol)
         };
@@ -5979,6 +5970,41 @@ mod code_graph_tests {
                 .len(),
             1
         );
+        // The worker retains a current symbol from its selected base when
+        // the index moves forward or reanalyzes the same commit.
+        let saved = connection
+            .view("diagnostic-repo", "diagnostic-snapshot")
+            .expect("base");
+        drop(connection);
+        let db = open_index(&config).expect("write");
+        for (day, rev) in [(1, "new-head"), (2, "diagnostic-snapshot")] {
+            let mut files = saved.files.clone();
+            let file = files.get_mut("src/diagnostics.rs").expect("file");
+            let doc = file.document.as_mut().expect("analyzed");
+            doc.diagnostics[0].message = "later diagnostic".into();
+            doc.parser_version = "newer".into();
+            file.metadata.parser_version = "newer".into();
+            let mut changed = super::CodeView {
+                files,
+                repo: "diagnostic-repo".into(),
+                revision: rev.into(),
+                fingerprint: "newer".into(),
+                observed: format!("2099-01-0{day}T00:00:00Z"),
+                ..Default::default()
+            };
+            changed.refresh();
+            changed.persist(&db).expect("advance");
+            let diagnostics = query_symbol_diagnostics(&db, &config, &reused_symbol, false)
+                .expect("worker diagnostics");
+            assert_eq!(diagnostics[0].message, "first only");
+            let current = db.view("diagnostic-repo", "").expect("head");
+            let now = &current.symbols[&reused_symbol.symbol_key];
+            assert_eq!(
+                query_symbol_diagnostics(&db, &config, now, false).expect("head diagnostics")[0]
+                    .message,
+                "later diagnostic"
+            );
+        }
     }
 
     #[test]

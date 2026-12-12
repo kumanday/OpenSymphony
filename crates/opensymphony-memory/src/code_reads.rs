@@ -453,9 +453,16 @@ fn query_symbol_diagnostics(
     symbol: &CodeSymbolRecord,
     _include_stale: bool,
 ) -> Result<Vec<CodeDiagnostic>, MemoryError> {
-    Ok(connection
-        .symbol_view(symbol)?
-        .diagnostics
+    Ok(diagnostics_in_span(
+        &connection.symbol_view(symbol)?.diagnostics,
+        symbol,
+    ))
+}
+fn diagnostics_in_span(
+    diagnostics: &BTreeMap<String, Vec<CodeDiagnostic>>,
+    symbol: &CodeSymbolRecord,
+) -> Vec<CodeDiagnostic> {
+    diagnostics
         .get(&symbol.path)
         .into_iter()
         .flatten()
@@ -464,7 +471,7 @@ fn query_symbol_diagnostics(
                 && (d.span.end_line, d.span.end_col) >= (symbol.start_line, symbol.start_col)
         })
         .cloned()
-        .collect())
+        .collect()
 }
 fn code_revision_indexed(
     connection: &Connection,
@@ -578,14 +585,39 @@ fn query_edges_for_symbol_key_with_stale(
 }
 impl GraphHandle {
     fn symbol_view(&self, symbol: &CodeSymbolRecord) -> Result<Arc<CodeView>, MemoryError> {
-        self.view(
-            &symbol.repo_id,
-            if symbol.freshness == "stale" {
-                symbol.commit_sha.as_deref().unwrap_or("")
-            } else {
-                ""
-            },
-        )
+        // Freshness describes the selected context, not the repository
+        // head. A worker on an earlier base still has current symbols.
+        let repo = &symbol.repo_id;
+        let revision = symbol.commit_sha.as_deref().unwrap_or("");
+        let matches = |view: &CodeView| {
+            view.observed == symbol.indexed_at
+                && view
+                    .symbols
+                    .get(&symbol.symbol_key)
+                    .is_some_and(|candidate| candidate.symbol_id == symbol.symbol_id)
+        };
+        let head = self.view(repo, "")?;
+        if matches(&head) {
+            return Ok(head);
+        }
+        if !revision.is_empty() {
+            let base = self.view(repo, revision)?;
+            if matches(&base) {
+                return Ok(base);
+            }
+        }
+        // A second configuration of the same commit can have different
+        // diagnostics. Recover the exact file by immutable symbol identity.
+        let rows=self.read("MATCH (:Repository {id:$repo})-[:HAS_SNAPSHOT]->(s:Snapshot)-[:INCLUDES]->(f:FileVersion)
+            WHERE s.revision=$rev AND s.observed=$at AND f.path=$path RETURN DISTINCT s.id",
+            vec![("repo",param(repo)),("rev",param(revision)),("at",param(&symbol.indexed_at)),("path",param(&symbol.path))])?;
+        for row in rows {
+            let view = self.snapshot_by_id(repo, string_col(&row[0])?)?;
+            if matches(&view) {
+                return Ok(view);
+            }
+        }
+        Err(graph_error("selected symbol snapshot unavailable"))
     }
     fn versions(
         &self,
