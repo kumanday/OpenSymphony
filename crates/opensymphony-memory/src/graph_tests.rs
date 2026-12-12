@@ -850,3 +850,21 @@ fn graph_private_transfer_corpus() {
         started.elapsed()
     );
 }
+
+#[test]
+fn repeated_capture_preserves_observed_history() {
+    let tmp = TempDir::new().expect("temp");
+    let cfg = config_for(tmp.path());
+    let db = open_index(&cfg).expect("graph");
+    let mut source = archived_capture("REPLAY-1");
+    for date in ["2026-03-01T00:00:00Z", "2026-05-01T00:00:00Z"] {
+        source.issue.captured_at = date.into();
+        db.write(|c| source.insert(c, "team", "github:team/app"))
+            .expect("insert");
+    }
+    let at = "2026-04-01T00:00:00Z".parse().expect("date");
+    let events = graph_history(&cfg, "REPLAY-1", at).expect("history");
+    assert_eq!(events[0]["observed"], "2026-03-01T00:00:00Z");
+    assert_eq!(events[0]["kind"], "capture");
+    assert_eq!(events.as_array().expect("history").len(), 2);
+}

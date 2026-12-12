@@ -37,8 +37,8 @@ impl StoredCapture {
         )?;
         run_query(c,"MERGE (s:Source {id:$owner}) ON CREATE SET s.repository=$repo
             MERGE (w:WorkItem {id:$key})
-            MERGE (v:Capture {id:$id}) ON CREATE SET v.archived=false
-            SET v.owner=$owner, v.workKey=$key, v.concept=$concept, v.digest=$digest, v.observed=$observed, v.payload=$payload, v.active=true
+            MERGE (v:Capture {id:$id}) ON CREATE SET v.archived=false, v.observed=$observed
+            SET v.owner=$owner, v.workKey=$key, v.concept=$concept, v.digest=$digest, v.payload=$payload, v.active=true
             MERGE (s)-[:OWNS]->(v) MERGE (w)-[:HAS_CAPTURE]->(v)",
             vec![("owner",param(owner)),("repo",param(repo)),("key",param(key)),("id",param(&id)),
             ("concept",param(&issue.concept_id)),("digest",param(&issue.source_hash)),("observed",param(&issue.captured_at)),
