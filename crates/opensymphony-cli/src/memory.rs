@@ -168,7 +168,7 @@ enum MemoryCommand {
     },
     #[command(about = "Inspect, accept, reject or retire recovered lessons on the local instance")]
     Review {
-        #[arg(value_parser=["list","accept","reject","retire","resolve","dispute","renew"])]
+        #[arg(value_parser=["list","accept","reject","retire","resolve","dispute","renew","useful","outdated"])]
         action: String,
         revision: Option<String>,
         #[arg(long)]

@@ -418,7 +418,13 @@ fn graph_claim_replacement_retains_history_and_withholds_expired_guidance() {
     let root = TempDir::new().expect("repo");
     let cfg = config_for(root.path());
     let db = open_index(&cfg).expect("graph");
-    let source = archived_capture("ISS-4");
+    let mut source = archived_capture("ISS-4");
+    source.issue.areas.push("openhands-runtime".into());
+    let mut sibling = archived_capture("ISS-5");
+    sibling.issue.areas.push("openhands-runtime".into());
+    sibling.issue.title = "Sibling entry".into();
+    db.write(|c| sibling.insert(c, "team", "github:team/app"))
+        .expect("insert");
     db.write(|c| source.insert(c, "team", "github:team/app"))
         .expect("insert");
     let capture = keyed_id(&["team", &source.issue.concept_id, &source.issue.source_hash]);
@@ -444,7 +450,15 @@ fn graph_claim_replacement_retains_history_and_withholds_expired_guidance() {
     let a = make("Emit the diagnostic before fallback.");
     let b = make("Preserve the complete diagnostic in the fallback.");
     review_guidance(&cfg, "accept", Some(&a), None).expect("accept");
-    review_guidance(&cfg, "dispute", Some(&a), None).expect("dispute");
+    review_guidance(&cfg, "useful", Some(&a), None).expect("feedback");
+    review_guidance(&cfg, "outdated", Some(&a), None).expect("dispute");
+    assert_eq!(
+        review_guidance(&cfg, "list", Some(&a), None).expect("list")[0]["feedback"]
+            .as_array()
+            .expect("feedback")
+            .len(),
+        2
+    );
     assert!(
         !brief(&cfg, "ISS-4")
             .expect("brief")
@@ -468,6 +482,28 @@ fn graph_claim_replacement_retains_history_and_withholds_expired_guidance() {
         review_guidance(&cfg, "list", Some(&a), None).expect("old")[0]["state"],
         "superseded"
     );
+    let topic = |ids: Vec<String>| {
+        let plan = plan_docs_sync(
+            &cfg,
+            &IssueSelection {
+                identifiers: ids,
+                ..Default::default()
+            },
+            false,
+            false,
+        )
+        .expect("sync");
+        plan.targets[0]
+            .after
+            .split_once(TOPIC_DOC_BEGIN)
+            .expect("managed section")
+            .1
+            .to_owned()
+    };
+    let full = topic(vec![]);
+    assert_eq!(full, topic(vec!["ISS-4".into()]));
+    assert!(full.contains("Sibling entry"));
+    assert!(!full.contains("complete diagnostic"));
     db.write(|c| {
         put_observation(
             c,

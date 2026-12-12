@@ -5,6 +5,7 @@ type Admin = NonNullable<GraphDataAdapter["administer"]>;
 interface Proposal {
   issue: string;
   revision: string;
+  feedback?: { action: string; observed: string }[];
   state: string;
   source: string;
   sha: string;
@@ -78,7 +79,7 @@ export class GraphAdministration {
           <strong>Reported checks</strong><pre>${escapeHtml(p.evidence.context.checks.join("\n") || "Unavailable")}</pre>
           <strong>Changed test files</strong><pre>${escapeHtml(p.evidence.context.changed_tests.join("\n") || "None identified")}</pre>` : ""}
           </details>
-          ${buttons(p.state === "pending" ? ["accept","reject"] : p.state === "accepted" ? ["dispute","retire"] : ["resolve","retire"], p.revision)}
+          ${buttons(p.state === "pending" ? ["accept","reject"] : p.state === "accepted" ? ["useful","outdated","dispute","retire"] : ["resolve","retire"], p.revision)}
         </article>`).join("")}
         ${this.offset ? buttons(["previous"], "") : ""} ${this.offset + 15 < result.count ? buttons(["next"], "") : ""}`}
     </section>`;

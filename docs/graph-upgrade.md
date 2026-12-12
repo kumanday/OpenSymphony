@@ -259,3 +259,14 @@ every attempt. Continuations identify changed dependencies and withdrawals
 within an 800-byte notice. A failed refresh invalidates prior guidance.
 Codex and ACP workers receive the same scoped recheck directive for the
 first edit and for resumed work. The scheduler never waits for a capture.
+
+### Topic feedback
+
+Use `memory review useful REVISION` to record a usage signal or
+`memory review outdated REVISION` to withhold the claim until resolution.
+Both actions appear in the local review panel. Feedback is private and
+carries an observation time. Reviewing a claim marks the capsule for
+documentation sync. Selecting an issue for sync rebuilds the affected
+topics from all active contributors. Private capsules supply only their
+issue identifier and leading PR number to public summaries. Private
+topics can include current accepted guidance.

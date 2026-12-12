@@ -43,6 +43,41 @@ pub fn plan_docs_sync(
             }
         }
     }
+    // A partial selection identifies the affected topics. Rebuild each from
+    // its complete membership so a correction cannot erase other issues.
+    let graph = open_existing_index_read_only(config)?
+        .ok_or_else(|| graph_error("topic graph unavailable"))?;
+    for (slug, (area, issues)) in &mut by_area {
+        let rows = graph.read("MATCH (t:Topic {area:$area})-[:COVERS]->(v:Capture) WHERE v.active AND v.owner=t.owner RETURN DISTINCT v.payload ORDER BY v.payload",vec![("area",param(slug))])?;
+        let mut captures: Vec<StoredCapture> = decode_rows(rows)?;
+        captures.retain(|c| c.issue.areas.contains(slug));
+        *issues = project_captures(captures);
+        if area.visibility == MemoryVisibility::Public {
+            // The public issue register may identify a task, never copy
+            // private details into headings, invariants or source links.
+            for i in issues
+                .iter_mut()
+                .filter(|i| i.visibility == MemoryVisibility::Private)
+            {
+                i.title = "Private work item".into();
+                i.body = first_section_line(&i.body, "## Outcome")
+                    .and_then(|line| {
+                        line.strip_prefix("PR #")?
+                            .split(|c: char| !c.is_ascii_digit())
+                            .next()?
+                            .parse::<u64>()
+                            .ok()
+                    })
+                    .map(|n| format!("## Outcome\n\nPR #{n}"))
+                    .unwrap_or_default();
+                i.warning_count = 0;
+                i.description = None;
+                i.changed_files.clear();
+                i.labels.clear();
+                i.tags.clear();
+            }
+        }
+    }
     let mut targets = Vec::new();
     let mut warnings = Vec::new();
     if by_area.is_empty() {
@@ -97,6 +132,7 @@ pub fn plan_docs_sync(
     let mut selected_issue_keys = targets
         .iter()
         .flat_map(|target| target.issue_keys.clone())
+        .filter(|key| all_selected_issue_keys.contains(key))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();

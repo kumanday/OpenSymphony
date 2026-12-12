@@ -134,12 +134,14 @@ async fn apply(
             let failed = admin.last_error.lock().map_err(|_| invalid())?.clone();
             Ok(json!({"count":count,"items":items,"jobs":jobs,"active":active,"failed":failed}))
         }
-        "accept" | "retire" | "reject" | "dispute" | "resolve" => review_guidance(
-            &config,
-            &command.action,
-            command.revision.as_deref(),
-            command.replaces.as_deref(),
-        ),
+        "accept" | "retire" | "reject" | "dispute" | "resolve" | "useful" | "outdated" => {
+            review_guidance(
+                &config,
+                &command.action,
+                command.revision.as_deref(),
+                command.replaces.as_deref(),
+            )
+        }
         "preview" => seed_controlled(&config, command.seed(), None).await,
         "pause" | "cancel" => {
             let id = command.job.as_deref().ok_or_else(invalid)?;

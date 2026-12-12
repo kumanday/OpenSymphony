@@ -43,6 +43,20 @@ impl StoredCapture {
             vec![("owner",param(owner)),("repo",param(repo)),("key",param(key)),("id",param(&id)),
             ("concept",param(&issue.concept_id)),("digest",param(&issue.source_hash)),("observed",param(&issue.captured_at)),
             ("payload",param(serde_json::to_string(self)?))])?;
+        for area in &issue.areas {
+            run_query(
+                c,
+                "MATCH (v:Capture {id:$id})
+                MERGE (t:Topic {id:$topic}) ON CREATE SET t.owner=$owner,t.area=$area
+                MERGE (t)-[:COVERS]->(v)",
+                vec![
+                    ("id", param(&id)),
+                    ("owner", param(owner)),
+                    ("area", param(area)),
+                    ("topic", param(keyed_id(&[owner, area]))),
+                ],
+            )?;
+        }
         if let Some((_, section)) = issue.body.split_once("\n## Engineering handoff\n") {
             for note in parse_handoff(&format!("### Engineering handoff\n{section}")) {
                 let field = |name: &str| {

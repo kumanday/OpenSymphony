@@ -375,6 +375,11 @@ pub fn review_guidance_until(
             return Ok(seed_json!([]));
         };
         let windows = claim_windows(&db)?;
+        let mut feedback = BTreeMap::<String, Vec<SeedJson>>::new();
+        for row in db.read("MATCH (o:Observation)-[:FEEDBACK_ON]->(a:ClaimRevision) RETURN a.id,o.observed,o.payload ORDER BY o.observed",vec![])? {
+            let item:SeedJson = serde_json::from_str(string_col(&row[2])?)?;
+            feedback.entry(string_col(&row[0])?.to_owned()).or_default().push(seed_json!({"observed":string_col(&row[1])?,"action":item["action"]}));
+        }
         let rows=db.read("MATCH (w:WorkItem)-[:REPORTED]->(a:ClaimRevision)-[:SUPPORTED_BY]->(p:Evidence)<-[:HAS_EXCERPT]-(v:Capture) WHERE a.owner=v.id
             RETURN a.id,a.state,w.id,a.payload,p.locator,p.revision,a.observed,v.active,p.payload ORDER BY a.observed DESC",vec![])?;
         let mut out = vec![];
@@ -393,7 +398,7 @@ pub fn review_guidance_until(
             if status == "accepted" && until.is_some_and(|d| *d <= Utc::now()) {
                 status = "expired";
             }
-            out.push(seed_json!({"revision":revision,"expires":until,"state":status,"issue":string_col(&r[2])?,"lesson":lesson,"source":string_col(&r[4])?,"sha":string_col(&r[5])?,"observed":string_col(&r[6])?,"active":r[7]==Param::Bool(true),"evidence":excerpt}));
+            out.push(seed_json!({"revision":revision,"feedback":feedback.remove(revision).unwrap_or_default(),"expires":until,"state":status,"issue":string_col(&r[2])?,"lesson":lesson,"source":string_col(&r[4])?,"sha":string_col(&r[5])?,"observed":string_col(&r[6])?,"active":r[7]==Param::Bool(true),"evidence":excerpt}));
         }
         return Ok(seed_json!(out));
     }
@@ -410,10 +415,18 @@ pub fn review_guidance_until(
             ("accept","pending")|("resolve","disputed")|("renew","accepted")=> "accepted",
             ("reject","pending")=>"rejected",
             ("retire","accepted"|"disputed")=>"retired",
-            ("dispute","accepted")=>"disputed",
+            ("dispute"|"outdated","accepted")=>"disputed",
+            ("useful","accepted")=>"accepted",
             _=>return Err(graph_error("invalid review transition")),
         };
         let now=Utc::now().to_rfc3339();
+        if matches!(action,"useful"|"outdated") {
+            let entry=keyed_id(&[id,action,&now]);
+            let result=seed_json!({"revision":id,"action":action,"state":after});
+            put_observation(c,&entry,"feedback",id,&result)?;
+            run_query(c,"MATCH (o:Observation {id:$entry}),(a:ClaimRevision {id:$id}) CREATE (o)-[:FEEDBACK_ON]->(a)", vec![("entry",param(&entry)),("id",param(id))])?;
+            if action=="useful"{return Ok(result)}
+        }
         if after=="accepted"{
             validate_lesson(&lesson,&serde_json::from_str(string_col(&row[1])?)?)?;
             let source:StoredCapture=serde_json::from_str(string_col(&row[6])?)?;
@@ -439,6 +452,9 @@ pub fn review_guidance_until(
             }
         }
         run_query(c,"MATCH (a:ClaimRevision {id:$id}) SET a.state=$after",vec![("id",param(id)),("after",param(after))])?;
+        let mut changed:StoredCapture=serde_json::from_str(string_col(&row[6])?)?;
+        changed.issue.docs_sync_status="pending".into();
+        run_query(c,"MATCH (a:ClaimRevision {id:$id}),(v:Capture) WHERE v.id=a.owner SET v.payload=$body",vec![("id",param(id)),("body",param(serde_json::to_string(&changed)?))])?;
         let result=seed_json!({"revision":id,"state":after,"issue":string_col(&row[3])?,"action":action,"replaces":replaces,"expires":expires});
         put_observation(c,&keyed_id(&[id,after,&now]),"review",id,&result)?;
         Ok(result)
