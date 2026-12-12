@@ -14832,6 +14832,91 @@ Public memory concept.
     }
 
     #[test]
+    fn registration_preserves_verified_parent_repositories() {
+        let tmp = TempDir::new().expect("catalog");
+        let app = "github:repository:app";
+        let lib = "github:repository:lib";
+        let mut catalog = MemoryConfig::load(tmp.path(), None).expect("config");
+        let mut commits = BTreeMap::new();
+        for (name, repo) in [("app", app), ("lib", lib)] {
+            let root = tmp.path().join(name);
+            std::fs::create_dir(&root).expect("checkout");
+            std::fs::write(root.join("README.md"), name).expect("readme");
+            init_test_git_repo(&root, "main");
+            assert!(
+                std::process::Command::new("git")
+                    .args([
+                        "remote",
+                        "add",
+                        "origin",
+                        &format!("https://github.com/team/{name}.git")
+                    ])
+                    .current_dir(&root)
+                    .status()
+                    .expect("remote")
+                    .success()
+            );
+            let sha = super::git_commit_sha_for_repo(&root).expect("commit");
+            commits.insert(repo.to_owned(), sha.clone());
+            catalog = catalog.with_repository_source(MemoryRepositorySource {
+                repository_id: repo.into(),
+                root,
+                commit_sha: Some(sha),
+                project_scope_ids: BTreeSet::new(),
+                target_branch: None,
+            });
+        }
+        let local = MemoryConfig::load(&catalog.repository_sources[app].root, None).expect("local");
+        let source = SourceFile {
+            issues: vec![IssueEvidence {
+                identifier: "APP-42".into(),
+                title: "Integrate both repositories".into(),
+                state: Some("Done".into()),
+                parent_integration: true,
+                execution_run_id: Some("run-42".into()),
+                verified_repository_commits: commits.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let selection = IssueSelection {
+            identifiers: vec!["APP-42".into()],
+            ..Default::default()
+        };
+        let plan = plan_capture(&local, &source, &selection, true, false).expect("plan");
+        write_capture_plan(&local, &plan, false).expect("capture");
+        super::register_configured_memory_sources(&catalog).expect("register parent");
+        let (scopes, refs) = inspect_capture(&catalog, "APP-42");
+        let owner = format!("{app}:legacy_store");
+        for (repo, sha) in &commits {
+            for key in [repo.clone(), format!("{repo}@run-42")] {
+                assert!(
+                    scopes
+                        .iter()
+                        .any(|s| s.kind == KnowledgeScopeKind::Repository && s.id == key)
+                );
+            }
+            assert!(
+                refs.iter()
+                    .any(|r| r.kind == "parent_terminal_runtime_envelope"
+                        && r.repo_id.as_ref() == Some(repo)
+                        && r.registration_source_id.as_ref() == Some(&owner)
+                        && r.id.ends_with(&format!("target_commit={sha}")))
+            );
+        }
+        // Rebinding a previously registered store must keep the same evidence.
+        super::backfill_legacy_memory_source_scopes(&catalog, app, &owner).expect("backfill");
+        assert_eq!(inspect_capture(&catalog, "APP-42"), (scopes, refs));
+        let mut grant = MemoryScopeFilter {
+            authorized_repositories: Some(BTreeSet::from([app.to_owned()])),
+            ..Default::default()
+        };
+        assert!(load_issue_capsule_with_scope(&catalog, "APP-42", &grant).is_err());
+        grant.authorized_repositories = Some(commits.into_keys().collect());
+        load_issue_capsule_with_scope(&catalog, "APP-42", &grant).expect("authorized parent");
+    }
+
+    #[test]
     fn configured_memory_checkout_must_match_canonical_remote() {
         let repository = TempDir::new().expect("repository");
         std::fs::write(repository.path().join("README.md"), "repo-a\n").expect("readme");

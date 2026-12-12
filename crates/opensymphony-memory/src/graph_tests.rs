@@ -960,6 +960,70 @@ fn registered_local_capture_rebinds_its_scopes_and_provenance() {
 }
 
 #[test]
+fn parent_registration_rebinds_only_the_local_alias_and_rejects_unverified_evidence() {
+    let mut issue = archived_capture("APP-42").issue;
+    for repo in ["local", "github:team/lib"] {
+        for id in [repo.to_owned(), format!("{repo}@run-42")] {
+            issue.scope_refs.push(KnowledgeScope {
+                kind: KnowledgeScopeKind::Repository,
+                id,
+                label: None,
+            });
+        }
+        issue.source_refs.push(MemorySourceRef {
+            kind: "parent_terminal_runtime_envelope".into(),
+            id: format!(
+                "run=run-42;attempt=1;repo={repo};target_commit={}",
+                "a".repeat(40)
+            ),
+            repo_id: Some(repo.into()),
+            registration_source_id: None,
+            url: None,
+            symbol_key: None,
+        });
+    }
+    issue
+        .source_scope_refs
+        .insert("local".into(), issue.scope_refs.clone());
+    let repo = "github:team/app";
+    let owner = "github:team/app:legacy_store";
+    let sibling = issue.source_refs[1].id.clone();
+    rebind_repository_alias(&mut issue, "local", repo);
+    let bind =
+        |item: &mut IndexedIssue| bind_registered_scopes(item, repo, owner, &BTreeSet::new(), None);
+    bind(&mut issue).expect("verified parent");
+    assert_eq!(issue.source_scope_refs[owner], issue.scope_refs);
+    assert!(issue.source_refs[0].id.contains(";repo=github:team/app;"));
+    assert_eq!(issue.source_refs[1].id, sibling);
+    assert!(
+        issue
+            .scope_refs
+            .iter()
+            .any(|s| s.id == "github:team/app@run-42")
+    );
+
+    let mut missing = issue.clone();
+    missing.source_refs.pop();
+    assert!(bind(&mut missing).is_err());
+    let mut other_run = issue.clone();
+    other_run.source_refs[1].id = sibling.replace("run-42", "run-99");
+    assert!(bind(&mut other_run).is_err());
+    let mut ordinary = issue.clone();
+    ordinary.source_refs[1].kind = "github_pr".into();
+    assert!(bind(&mut ordinary).is_err());
+    issue
+        .source_scope_refs
+        .get_mut(owner)
+        .expect("owner")
+        .push(KnowledgeScope {
+            kind: KnowledgeScopeKind::Repository,
+            id: "github:team/unverified".into(),
+            label: None,
+        });
+    assert!(bind(&mut issue).is_err());
+}
+
+#[test]
 fn directory_diagnostics_are_scoped_and_limited_across_files() {
     let root = TempDir::new().expect("repo");
     let config = config_for(root.path());

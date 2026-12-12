@@ -151,6 +151,12 @@ fn update_captures(
     config: &MemoryConfig,
     mut update: impl FnMut(&mut StoredCapture) -> bool,
 ) -> Result<(), MemoryError> {
+    try_update_captures(config, |capture| Ok(update(capture)))
+}
+fn try_update_captures(
+    config: &MemoryConfig,
+    mut update: impl FnMut(&mut StoredCapture) -> Result<bool, MemoryError>,
+) -> Result<(), MemoryError> {
     open_index(config)?.write(|c| {
         for r in run_query(
             c,
@@ -158,7 +164,7 @@ fn update_captures(
             vec![],
         )? {
             let mut data: StoredCapture = serde_json::from_str(string_col(&r[1])?)?;
-            if update(&mut data) {
+            if update(&mut data)? {
                 run_query(
                     c,
                     "MATCH (v:Capture {id:$id}) SET v.payload=$payload",

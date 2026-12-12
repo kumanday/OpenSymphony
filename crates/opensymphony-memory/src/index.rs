@@ -1173,34 +1173,19 @@ pub fn merge_legacy_memory_index(
         .find(|s| s.source_id == source_id)
         .map(|s| s.repository_id.as_str())
         .ok_or_else(|| graph_error("unregistered source"))?;
+    let projects = config
+        .repository_sources
+        .get(repo)
+        .map(|r| &r.project_scope_ids)
+        .unwrap_or(&config.project_scope_ids);
     for record in &mut data {
         let issue = &mut record.issue;
-        let projects = config
-            .repository_sources
-            .get(repo)
-            .map(|r| &r.project_scope_ids)
-            .unwrap_or(&config.project_scope_ids);
-        let alias = source_config.default_repository_id.as_deref();
-        for scope in &mut issue.scope_refs {
-            if scope.kind == KnowledgeScopeKind::Repository
-                && !repository_scope_for(&scope.id, repo)
-            {
-                let local = alias
-                    .filter(|id| repository_scope_for(&scope.id, id))
-                    .ok_or_else(|| graph_error("local capture belongs to another repository"))?;
-                scope.id = format!("{repo}{}", &scope.id[local.len()..]);
-            }
-        }
-        for reference in &mut issue.source_refs {
-            reference.registration_source_id = Some(source_id.to_owned());
-            if let Some(id) = &reference.repo_id
-                && id != repo
-            {
-                if Some(id.as_str()) != alias {
-                    return Err(graph_error("unregistered source reference"));
-                }
-                reference.repo_id = Some(repo.to_owned());
-            }
+        if let Some(alias) = source_config
+            .default_repository_id
+            .as_deref()
+            .filter(|id| *id != repo)
+        {
+            rebind_repository_alias(issue, alias, repo);
         }
         bind_registered_scopes(
             issue,
@@ -1208,7 +1193,7 @@ pub fn merge_legacy_memory_index(
             source_id,
             projects,
             config.default_project_set_id.as_deref(),
-        );
+        )?;
     }
     open_index(config)?.write(|c| {
         for record in &data {
@@ -1217,19 +1202,56 @@ pub fn merge_legacy_memory_index(
         Ok(())
     })
 }
+
+// Only the configured local identity is an alias. The other repositories
+// in a parent envelope keep their own identities and commit evidence.
+fn rebind_repository_alias(issue: &mut IndexedIssue, alias: &str, repo: &str) {
+    for scope in issue
+        .scope_refs
+        .iter_mut()
+        .chain(issue.source_scope_refs.values_mut().flatten())
+    {
+        if scope.kind == KnowledgeScopeKind::Repository && repository_scope_for(&scope.id, alias) {
+            scope.id = format!("{repo}{}", &scope.id[alias.len()..]);
+        }
+    }
+    for reference in &mut issue.source_refs {
+        if reference.repo_id.as_deref() == Some(alias) {
+            if matches!(
+                reference.kind.as_str(),
+                "terminal_runtime_envelope" | "parent_terminal_runtime_envelope"
+            ) {
+                reference.id =
+                    reference
+                        .id
+                        .replacen(&format!(";repo={alias};"), &format!(";repo={repo};"), 1);
+            }
+            reference.repo_id = Some(repo.to_owned());
+        }
+    }
+}
+
 fn bind_registered_scopes(
     issue: &mut IndexedIssue,
     repository: &str,
     source: &str,
     projects: &BTreeSet<String>,
     project_set: Option<&str>,
-) {
+) -> Result<(), MemoryError> {
+    // Validate before rebuilding the owner map so a foreign scope cannot
+    // disappear and weaken the worker's required repository grant.
+    if !valid_capture_provenance(issue, repository) {
+        return Err(graph_error(format!(
+            "invalid repository provenance for {}",
+            issue.issue_key
+        )));
+    }
+    for reference in &mut issue.source_refs {
+        reference.registration_source_id = Some(source.to_owned());
+    }
     issue.scope_refs.retain(|s| match s.kind {
         KnowledgeScopeKind::Project => projects.contains(&s.id),
         KnowledgeScopeKind::ProjectSet => false,
-        KnowledgeScopeKind::Repository => {
-            repository_scope_for(&s.id, repository) && s.id != repository
-        }
         _ => true,
     });
     if !issue
@@ -1252,13 +1274,20 @@ fn bind_registered_scopes(
             label: None,
         });
     }
-    issue.scope_refs.push(KnowledgeScope {
-        kind: KnowledgeScopeKind::Repository,
-        id: repository.into(),
-        label: None,
-    });
+    if !issue
+        .scope_refs
+        .iter()
+        .any(|scope| scope.kind == KnowledgeScopeKind::Repository && scope.id == repository)
+    {
+        issue.scope_refs.push(KnowledgeScope {
+            kind: KnowledgeScopeKind::Repository,
+            id: repository.into(),
+            label: None,
+        });
+    }
     issue.source_scope_refs = BTreeMap::from([(source.into(), issue.scope_refs.clone())]);
     issue.area_source_ids = area_origins(&issue.areas, source);
+    Ok(())
 }
 
 pub fn backfill_legacy_memory_source_scopes(
@@ -1269,10 +1298,10 @@ pub fn backfill_legacy_memory_source_scopes(
     let Some(repo) = config.repository_sources.get(repository_id) else {
         return Err(graph_error("unregistered repository"));
     };
-    update_captures(config, |cap| {
+    try_update_captures(config, |cap| {
         let i = &mut cap.issue;
         if !i.source_scope_refs.contains_key(source_id) {
-            return false;
+            return Ok(false);
         }
         bind_registered_scopes(
             i,
@@ -1280,8 +1309,8 @@ pub fn backfill_legacy_memory_source_scopes(
             source_id,
             &repo.project_scope_ids,
             config.default_project_set_id.as_deref(),
-        );
-        true
+        )?;
+        Ok(true)
     })
 }
 

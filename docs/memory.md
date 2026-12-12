@@ -585,6 +585,13 @@ a parent even when its commit map is empty, so repository-neutral capture cannot
 inherit a configured default leaf repository. A capture with an actual runtime
 envelope records one repository-neutral parent-runtime source reference with
 the durable run and attempt identifiers.
+
+During registration, the repository hosting the capture remains its source
+owner. Each additional repository in a parent integration must have matching
+repository and run scopes and a terminal envelope with its full commit ID.
+Registration preserves those references across local alias changes. A worker
+needs access to every referenced repository to read the shared capture.
+
 Retained legacy run envelopes that lack usable run/attempt provenance are
 skipped as non-bindable entries during the pre-cleanup scan rather than
 preventing unrelated terminal captures from completing.

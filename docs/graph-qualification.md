@@ -115,7 +115,7 @@ still fail functional assertions.
 
 | Check | Local result |
 | --- | --- |
-| Rust with locked dependencies | 2,271 passed, 11 ignored, zero failures |
+| Rust with locked dependencies | 2,273 passed, 11 ignored, zero failures |
 | Formatting and all-target Clippy | Passed with warnings denied |
 | Desktop Tauri release tests | 42 unit and 5 integration tests passed |
 | Type checking, web and desktop builds | Passed |
