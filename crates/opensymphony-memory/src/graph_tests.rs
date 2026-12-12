@@ -1075,3 +1075,71 @@ fn local_rebuild_allows_a_changed_live_recapture() {
         assert!(current[0].issue.title.contains("Revised handling"));
     }
 }
+
+#[test]
+fn migration_distinguishes_parent_provenance_from_ownership() {
+    let tmp = TempDir::new().expect("repo");
+    let cfg = config_for(tmp.path());
+    let archive = tmp.path().join("archive");
+    fs::create_dir(&archive).expect("dir");
+    let mut source = sample_source();
+    let parent = source
+        .issues
+        .iter_mut()
+        .find(|i| i.identifier == "COE-123")
+        .expect("issue");
+    parent.parent_integration = true;
+    parent.execution_run_id = Some("parent-42".into());
+    parent.verified_repository_commits = BTreeMap::from([
+        ("github:team/app".into(), "a".repeat(40)),
+        ("github:team/lib".into(), "b".repeat(40)),
+    ]);
+    let plan = plan_capture(
+        &cfg,
+        &source,
+        &IssueSelection {
+            identifiers: vec!["COE-123".into()],
+            ..Default::default()
+        },
+        true,
+        false,
+    )
+    .expect("plan");
+    write_capture_plan(&cfg, &plan, false).expect("write");
+    let mut capture = load_captures(&cfg, Some("COE-123"))
+        .expect("source")
+        .pop()
+        .expect("capture");
+    let owner = live_capture_owner(None);
+    let repo = "github:team/app";
+    let dest = TempDir::new().expect("destination");
+    let target = config_for(dest.path());
+    let prepare = |data: &StoredCapture| {
+        let raw = seed_json!([{"owner":owner,"repository":repo,"archived":true,"capture":data}])
+            .to_string();
+        let manifest = seed_json!({"version":1,"issues":1,"repository":repo,"files":{"records.json":sha256_hex(&raw)}});
+        fs::write(archive.join("records.json"), raw).expect("write");
+        fs::write(archive.join("manifest.json"), manifest.to_string()).expect("write");
+    };
+    prepare(&capture);
+    for action in ["preflight", "import", "verify", "activate"] {
+        migrate_graph(&target, &archive, action).expect("verified parent");
+    }
+    let rows = load_captures(&target, None).expect("rows");
+    assert_eq!(rows[0].issue.source_refs, capture.issue.source_refs);
+    let parent_ref = capture
+        .issue
+        .source_refs
+        .iter_mut()
+        .find(|r| r.repo_id.as_deref() == Some("github:team/lib"))
+        .expect("parent ref");
+    parent_ref.id = parent_ref.id.replace("parent-42", "parent-99");
+    prepare(&capture);
+    assert!(migration_sources(&archive).is_err());
+    capture
+        .issue
+        .source_refs
+        .retain(|r| r.repo_id.as_deref() != Some("github:team/lib"));
+    prepare(&capture);
+    assert!(migration_sources(&archive).is_err());
+}

@@ -188,6 +188,8 @@ def extract(db, output, repository, source_repo):
             for ref in issue["source_refs"]:
                 if source_repo and ref.get("repo_id")==source_repo:
                     ref["repo_id"]=repository
+                    if ref.get("kind") in {"terminal_runtime_envelope", "parent_terminal_runtime_envelope"}:
+                        ref["id"] = ref["id"].replace(f";repo={source_repo};", f";repo={repository};", 1)
             for blocker in deps:
                 issue["links"].append(dict(target=f"/issues/{blocker}.md", label="depends_on"))
             for pr in pulls:

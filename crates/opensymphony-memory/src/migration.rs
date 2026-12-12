@@ -46,6 +46,76 @@ fn repository_scope_for(id: &str, repository: &str) -> bool {
             })
 }
 
+// The owning source and the repositories verified by a parent run are
+// independent. A foreign scope must be corroborated by an envelope for
+// that exact repository, run and commit. It grants no ownership.
+fn valid_capture_provenance(issue: &IndexedIssue, owner_repo: &str) -> bool {
+    let mut verified = BTreeMap::new();
+    for reference in &issue.source_refs {
+        let Some(repo) = reference.repo_id.as_deref() else {
+            continue;
+        };
+        if reference.kind != "parent_terminal_runtime_envelope" {
+            if repo != owner_repo {
+                return false;
+            }
+            continue;
+        }
+        let parts = reference.id.split(';').collect::<Vec<_>>();
+        let [run, attempt, repository, commit] = parts.as_slice() else {
+            return false;
+        };
+        let Some(run) = run.strip_prefix("run=") else {
+            return false;
+        };
+        let Some(commit) = commit.strip_prefix("target_commit=") else {
+            return false;
+        };
+        if repo.is_empty()
+            || repo.contains(['@', ';'])
+            || run.is_empty()
+            || run.contains('@')
+            || run.contains(char::is_whitespace)
+            || attempt
+                .strip_prefix("attempt=")
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_none()
+            || repository.strip_prefix("repo=") != Some(repo)
+            || !matches!(commit.len(), 40 | 64)
+            || !commit.bytes().all(|b| b.is_ascii_hexdigit())
+            || verified.insert(repo, run).is_some()
+        {
+            return false;
+        }
+    }
+    let has_scope = |id: &str| {
+        issue
+            .scope_refs
+            .iter()
+            .any(|s| s.kind == KnowledgeScopeKind::Repository && s.id == id)
+    };
+    if !verified
+        .iter()
+        .all(|(repo, run)| has_scope(repo) && has_scope(&format!("{repo}@{run}")))
+    {
+        return false;
+    }
+    issue
+        .scope_refs
+        .iter()
+        .chain(issue.source_scope_refs.values().flatten())
+        .all(|s| {
+            if s.kind != KnowledgeScopeKind::Repository || repository_scope_for(&s.id, owner_repo) {
+                return true;
+            }
+            if let Some((repo, run)) = s.id.rsplit_once('@') {
+                verified.get(repo) == Some(&run)
+            } else {
+                verified.contains_key(s.id.as_str())
+            }
+        })
+}
+
 fn migration_sources(root: &Path) -> Result<OfflineArchive, MemoryError> {
     let manifest = root.join("manifest.json");
     if root.is_symlink() || manifest.is_symlink() {
@@ -107,19 +177,7 @@ fn migration_sources(root: &Path) -> Result<OfflineArchive, MemoryError> {
                 .source_scope_refs
                 .keys()
                 .any(|owner| owner != &record.owner)
-            || issue
-                .scope_refs
-                .iter()
-                .chain(issue.source_scope_refs.values().flatten())
-                .any(|scope| {
-                    scope.kind == KnowledgeScopeKind::Repository
-                        && !repository_scope_for(&scope.id, &record.repository)
-                })
-            || issue.source_refs.iter().any(|r| {
-                r.repo_id
-                    .as_ref()
-                    .is_some_and(|id| id != &record.repository)
-            })
+            || !valid_capture_provenance(issue, &record.repository)
             || issue.issue_key.is_empty()
             || !seen.insert((&record.owner, &issue.issue_key))
             || !issue
@@ -187,7 +245,15 @@ pub fn migrate_graph(
     if !config.repository_sources.is_empty()
         && records
             .iter()
-            .map(|r| &r.repository)
+            .flat_map(|r| {
+                std::iter::once(&r.repository).chain(
+                    r.capture
+                        .issue
+                        .source_refs
+                        .iter()
+                        .filter_map(|s| s.repo_id.as_ref()),
+                )
+            })
             .chain(snapshots.iter().map(|s| &s.repository))
             .any(|r| !config.repository_sources.contains_key(r))
     {
