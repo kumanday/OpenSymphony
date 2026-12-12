@@ -46,23 +46,39 @@ pub fn graph_investigation(
     let keys = match (issue, file) {
         (Some(issue), None) if valid_dependency_key(issue) => vec![normalize_issue_key(issue)],
         (None, Some((repo, path))) if !repo.is_empty() && !path.is_empty() => {
-            let rows = db.read("MATCH (v:Capture)-[:TOUCHED]->(p:CodePath {id:$id})
-                    WHERE v.active AND p.repository=$repo RETURN DISTINCT v.workKey,v.observed ORDER BY v.workKey",
+            // Find candidate owners through the path, then select each
+            // owner's latest revision at the cutoff, even if it is no
+            // longer the active capture. A later removal must also win.
+            let rows = db.read("MATCH (p:CodePath {id:$id})<-[:TOUCHED]-(v:Capture)<-[:HAS_CAPTURE]-(w:WorkItem)-[:HAS_CAPTURE]->(h:Capture)
+                    WHERE p.repository=$repo AND v.owner=h.owner
+                    RETURN DISTINCT w.id,h.owner,h.observed,h.active,h.id,v.id",
                 vec![("id",param(keyed_id(&[repo,path]))),("repo",param(repo))])?;
-            let mut eligible = BTreeSet::new();
-            for r in rows {
-                if string_col(&r[1])?
+            let mut latest = BTreeMap::new();
+            for r in &rows {
+                let seen = string_col(&r[2])?
                     .parse::<DateTime<Utc>>()
-                    .map_err(graph_error)?
-                    <= as_of
-                {
-                    eligible.insert(string_col(&r[0])?.to_owned());
+                    .map_err(graph_error)?;
+                if seen > as_of {
+                    continue;
                 }
-                if eligible.len() > 12 {
-                    break;
-                }
+                let key = (string_col(&r[0])?, string_col(&r[1])?);
+                let candidate = (
+                    seen,
+                    r[3] == Param::Bool(true),
+                    string_col(&r[4])?,
+                    r[4] == r[5],
+                );
+                let entry = latest.entry(key).or_insert(candidate);
+                *entry = (*entry).max(candidate);
             }
-            eligible.into_iter().collect()
+            latest
+                .into_iter()
+                .filter(|(_, (_, _, _, matches))| *matches)
+                .map(|((key, _), _)| key.to_owned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .take(13)
+                .collect()
         }
         _ => return Err(graph_error("provide one issue or repository file")),
     };

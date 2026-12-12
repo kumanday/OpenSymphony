@@ -868,3 +868,27 @@ fn repeated_capture_preserves_observed_history() {
     assert_eq!(events[0]["kind"], "capture");
     assert_eq!(events.as_array().expect("history").len(), 2);
 }
+
+#[test]
+fn historical_path_uses_latest_capture_at_cutoff() {
+    let tmp = TempDir::new().expect("temp");
+    let cfg = config_for(tmp.path());
+    let db = open_index(&cfg).expect("db");
+    let mut source = archived_capture("REC-1");
+    for (month, path) in [(1, "src/old.rs"), (2, "src/old.rs"), (3, "src/new.rs")] {
+        source.issue.captured_at = format!("2026-0{month}-01T00:00:00Z");
+        source.issue.source_hash = month.to_string();
+        source.issue.changed_files = vec![path.into()];
+        db.write(|c| source.insert(c, "app", "github:team/app"))
+            .expect("capture");
+    }
+    let matches = |month, path| {
+        let at = format!("2026-0{month}-15T00:00:00Z").parse().expect("date");
+        graph_investigation(&cfg,None,Some(("github:team/app",path)),at).expect("history")["items"].as_array().expect("items").len()
+    };
+    assert_eq!(matches(1, "src/old.rs"), 1);
+    assert_eq!(matches(2, "src/old.rs"), 1);
+    assert_eq!(matches(3, "src/old.rs"), 0);
+    assert_eq!(matches(2, "src/new.rs"), 0);
+    assert_eq!(matches(3, "src/new.rs"), 1);
+}
