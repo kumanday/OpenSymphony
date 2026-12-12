@@ -66,9 +66,15 @@ each owner from its own checkpoint, then run
 `python3 tools/offline-memory-extract/combine.py /private/recovery/all /private/recovery/a /private/recovery/b`.
 This produces a single archive with a source inventory and separately checked
 originals. Run the same four migration commands against the combined archive.
-Owners must map to one repository each. Shared issue keys require matching
+Each owner maps to one repository. A parent can cite additional repositories
+through a terminal envelope with matching scopes, run ID and full commit ID.
+When the destination has a repository inventory, it must include all of
+those repositories. An archive with code snapshots and zero captured issues
+uses the same migration commands. Shared issue keys require matching
 titles, visibility and capsule bodies. Conflicting sources stop the import.
-A central catalog missing owner-specific provenance needs the source checkpoints. It reconstructs
+A central catalog missing owner-specific provenance needs the source checkpoints.
+
+The importer reconstructs
 completed code snapshots from matching path, digest, parser and query-pack
 versions. A missing fact becomes an explicit skip. Reindex the destination
 against its target revision to refresh derived analysis and sizes. Raw source

@@ -126,7 +126,7 @@ fn migration_sources(root: &Path) -> Result<OfflineArchive, MemoryError> {
     let repositories = match info.version {
         1 if !info.repository.is_empty() => BTreeSet::from([info.repository.clone()]),
         2 if !info.repositories.is_empty()
-            && !info.owners.is_empty()
+            && (info.issues == 0 || !info.owners.is_empty())
             && info.files.contains_key("sources.json") =>
         {
             info.repositories.clone()
@@ -156,7 +156,7 @@ fn migration_sources(root: &Path) -> Result<OfflineArchive, MemoryError> {
             snapshots = serde_json::from_slice(&bytes)?
         }
     }
-    if info.issues != records.len() || records.is_empty() {
+    if info.issues != records.len() || (records.is_empty() && snapshots.is_empty()) {
         return Err(graph_error("empty or incomplete record inventory"));
     }
     let mut seen = BTreeSet::new();

@@ -1110,6 +1110,14 @@ fn migration_distinguishes_parent_provenance_from_ownership() {
         .expect("source")
         .pop()
         .expect("capture");
+    // Match the extractor's bundle-relative path contract.
+    capture.issue.capsule_path = capture
+        .issue
+        .capsule_path
+        .strip_prefix(&cfg.memory_root)
+        .expect("local capsule")
+        .to_owned();
+    assert!(valid_capture_provenance(&capture.issue, "github:team/app"));
     let owner = live_capture_owner(None);
     let repo = "github:team/app";
     let dest = TempDir::new().expect("destination");
@@ -1142,4 +1150,44 @@ fn migration_distinguishes_parent_provenance_from_ownership() {
         .retain(|r| r.repo_id.as_deref() != Some("github:team/lib"));
     prepare(&capture);
     assert!(migration_sources(&archive).is_err());
+}
+
+#[test]
+fn migration_accepts_code_history_before_first_capture() {
+    for version in [1, 2] {
+        let temp = TempDir::new().expect("temp");
+        let cfg = config_for(temp.path());
+        let archive = temp.path().join("archive");
+        fs::create_dir(&archive).expect("mkdir");
+        let repo = "github:team/code";
+        let files = seed_json!([{"path":"src/lib.rs","metadata":{"language":"rust","content_sha256":"v1","parser_version":"1","query_pack_version":"1","analyzed":false,"skip_reason":"limit"},"document":null}]);
+        let snapshot=seed_json!([{"repository":repo,"revision":"abc123","branch":"main","fingerprint":"f","observed":"2026-01-01T00:00:00Z","missing":0,"files":files}]).to_string();
+        let write = |snapshots: &str| {
+            let mut manifest = seed_json!({"version":version,"repository":repo,"repositories":[repo],"owners":{},"issues":0,"files":{}});
+            for (name, text) in [
+                ("records.json", "[]"),
+                ("sources.json", "[]"),
+                ("snapshots.json", snapshots),
+            ] {
+                fs::write(archive.join(name), text).expect("write");
+                manifest["files"][name] = seed_json!(sha256_hex(text));
+            }
+            fs::write(archive.join("manifest.json"), manifest.to_string()).expect("manifest");
+        };
+        write("[]");
+        assert!(migrate_graph(&cfg, &archive, "preflight").is_err());
+        write(&snapshot);
+        for action in ["preflight", "import", "verify", "activate"] {
+            let report = migrate_graph(&cfg, &archive, action).expect("code only");
+            assert_eq!(report["issues"], 0);
+            assert_eq!(report["fileMemberships"], 1);
+        }
+        let db = open_index(&cfg).expect("reopen");
+        assert!(
+            db.view(repo, "abc123")
+                .expect("code")
+                .files
+                .contains_key("src/lib.rs")
+        );
+    }
 }
