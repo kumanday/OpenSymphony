@@ -10587,6 +10587,11 @@ async fn per_state_capacity_limits_dispatches_even_when_multiple_issues_are_read
         .filter(|execution| execution.status() == SchedulerStatus::Unclaimed)
         .count();
     assert_eq!(running, 1);
+    let snapshot = scheduler.snapshot(ts(101));
+    assert_eq!(
+        snapshot.dispatch_reasons.get("lin-274").map(String::as_str),
+        Some("State capacity full (1/1)")
+    );
     assert_eq!(unclaimed, 1);
 }
 
