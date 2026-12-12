@@ -191,7 +191,11 @@ Use the provider's actual prices in millionths of a dollar per million
 tokens. Preview reserves nothing. Before each request the worker persists a
 maximum reservation rounded up to a whole microdollar. It retains that
 reservation on failure or ambiguous shutdown. Resume skips recorded requests.
-The ledger accounts for reservations at configured rates. It cannot enforce
+Status includes `reserved_micros`, `accounted_micros` and a per-request
+`usage` map of provider token counts, calculated prices and safe request
+identifiers. An unavailable or malformed response retains its full reservation
+without adding estimated charges. Configure `timeout_seconds` from 1 to 120,
+default 45. The ledger accounts for reservations at configured rates. It cannot enforce
 provider billing, tokenization or surcharges. The endpoint must return a JSON
 object and token usage. Invalid quotes, unsupported rationale and unbounded
 responses fail validation. Every accepted model output starts pending review.

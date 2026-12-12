@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 from threading import Thread
 
 from combine import combine
@@ -24,7 +25,7 @@ class Model(BaseHTTPRequestHandler):
         assert request["model"] == "fixture" and "tools" not in request
         assert self.headers["Authorization"] == "Bearer local-fixture"
         if Model.calls == 2:
-            self.send_error(503)
+            time.sleep(1.25)
             return
         lesson = dict(kind="warning", finding="Preserve diagnostics when the parser falls back",
                       applies_when="parsing unsupported syntax", why=None,
@@ -142,7 +143,7 @@ else:
             for step in ("preflight", "import", "verify", "activate"):
                 self.assertEqual(call("migrate", step, "archive")["archived"], 3)
             profile = dict(endpoint=f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
-                           key_env="OPENSYMPHONY_SEED_TEST", model="fixture", max_requests=5,
+                           key_env="OPENSYMPHONY_SEED_TEST", model="fixture", max_requests=5, timeout_seconds=1,
                            max_input_tokens=2000, max_output_tokens=500, budget_micros=5000,
                            input_micros_per_million=1000000, output_micros_per_million=1000000)
             (root / "profile.json").write_text(json.dumps(profile))
@@ -159,6 +160,9 @@ else:
             result = call("seed", "resume", "--job", job["id"], *flags)
             self.assertEqual(result["state"], "complete")
             self.assertEqual(result["reserved_micros"], 5000)
+            self.assertEqual(result["accounted_micros"],261)
+            self.assertEqual(len(result["usage"]),1)
+            self.assertIn("reservation retained",str(result["receipts"]))
             self.assertEqual(Model.calls, 2)
             self.assertIn(b"Reviewed guidance", invoke("brief", "APP-1"))
             self.assertEqual([event["kind"] for event in call(

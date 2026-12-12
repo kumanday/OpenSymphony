@@ -182,6 +182,7 @@ fn graph_claims_require_supported_quotes_and_bounded_extraction() {
         key_env: "OPENSYMPHONY_SEED_KEY".into(),
         model: "test".into(),
         max_requests: 1,
+        timeout_seconds: None,
         max_input_tokens: 2000,
         max_output_tokens: 500,
         input_micros_per_million: 1000000,
