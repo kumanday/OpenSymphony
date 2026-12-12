@@ -548,17 +548,62 @@ export function isConceptDetailStale(
   return state.staleConceptDetailKeys.includes(conceptDetailKey(bundleId, conceptId));
 }
 
+const views = new WeakMap<GraphState, MemoryGraphSnapshot>();
+const partitions = new WeakMap<MemoryGraphSnapshot, MemoryGraphSnapshot>();
+
+// Split oversized groups before filtering so a drilled page keeps a stable
+// identity. Include ungrouped records even when the root is filtered away.
+function navigableSnapshot(source: MemoryGraphSnapshot): MemoryGraphSnapshot {
+  if (source.nodes.length < graphOverviewNodeThreshold) return source;
+  const cached = partitions.get(source);
+  if (cached) return cached;
+  const communities: MemoryGraphSnapshot["communities"] = [];
+  const assigned = new Set<string>();
+  const reserved = new Set([...source.nodes, ...source.communities].map(n => n.id));
+  const page = (id: string, label: string, members: string[]) => {
+    const sorted = [...members].sort();
+    for (let i = 0; i < sorted.length; i += 500) {
+      let key = `page:${id}:${i}`;
+      while (reserved.has(key)) key += "-";
+      reserved.add(key);
+      const ids = sorted.slice(i, i + 500);
+      communities.push({ id: key, label: `${label} · ${i+1}–${i+ids.length}`, node_ids: ids, concept_count: 0 });
+    }
+  };
+  for (const group of source.communities) {
+    for (const id of group.node_ids) assigned.add(id);
+    if (group.node_ids.length >= graphOverviewNodeThreshold) page(group.id, group.label, group.node_ids);
+    else communities.push(group);
+  }
+  const others = new Map<string, string[]>();
+  for (const node of source.nodes) {
+    if (node.kind === "bundle" || assigned.has(node.id)) continue;
+    const ids = others.get(node.kind) ?? [];
+    ids.push(node.id);
+    others.set(node.kind, ids);
+  }
+  for (const [kind, ids] of others) page(kind, "Other " + kind + " records", ids);
+  const result = { ...source, communities };
+  partitions.set(source, result);
+  return result;
+}
+
 export function visibleGraphSnapshot(state: GraphState): MemoryGraphSnapshot | null {
   const snapshot = currentGraphSnapshot(state);
   if (!snapshot) return null;
-  const visible = applyGraphFilters(snapshot, state.filters, state.mode, state.focusedNodeId, state.neighborhoodDepth);
-  if (visible.nodes.length < graphOverviewNodeThreshold) return visible;
-  if (visible.nodes.some((n) => n.kind === "bundle")) return createCommunityOverviewSnapshot(visible);
-  const root = snapshot.nodes.find((n) => n.kind === "bundle" && n.bundle_id === visible.bundle_id);
-  if (!root) return visible;
-  const overview = createCommunityOverviewSnapshot({ ...visible, nodes: [root, ...visible.nodes] });
-  return { ...overview, nodes: overview.nodes.filter((n) => n.kind !== "bundle")
-    .map((n) => ({ ...n, metrics: { ...n.metrics!, indegree: 0 } })), edges: [] };
+  const cached = views.get(state);
+  if (cached) return cached;
+  const visible = applyGraphFilters(navigableSnapshot(snapshot), state.filters, state.mode, state.focusedNodeId, state.neighborhoodDepth);
+  let result = visible;
+  if (visible.nodes.length >= graphOverviewNodeThreshold) {
+    const root = visible.nodes.find(n => n.kind === "bundle");
+    const overview = communityOverview(visible, root);
+    const selected = new Set(state.selectedNodeIds);
+    const pinned = visible.nodes.filter(n => selected.has(n.id) && n.kind !== "bundle" && !overview.nodes.some(g => g.id === n.id));
+    result = pinned.length ? { ...overview, nodes: [...overview.nodes, ...pinned] } : overview;
+  }
+  views.set(state, result);
+  return result;
 }
 
 export function createCommunityOverviewSnapshot(snapshot: MemoryGraphSnapshot): MemoryGraphSnapshot {
@@ -566,7 +611,10 @@ export function createCommunityOverviewSnapshot(snapshot: MemoryGraphSnapshot): 
   if (bundleNodes.length !== 1 || bundleNodes[0]?.bundle_id !== snapshot.bundle_id) {
     throw new Error("Community overview requires a single bundle node matching snapshot.bundle_id");
   }
-  const bundle = bundleNodes[0];
+  return communityOverview(snapshot, bundleNodes[0]);
+}
+
+function communityOverview(snapshot: MemoryGraphSnapshot, bundle?: MemoryGraphNode): MemoryGraphSnapshot {
   const nodesById = new Map(snapshot.nodes.map((node) => [node.id, node]));
   const normalizedCommunities = snapshot.communities
     .map((community) => {
@@ -594,7 +642,7 @@ export function createCommunityOverviewSnapshot(snapshot: MemoryGraphSnapshot): 
       warning_count: warningCount,
       frontmatter_summary: { concept_count: community.concept_count },
       unknown_frontmatter: {},
-      body_preview: `${community.concept_count} concepts`,
+      body_preview: `${members.length} records · ${community.concept_count} concepts`,
       metrics: { indegree: bundle ? 1 : 0, outdegree: 0, community_id: community.id },
     };
   });

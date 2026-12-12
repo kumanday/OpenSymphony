@@ -26,7 +26,7 @@ import {
   worldNodesFor,
   type GraphCameraState,
 } from "../src/knowledge-graph-scene.js";
-import { computeGraphLayout, graphVizFixtureSnapshot } from "@opensymphony/graph";
+import { computeGraphLayout, createScaleGraphSnapshot, graphVizFixtureSnapshot } from "@opensymphony/graph";
 
 const viewport = { width: 1200, height: 700 };
 
@@ -336,4 +336,17 @@ describe("graph viz fixture", () => {
     // Determinism: rebuilding module state elsewhere must not shift ids.
     expect(graphVizFixtureSnapshot.nodes[0].id).toBe("bundle:viz-workbench");
   });
+});
+
+it("bounds hover labels on a 5000-neighbor hub", () => {
+  const graph = createScaleGraphSnapshot(5001);
+  const layout = computeGraphLayout(graph, {kind:"force", ...viewport});
+  const hub = layout.nodes[0]!.nodeId;
+  layout.edges = layout.nodes.slice(1).map((node,i) => ({
+    edgeId: String(i), sourceId: hub, targetId:node.nodeId, kind:"contains" as const,
+  }));
+  const scene = buildGraphScene({layout, viewport, communities:graph.communities, hoveredNodeId:hub,
+    selectedNodeIds:[], overrides:new Map(), camera:defaultCameraForLayout(layout,viewport)});
+  expect(scene.nodes.filter(n => n.labelAlpha > 0).length).toBeLessThanOrEqual(80);
+  expect(scene.nodes.some(n => n.emphasis === "hovered")).toBe(true);
 });

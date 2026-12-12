@@ -78,6 +78,27 @@ describe("@opensymphony/graph", () => {
     expect(results.map((result) => result.concept_id)).toEqual(["issues/COE-465", "tag:graph-view"]);
   });
 
+  it("partitions a rootless 20k projection and keeps a selected leaf reachable", () => {
+    const large = createScaleGraphSnapshot(20_000);
+    const nodes = large.nodes.filter(n => n.kind === "concept");
+    const snapshot = { ...large, nodes, communities: [
+      { id: "big", label: "Big group", node_ids: nodes.slice(1).map(n => n.id), concept_count: nodes.length - 1 },
+    ]};
+    const base = graphReducer(initialGraphState, { type: "SNAPSHOT_LOADED", snapshot });
+    const leaf = nodes[0]!.id;
+    const state = graphReducer(base, { type:"SELECTION_SET", nodeIds:[leaf] });
+    const view = visibleGraphSnapshot(state)!;
+    expect(view.nodes.length).toBeLessThan(50);
+    expect(view.edges).toHaveLength(0);
+    expect(view.nodes.some(n => n.id === leaf)).toBe(true);
+    expect(new Set(view.communities.flatMap(g => g.node_ids)).size).toBe(nodes.length);
+    for (const group of [view.communities[0]!, view.communities.at(-1)!]) {
+      const page = visibleGraphSnapshot(graphReducer(base, {type:"COMMUNITY_SELECTED",communityId:group.id}))!;
+      expect(page.nodes.length).toBe(group.node_ids.length);
+      expect(page.nodes.length).toBeLessThanOrEqual(500);
+    }
+  });
+
   it("covers scale fixtures and defaults very large graphs to community overview", () => {
     const small = createScaleGraphSnapshot(500);
     const smallLayout = computeGraphLayout(small, { kind: "force", width: 960, height: 540 });
