@@ -425,9 +425,8 @@ Use this only when completion is blocked by missing required tools or missing au
     - Run the full PR feedback sweep protocol.
     - Confirm PR checks are passing (green) after the latest changes.
     - Confirm every required ticket-provided validation/test-plan item is explicitly marked complete in the workpad.
-    - Complete all eight full automated scans when a provider is active. Repeat
-      the bounded check-address-verify loop until no outstanding comments remain
-      and checks are fully passing.
+    - Stop after a clean scan. At the eight-scan limit, verify any remaining
+      fixes by exact-commit local review. Resolve feedback and rerun checks.
     - Re-open and refresh the workpad before state transition so `Plan`, `Acceptance Criteria`, and `Validation` exactly match completed work.
 12. Only then move issue to `Human Review`.
     - Exception: if blocked by missing required non-GitHub tools/auth per the blocked-access escape hatch, move to `Human Review` with the blocker brief and explicit unblock actions.
@@ -454,9 +453,8 @@ Use this only when completion is blocked by missing required tools or missing au
    - a new top-level PR comment is actionable feedback
    - a failing required PR check is actionable feedback even if no human comment was left
 5. If any actionable feedback or failing required check is present, move the issue to `Rework` and follow the rework flow.
-   - The eight automated scans are already complete before `Human Review`.
-     Review code changes made after that point with exact-commit local review;
-     do not start a ninth automated scan.
+   - Preserve the review ledger through rework. At the eight-scan limit,
+     review subsequent changes locally against the exact commit.
    - Do not wait for an inline review comment when a Linear comment, top-level PR comment, or failing check already requires action.
 6. If approved, human moves the issue to `Merging`.
 7. When the issue is in `Merging`, first inspect the attached PR state.
