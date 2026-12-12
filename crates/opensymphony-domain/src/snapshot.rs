@@ -238,6 +238,8 @@ pub struct OrchestratorSnapshot {
         Vec<crate::opensymphony_gateway_schema::approval::OperatorInteraction>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hierarchy: BTreeMap<String, HierarchyStateSnapshot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dispatch_reasons: BTreeMap<String, String>,
 }
 
 impl OrchestratorSnapshot {
@@ -265,6 +267,7 @@ impl OrchestratorSnapshot {
             issues,
             operator_interactions: Vec::new(),
             hierarchy: BTreeMap::new(),
+            dispatch_reasons: BTreeMap::new(),
         }
     }
 }

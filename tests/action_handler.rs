@@ -73,6 +73,7 @@ fn fixture_snapshot(
             blocked: false,
             hierarchy_generation: None,
             hierarchy_blocked_reason: None,
+            dispatch_reason: None,
             repository_binding: None,
             blocked_by: Vec::new(),
             server_base_url: None,

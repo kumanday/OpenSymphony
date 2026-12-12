@@ -74,6 +74,8 @@ pub struct TaskGraphRuntimeOverlay {
     /// Blocker or dependency summary when the node is blocked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocker_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_reason: Option<String>,
 }
 
 /// Compact summary of file changes produced by a run.

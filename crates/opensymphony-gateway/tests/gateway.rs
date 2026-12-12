@@ -746,6 +746,7 @@ fn fixture_snapshot(step: u64) -> DaemonSnapshot {
             blocked: false,
             hierarchy_generation: None,
             hierarchy_blocked_reason: None,
+            dispatch_reason: None,
             repository_binding: None,
             blocked_by: Vec::new(),
             server_base_url: Some("http://127.0.0.1:3000".to_owned()),
@@ -844,6 +845,7 @@ fn fixture_snapshot_rich(step: u64) -> DaemonSnapshot {
                 blocked: false,
                 hierarchy_generation: None,
                 hierarchy_blocked_reason: None,
+                dispatch_reason: None,
                 repository_binding: None,
                 blocked_by: Vec::new(),
                 server_base_url: None,
@@ -895,6 +897,7 @@ fn fixture_snapshot_rich(step: u64) -> DaemonSnapshot {
                 blocked: false,
                 hierarchy_generation: None,
                 hierarchy_blocked_reason: None,
+                dispatch_reason: None,
                 repository_binding: None,
                 blocked_by: Vec::new(),
                 server_base_url: Some("http://127.0.0.1:3001".to_owned()),
@@ -997,6 +1000,7 @@ fn fixture_snapshot_rich(step: u64) -> DaemonSnapshot {
                 blocked: false,
                 hierarchy_generation: None,
                 hierarchy_blocked_reason: None,
+                dispatch_reason: None,
                 repository_binding: None,
                 blocked_by: Vec::new(),
                 server_base_url: Some("http://127.0.0.1:3002".to_owned()),
@@ -1048,6 +1052,7 @@ fn fixture_snapshot_rich(step: u64) -> DaemonSnapshot {
                 blocked: false,
                 hierarchy_generation: None,
                 hierarchy_blocked_reason: None,
+                dispatch_reason: None,
                 repository_binding: None,
                 blocked_by: Vec::new(),
                 server_base_url: Some("http://127.0.0.1:3003".to_owned()),
@@ -1099,6 +1104,7 @@ fn fixture_snapshot_rich(step: u64) -> DaemonSnapshot {
                 blocked: true,
                 hierarchy_generation: None,
                 hierarchy_blocked_reason: None,
+                dispatch_reason: None,
                 repository_binding: None,
                 blocked_by: vec!["COE-300".to_owned()],
                 server_base_url: None,
@@ -5446,7 +5452,7 @@ async fn gateway_serves_run_validation_with_modified_files() {
         .expect("decode run validation");
 
     assert_eq!(response.run_id, "COE-301");
-    assert_eq!(response.overall_status, ValidationStatus::Passed);
+    assert_eq!(response.overall_status, ValidationStatus::Unknown);
     assert!(response.commands.is_empty());
     assert!(response.evidence.is_empty());
 

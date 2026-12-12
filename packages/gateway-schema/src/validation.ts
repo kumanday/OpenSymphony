@@ -12,6 +12,7 @@ import { GATEWAY_SCHEMA_VERSION } from "./version.js";
 
 /** Status of a validation command or evidence item. */
 export type ValidationStatus =
+  | "unknown"
   | "pending"
   | "running"
   | "passed"

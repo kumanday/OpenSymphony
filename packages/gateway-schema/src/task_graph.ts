@@ -65,6 +65,7 @@ export interface TaskGraphNodeRuntimeOverlay {
   diff_summary?: unknown;
   validation_status?: string;
   blocker_summary?: string;
+  dispatch_reason?: string;
 }
 
 /** Flat list response for a project task graph. */

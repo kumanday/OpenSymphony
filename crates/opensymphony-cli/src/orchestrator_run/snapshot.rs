@@ -69,6 +69,10 @@ pub(super) fn map_snapshot(
                     terminal_states,
                     generated_at,
                     snapshot.hierarchy.get(issue.issue.id.as_str()),
+                    snapshot
+                        .dispatch_reasons
+                        .get(issue.issue.id.as_str())
+                        .cloned(),
                     &snapshot.operator_interactions,
                 )
             })
@@ -101,6 +105,7 @@ fn map_issue(
     terminal_states: &HashSet<String>,
     generated_at: DateTime<Utc>,
     hierarchy: Option<&crate::opensymphony_domain::HierarchyStateSnapshot>,
+    dispatch_reason: Option<String>,
     operator_interactions: &[crate::opensymphony_gateway_schema::approval::OperatorInteraction],
 ) -> IssueSnapshot {
     let runtime_state = match issue.runtime.state {
@@ -348,6 +353,7 @@ fn map_issue(
         repository_binding,
         hierarchy_generation: hierarchy.map(|state| state.generation),
         hierarchy_blocked_reason: hierarchy_blocked,
+        dispatch_reason,
         blocked_by: issue
             .issue
             .blocked_by

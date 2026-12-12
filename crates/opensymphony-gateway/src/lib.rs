@@ -174,6 +174,39 @@ impl LinearTaskGraphClient for crate::opensymphony_linear::LinearClient {
     }
 }
 
+// Only concurrent identical reads on this tracker client share a scan.
+// The last reader drops the result. Mutations and profile changes cannot
+// reuse a TTL cache containing stale project data.
+type TaskScan = tokio::sync::OnceCell<Result<Vec<TrackerIssue>, String>>;
+struct SharedTaskGraphClient {
+    inner: Arc<dyn LinearTaskGraphClient>,
+    scans: Mutex<HashMap<Vec<String>, std::sync::Weak<TaskScan>>>,
+}
+#[async_trait]
+impl LinearTaskGraphClient for SharedTaskGraphClient {
+    async fn issues_by_identifiers(&self, ids: &[String]) -> Result<Vec<TrackerIssue>, String> {
+        self.inner.issues_by_identifiers(ids).await
+    }
+    async fn task_graph_issues(&self, ids: &[String]) -> Result<Vec<TrackerIssue>, String> {
+        let scan = {
+            let mut scans = self
+                .scans
+                .lock()
+                .map_err(|_| "task scan unavailable".to_string())?;
+            scans.retain(|_, slot| slot.strong_count() > 0);
+            let slot = scans.entry(ids.to_vec()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let scan = Arc::new(TaskScan::new());
+                *slot = Arc::downgrade(&scan);
+                scan
+            })
+        };
+        scan.get_or_init(|| self.inner.task_graph_issues(ids))
+            .await
+            .clone()
+    }
+}
+
 fn stream_error_from_journal_error(err: &JournalError, cursor_sequence: u64) -> StreamError {
     match err {
         JournalError::InvalidCursor { .. } => StreamError::cursor_not_found(cursor_sequence),
@@ -803,7 +836,12 @@ impl GatewayServer {
         mut self,
         client: Option<Arc<dyn LinearTaskGraphClient>>,
     ) -> Self {
-        self.linear_task_graph = client;
+        self.linear_task_graph = client.map(|inner| {
+            Arc::new(SharedTaskGraphClient {
+                inner,
+                scans: Mutex::default(),
+            }) as Arc<dyn LinearTaskGraphClient>
+        });
         self
     }
 
@@ -5044,6 +5082,7 @@ fn build_runtime_overlay(
         diff_summary,
         validation_status: None,
         blocker_summary,
+        dispatch_reason: issue.dispatch_reason.clone(),
     }
 }
 
@@ -5797,8 +5836,7 @@ fn validation_status_for_issue(
         return ValidationStatus::Pending;
     }
     match (issue.runtime_state, issue.last_outcome) {
-        (_, Outcome::Completed) => ValidationStatus::Passed,
-        (_, Outcome::Failed) | (_, Outcome::Canceled) => ValidationStatus::Failed,
+        (_, Outcome::Completed | Outcome::Failed | Outcome::Canceled) => ValidationStatus::Unknown,
         (State::Running, _) if has_file_changes => ValidationStatus::Running,
         (State::Running, _)
         | (State::Paused, _)
@@ -7149,6 +7187,7 @@ exit 2
             blocked: false,
             hierarchy_generation: None,
             hierarchy_blocked_reason: None,
+            dispatch_reason: None,
             repository_binding: None,
             blocked_by: Vec::new(),
             server_base_url: if flags.harness {
@@ -7661,33 +7700,42 @@ exit 2
     }
 
     #[test]
-    fn validation_status_completed_is_passed() {
+    fn validation_status_completed_without_checks_is_unknown() {
         let issue = issue_with_outcome_and_files(
             ControlPlaneIssueRuntimeState::Running,
             ControlPlaneWorkerOutcome::Completed,
             vec![file_change("src/main.rs")],
         );
-        assert_eq!(validation_status_for_test(&issue), ValidationStatus::Passed);
+        assert_eq!(
+            validation_status_for_test(&issue),
+            ValidationStatus::Unknown
+        );
     }
 
     #[test]
-    fn validation_status_failed_is_failed() {
+    fn validation_status_failed_without_checks_is_unknown() {
         let issue = issue_with_outcome_and_files(
             ControlPlaneIssueRuntimeState::Running,
             ControlPlaneWorkerOutcome::Failed,
             vec![file_change("src/main.rs")],
         );
-        assert_eq!(validation_status_for_test(&issue), ValidationStatus::Failed);
+        assert_eq!(
+            validation_status_for_test(&issue),
+            ValidationStatus::Unknown
+        );
     }
 
     #[test]
-    fn validation_status_canceled_is_failed() {
+    fn validation_status_canceled_without_checks_is_unknown() {
         let issue = issue_with_outcome_and_files(
             ControlPlaneIssueRuntimeState::Running,
             ControlPlaneWorkerOutcome::Canceled,
             vec![file_change("src/main.rs")],
         );
-        assert_eq!(validation_status_for_test(&issue), ValidationStatus::Failed);
+        assert_eq!(
+            validation_status_for_test(&issue),
+            ValidationStatus::Unknown
+        );
     }
 
     #[test]
