@@ -1,105 +1,85 @@
-# Knowledge Graph Specification
+# Knowledge Graph technical specification
 
-Status: draft
+**Draft · 11 December 2026 · Shared desktop and web clients**
 
-Source basis: [Open Knowledge Format v0.1 draft](https://github.com/GoogleCloudPlatform/knowledge-catalog/blob/main/okf/SPEC.md), the OpenSymphony OKF memory specification, and the current rich client gateway architecture.
-
-Reader: an OpenSymphony engineer designing the shared web and Tauri desktop Knowledge Graph experience.
-
-Post-read action: implement a client-side Knowledge Graph that visualizes OKF memory bundles and LLM wiki concepts through stable gateway data contracts, with Three.js rendering where scale and interaction justify it.
+Read the [visual and interaction design](graph-visualization-design.md) alongside
+this specification. It describes the screens and the five-stop fixture journey.
+This document defines the proposed behavior for engineers implementing the
+renderer and reviewers verifying it. [Graph View](../graph-view.md) describes
+the running workbench.
 
 ## 1. Summary
 
-OpenSymphony should provide a first-class Knowledge Graph for OKF bundles. The tool is similar in spirit to Obsidian Graph View, but it is purpose-built for agent memory, work graph context, code intelligence, and hosted/private visibility rules.
+Use a stable two-dimensional map of project memory. Draw geometry with Canvas
+2D. Draw real HTML area buttons, labels and the selected relationship card
+through HTML-in-Canvas where supported. A positioned DOM layer uses identical
+elements, measurements, coordinates and interaction semantics elsewhere.
 
-The graph view lets users:
-
-- See bundles, concepts, directories, tags, citations, source refs, and cross-bundle relationships.
-- Navigate from project memory to issue capsules, topic docs, repository facets, code context, and references.
-- Inspect frontmatter in a polished human-readable panel.
-- Find graph communities and understand why they exist.
-- Move fluidly between graph overview, focused neighborhoods, and concept reading.
-
-The viewer is a client surface. It must not mutate orchestrator state or bypass memory visibility rules.
+The [AI-COE publications map](https://ai-coe.trilogy.com/publications/)
+provides the visual reference. Its frozen archive has 213 posts, 13 subjects,
+curated relationships and six reading paths. OpenSymphony serves changing,
+permission-scoped catalogs. It must preserve identity across refreshes and
+distinguish recorded evidence from a suggested reading order.
 
 ## 2. Goals
 
-1. Make OKF bundle structure visually navigable for humans.
-2. Support both local Tauri desktop and browser-hosted web clients through shared frontend code.
-3. Use the OpenSymphony Gateway or memory server as the data boundary.
-4. Render large graphs smoothly with a Three.js/WebGL path and worker-based layout.
-5. Show frontmatter as meaningful metadata, not raw YAML by default.
-6. Help users discover graph communities, stale areas, disconnected concepts, and high-leverage bridges.
-7. Preserve accessibility through keyboard navigation, list views, and non-canvas summaries.
+- Recognize a project area by position and name across searches, drill-downs,
+  time changes and live updates.
+- Trace a capsule to its supporting work, links, citations and code. Make
+  every relationship inspectable in both directions.
+- Preserve the [Open Knowledge Format](okf-memory-spec.md) model, accessible
+  search, deep links, keyboard operation and native/HTTP parity.
+- Bound scene work by what a person can read and interact with in the viewport.
 
-## 3. Non-Goals
+## 3. Boundaries
 
-- Do not edit scheduling state, Linear state, or orchestrator internals from the graph.
-- Do not make graph rendering the source of truth for memory links.
-- Do not require Three.js for every small graph; SVG or Canvas fallback may be enough for tiny fixtures.
-- Do not infer strong semantic meaning from plain Markdown links. OKF links are relationships, but the surrounding prose owns the precise meaning.
-- Do not expose private concepts, local paths, source snapshots, or frontmatter fields to unauthorized clients.
+Knowledge Graph and [Code Graph](code-graph-view-spec.md) use the
+[shared visualization engine](graph-visualization-engine.md). Each owns
+its query contract, identity, filters and reader content. Task Graph keeps
+its scheduling view and run inspector.
 
-## 4. Users And Workflows
+Keep graphical operations read-only. The orchestrator owns scheduling. Use
+gateway data and existing application commands for navigation. Graph
+browsing needs no agent calls, local filesystem scans, new credentials,
+external fonts or remote graph service. Preserve the CLI and default Cargo
+installation.
 
-### 4.1 Operator
+## 4. Users and workflows
 
-The operator wants to answer:
+| Entry | Result | Return target |
+| --- | --- | --- |
+| Operator opens Knowledge Graph | Atlas, available paths and scoped diagnostics | Previous graph surface |
+| Maintainer opens a completed task capsule | Selected concept, incident relationships and summary | Same task page, row and query |
+| Reviewer follows a path | Numbered stops with evidence for each hop | Prior filters, date, camera and rail scroll |
+| Developer follows a symbol source | Code Graph at the referenced repository and symbol, or explicitly labeled file fallback | Exact capsule and source row |
 
-- What does OpenSymphony remember about this project?
-- Which issues, milestones, and topic areas are connected?
-- What changed recently?
-- Which memory records are stale, isolated, or warning-heavy?
+## 5. Product shape
 
-### 4.2 Implementation Agent Supervisor
+The window contains a compact shell, one rail and one map. The rail switches
+among discovery, results, an ordered path and the reader. The selected concept
+also gets a bounded in-scene card. Reserve its footprint before placing other
+labels. Compact layouts use the reader sheet for these details.
 
-The supervisor wants to answer:
+Keep the public graph modes. Each uses the same stable coordinates for a given
+level of detail. Modes express navigation intent, independently of the camera.
 
-- What context would an agent receive for this issue?
-- Which prior decisions connect to the files or areas the agent is about to touch?
-- Which source refs support a memory claim?
-
-### 4.3 Technical Lead
-
-The technical lead wants to answer:
-
-- Which subsystems have dense historical context?
-- Which work items created cross-cutting design decisions?
-- Which repositories, areas, and milestones form communities?
-
-## 5. Product Shape
-
-The primary view is a dense operational workspace, not a landing page.
-
-Recommended standalone layout:
-
-- Left rail: bundle selector, scope filters, saved views, graph metrics.
-- Center: full-bleed graph canvas.
-- Right inspector: selected concept, frontmatter summary, links, citations, source refs, and body preview.
-- Bottom strip: selection path, active filters, layout status, and community legend.
-
-In the current desktop run workspace, the initial user-facing label is
-`Knowledge Graph` and the first mount point is the left navigation pane as a
-peer toggle with `Task Graph`. Keep the run-detail Inspector scoped to Diff and
-Activity. A modal or expanded presentation can be added later if the docked
-left-pane graph proves too cramped for large neighborhoods.
-
-Primary modes:
-
-| Mode | Purpose |
+| Mode | Behavior |
 | --- | --- |
-| Atlas | Shows all accessible bundles and cross-bundle links. |
-| Bundle | Shows one bundle with directory hierarchy and concept links. |
-| Community | Focuses one detected community and its boundary edges. |
-| Neighborhood | Shows a selected concept and N-hop related concepts. |
-| Timeline | Highlights recently created or updated concepts. |
-| Evidence | Emphasizes citations, source refs, and mirrored references. |
+| Atlas | Named groups and their strongest visible connections within the selected bundle. Bundle selection switches the data scope. |
+| Bundle | Browse directory containment in the rail. Highlight members on the map. |
+| Community | Match every membership, including secondary ones. Keep surrounding areas dim for orientation. |
+| Neighborhood | Explicitly expand one or two hops from the selected concept using chosen link families. Highlight off-group destinations. |
+| Timeline | Expose the cumulative UTC date control, available with the other views. |
+| Evidence | Prioritize source, citation and resource records and show incoming and outgoing links. |
 
-## 6. Graph Model
+Track the active path, search, date cutoff and selection independently.
+Changing the primary mode preserves compatible filters. A deep link outside
+the current filter opens a separate navigation entry, preserving the earlier
+view for Back.
+
+## 6. Graph model
 
 ### 6.1 Nodes
-
-Required node kinds:
 
 | Kind | Description |
 | --- | --- |
@@ -112,7 +92,7 @@ Required node kinds:
 | `source_ref` | Linear issue, GitHub PR, merge SHA, source snapshot, or similar support. |
 | `community` | Detected graph community, used as an overlay or virtual node. |
 
-Concept nodes carry:
+Concept fields include the following when available. Preserve unknown types and optional fields.
 
 - bundle ID
 - concept ID
@@ -129,11 +109,9 @@ Concept nodes carry:
 - frontmatter summary
 - unknown frontmatter fields
 - body preview
-- metrics such as indegree, outdegree, PageRank, and community ID
+- metrics such as indegree, outdegree, degree, centrality, bridge score and community ID
 
 ### 6.2 Edges
-
-Required edge kinds:
 
 | Kind | Direction | Source |
 | --- | --- | --- |
@@ -145,17 +123,20 @@ Required edge kinds:
 | `describes_resource` | concept to resource | Frontmatter resource URI. |
 | `scoped_to` | concept to work graph node | OpenSymphony scope refs. |
 | `source_supported_by` | concept to source ref | OpenSymphony source refs. |
-| `same_resource` | concept to concept | Shared canonical resource, derived by catalog. |
+| `same_resource` | concept to concept | Shared canonical resource, symmetric despite storage order. |
+| `depends_on`, `reported` | task to predecessor, task to claim revision | Tracker dependency and recorded engineering finding. |
+| `supported_by`, `specified_by`, `applies_to` | claim revision to evidence, test or symbol version | Verified typed path with source revision and locator. |
+| `supersedes`, `contradicts` | claim revision to claim revision | Recorded replacement or cited conflict. |
 
-`markdown_link` edges should remain untyped unless a producer supplies additional metadata. The UI can show link context snippets, but it should avoid pretending the link means "depends on" or "blocks" unless that relation came from typed metadata.
+Use “links to” for `markdown_link`. Reserve “blocks”, “depends on” and other causal verbs for explicitly typed, evidenced records. Keep unknown edge kinds in diagnostics with a generic label and no assumed direction.
 
-Broken Markdown links should appear as dim unresolved targets when useful. They are not malformed concepts.
+Report unresolved links from the accessible source before pruning missing graph endpoints. Never create a navigable target or expose a hidden record to explain one.
 
-## 7. Data Contracts
+## 7. Data contracts
 
 The client should not parse private files directly during normal operation. It should consume versioned DTOs from the gateway or memory server.
 
-### 7.1 Bundle List
+### 7.1 Bundle list
 
 ```json
 {
@@ -173,7 +154,10 @@ The client should not parse private files directly during normal operation. It s
 }
 ```
 
-### 7.2 Graph Snapshot
+### 7.2 Graph snapshot
+
+Empty collections illustrate the envelope. Populated snapshots use the
+node, edge and membership contracts in section 6.
 
 ```json
 {
@@ -188,7 +172,7 @@ The client should not parse private files directly during normal operation. It s
 }
 ```
 
-### 7.3 Concept Detail
+### 7.3 Concept detail
 
 ```json
 {
@@ -207,7 +191,7 @@ The client should not parse private files directly during normal operation. It s
 }
 ```
 
-Recommended gateway endpoints:
+### 7.4 Gateway reads and updates
 
 - `GET /api/v1/memory/bundles`
 - `GET /api/v1/memory/bundles/{bundle_id}/graph`
@@ -217,24 +201,21 @@ Recommended gateway endpoints:
 - event stream kind `memory_graph_updated`
 
 All memory graph responses are versioned with `schema_version`. The initial
-local bundle ID is `local-default`; hosted adapters may expose additional bundle
+local bundle ID is `local-default`. Hosted adapters may expose additional bundle
 IDs later without changing the DTO shape.
 
 Read endpoints accept `visibility=public` to return only public concepts, or
 `visibility=all_accessible` to make the default local-accessible scope explicit.
 The default local loopback mode returns concepts accessible to the local process.
-`visibility=private` is intentionally rejected because it is ambiguous: private
-does not mean "only private concepts" in the local gateway contract. Hosted
+`visibility=private` is rejected. Hosted
 gateway adapters must resolve credentials to an equivalent accessible scope
 before calling the DTO boundary. DTOs must not expose absolute local paths or
-`.opensymphony/memory/` paths; concept path fields are bundle-relative display
+`.opensymphony/memory/` paths. Concept path fields are bundle-relative display
 paths only, and body/snippet fields are redacted at the server boundary.
 
-`GET /api/v1/memory/search` is global across the caller's accessible concepts in
-the v1 contract. It accepts `query` or `q`, `limit`, and the same visibility
-filter, but it does not yet accept bundle, community, area, or project scope
-filters. Scoped search can be added compatibly by extending the query object
-without changing the response DTO shape.
+Search binds the caller's granted scope before applying query, visibility,
+bundle, community, area, project and result limits. Return scope, graph
+generation and coverage with the results.
 
 `memory_graph_updated` uses the gateway event journal envelope and carries this
 payload:
@@ -248,245 +229,240 @@ payload:
 }
 ```
 
-Servers publish `memory_graph_updated` after memory capture, OKF import, or
-catalog reindex operations make a new graph snapshot available. The payload
-cursor uses the same strictly monotonic timestamp-derived sequence as graph
-snapshots, including same-tick collision protection, so stream consumers can
-compare `sequence > last_seen` without depending on hash ordering.
+Treat `memory_graph_updated` as invalidation. Keep the event journal replay
+cursor separate from the graph snapshot cursor. Neither is a content hash.
+A read can advance the snapshot cursor without changing a single record.
+Retain periodic reconciliation if event delivery fails. Compare sequences
+only within a partition. The current Rust sequence can exceed JavaScript's
+safe integer range. Coalesce uncertain comparisons into a fresh scoped read,
+using a local request generation to reject late responses. Use a lossless
+representation if exact cross-language ordering is required.
 
-The same schemas can be used by a Tauri native adapter, loopback HTTP, or hosted HTTPS.
+### 7.5 Graph projection
 
-## 8. Rendering Architecture
+The first usable map must work from `MemoryGraphSnapshot` and lazy
+`MemoryConceptDetail`. Use the same `GraphDataAdapter` for fixtures, gateway
+HTTP and Tauri commands. Preserve the native camelCase request arguments.
+Do not depend on an additional query per node.
 
-### 8.1 Shared Frontend Package
+The [LadybugDB memory service](ladybug-memory-architecture.md) supplies
+the scoped records for the next major release. Include graph generation,
+claim revision, evidence locators and path coverage in the versioned contract.
+The desktop and web clients share the same set of predicates.
 
-Create a shared graph package for web and desktop clients. It should be transport-agnostic and receive graph DTOs plus callbacks.
+| Data | Display behavior | Producer responsibility |
+| --- | --- | --- |
+| Community member IDs | Full membership list and area filters | Explicit visual home plus a reason per assignment |
+| Directed edges, citations and source references | Typed display verbs, source links and reverse index | Verified predicate with a specific passage or revision locator |
+| Node timestamp | Cumulative known-date filter | Separate created, updated and captured times |
+| Node and edge IDs | Compare visible data and derive layout inputs | Stable bundle content version and per-concept detail version |
+| Snapshot links | Deterministic paths between chosen endpoints | Editorial question and ordered, evidence-backed stops |
 
-Responsibilities:
+Test the contract in Rust and TypeScript. Label missing evidence and unknown
+dates explicitly. A client must never infer passage text or chronological
+lineage from ordinary adjacency.
 
-- graph state reducer
-- graph layout worker
-- Three.js renderer
-- inspector components
-- search and filter state
-- keyboard navigation
-- accessibility fallback list
+Use structured keys internally. Concept identity is the bundle plus the exact
+concept ID. A community uses its exact community-list ID. Keep render node
+IDs and navigable IDs in separate fields. The gateway may emit a graph node
+prefixed with `community:` and the community list may itself carry a prefixed
+ID. Resolve against the list explicitly. Never strip a prefix from an
+arbitrary aggregate ID.
 
-### 8.2 Three.js Renderer
+A PR needs provider, canonical repository and PR number. A symbol needs
+repository and symbol key. Scope a citation ID to its owning concept unless
+the producer guarantees wider uniqueness. The gateway projection must
+disambiguate such entities before merging rows. When only ambiguous legacy
+IDs are available, retain the source on its own capsule and suppress any
+unverified shared diamond or route.
 
-Use Three.js when graphs exceed the comfortable DOM/SVG threshold or when 2.5D/3D interaction is valuable.
+## 8. Rendering architecture
 
-Default mode should be 2.5D with an orthographic camera:
+Use the [common projection, layout, Canvas 2D and HTML-in-Canvas contracts](graph-visualization-engine.md).
+The knowledge projector retains the original `MemoryGraphNode` and edge keys.
+Resolve area buttons from the membership index. Treat bundle and directory
+nodes as navigation and structural context. Coalesce a community graph record
+and its matching button into one addressable control. Never draw a duplicate
+isolated dot for the same community.
 
-- pan and zoom are primary
-- labels stay readable
-- depth separates clusters without making navigation disorienting
+Use the cluster preset for the atlas. Concept radius starts at 4 CSS pixels
+at reference zoom and grows with the square root of distinct direct concept
+neighbors, capped at 12. Count only resolved, direct concept links and
+citations to concepts. Exclude hierarchy, tags, resource fan-out and reading
+order. Label the measure in the key. Reuse the full authorized layout across
+user filters. At low zoom aggregate tightly packed marks, and expand on demand.
 
-Optional 3D mode can use perspective camera and orbit controls, but it should not be the default for operational work.
+## 9. Layout and community membership
 
-Rendering requirements:
+Assign one visual home per concept and retain the full membership set. The
+server's community list defines membership. A layout decision has no effect on
+capture, retrieval, documentation routing or the stored capsule.
 
-- Nodes use instanced geometry.
-- Edges use batched line geometry.
-- Labels use level-of-detail rules.
-- Hover and selection use GPU-friendly picking or a spatial index.
-- Large layouts run in a Web Worker.
-- The UI remains responsive while layout stabilizes.
+1. Prefer an explicitly identified primary area when it belongs to the
+   authorized membership set. Treat an ordinary `metrics.community_id` as a
+   hint. A projection that collects multiple sorted entries into one map
+   slot can pick a group solely by string order.
+2. If a record has one membership, use it. Otherwise rank candidate areas by
+   independent evidence, starting with explicit area labels and supported
+   repository associations, then direct neighbors in that area. Downweight
+   areas that cover most of the bundle. A shared milestone alone contributes
+   no placement weight. Preserve a still-valid previous home on equal scores,
+   then break ties deterministically by stable record and group key.
+3. For a cold start with only weak signals, mark the chosen location as a
+   layout grouping. Offer **Why here?** with its basis. Keep records without
+   any usable group in an unclassified region. Never infer a domain relation
+   from distance. Show at most two secondary links per concept at rest.
+4. Rank shared sources, resources and tags by distinct participants. Keep
+   only unambiguous entities with at least two participating concepts as
+   overview diamonds. Let users inspect singular evidence in the reader.
+   Keep important rare areas discoverable through search and the full list.
 
-Recommended libraries:
+For aggregation, derive the displayed representatives from matching members
+and keep their true IDs. An area-filtered graph need not contain a bundle
+node. Retain the root in navigation metadata. Count links between groups from
+distinct source edges. Expand the selected group using its original members.
+Never look up a removed concept to position an aggregate label.
 
-- Three.js for rendering.
-- A proven force-layout or graph library for layout and metrics.
-- A graph community package for Louvain or Leiden-style clustering.
+## 10. Interaction requirements
 
-Do not hand-roll force physics or community detection unless the dependency evaluation rejects available libraries.
+Use the [shared input and navigation model](graph-visualization-engine.md#6-interaction-and-navigation).
+Keep selection separate from preview and neighborhood focus. A keyboard focus
+event must never execute `NODE_FOCUSED` or add a committed selection.
 
-## 9. Layout And Community Detection
+### Search and counts
 
-Required layouts:
+Use snapshot labels, identifiers, tags and safe source metadata for immediate
+matching. Tokenize case-insensitively, require every query token and rank
+exact identifiers ahead of titles and secondary fields. Name the matched
+field. Apply all active facet families together. Within a facet accept any
+selected value, except explicit two-area comparison, which requires both.
+Exclude unresolved edges from traversal while keeping their warnings visible.
 
-- Force layout for exploratory graph view.
-- Hierarchical layout for bundle/directory containment.
-- Radial neighborhood layout for selected concepts.
-- Timeline layout for recency mode.
+Distinguish filtered concept totals, visible scene marks and whole-bundle
+diagnostics. Recompute stale counts and warning sums from matching concepts.
+A gateway search result outside the loaded bundle appears separately with
+its scope. Never present a filtered subset of a limited global response as
+an exhaustive scoped result.
 
-Community detection:
+### Reading paths
 
-- Compute communities from concept and typed auxiliary edges.
-- Let users choose whether tags, citations, and source refs participate in community detection.
-- Label communities from dominant concept types, tags, areas, or directories.
-- Show boundary edges that connect communities.
-- Let users pin, isolate, hide, or compare communities.
+A path has a stable key, question, ordered concept IDs and a basis. Distinguish
+an authored reading order from a computed link path. In the fixture, give
+the [five-stop example](graph-visualization-design.md#knowledge-graph-walkthrough)
+an explicit ordered definition beside the existing fixture. In live data,
+offer authored questions only if supplied by an authorized producer. Otherwise
+offer **Trace to…** between two chosen concepts.
 
-Graph metrics:
+For paths beyond loaded records, request a scoped path from the graph
+service. Show each verified predicate, its direction and its evidence.
+Within a loaded view search resolved directed links and citations with bounded
+breadth-first traversal, stable-ID tie breaks and at most six hops. Exclude
+shared tags, membership, containment, unresolved targets and co-occurrence.
+Offer reverse traversal explicitly and show the stored direction. State
+“No path in this view” if the filtered, bounded search finds none. Never
+join across filtered or missing stops. Leave an incomplete route navigable
+only in its supported segments, and provide a clear route reset.
 
-- degree
-- betweenness or bridge score
-- PageRank or centrality score
-- orphan count
-- broken-link count
-- stale concept count
-- warning count
+### Time and history
 
-## 10. Interaction Requirements
+Bucket valid node timestamps in UTC months, including empty intervals.
+Apply repository and other facets before computing the histogram. For a
+cutoff, include records strictly before the next month starts. Exclude
+undated records from playback and show their count with an explicit option
+to include them. Disable Play with fewer than two occupied intervals. Pause
+on navigation. Clear a selection excluded by a new cutoff and announce it.
+Latest restores the full dated and undated set. Recompute visible counts
+and incident links at each step without rerunning layout.
 
-Navigation:
+Keep the strict `opensymphony://memory/` bundle, community and concept URL
+formats. Pass a bare community ID directly from the resolved membership
+record. Concept IDs preserve internal path segments. Additional session
+history belongs to the app. Do not append query or fragment state to these
+URLs. Opening an unavailable target reports that outcome without falling back
+to an unrelated node.
 
-- click selects
-- double-click focuses neighborhood
-- keyboard arrows move between visible neighbors
-- command palette searches bundles, concepts, tags, resources, citations, and source refs
-- browser history or app history stores selected concept and filters
-- deep links open a bundle, concept, mode, and selection
+## 11. Reader and relationship card
 
-Filtering:
+Use the [reader design](graph-visualization-design.md#knowledge-graph-walkthrough).
+Show summary, freshness, available source, original Markdown, links, citations
+and provider references. Keep producer metadata and unknown frontmatter in
+expandable sections. A raw view represents the permitted fields, never
+unsanitized original YAML. Render the body with the existing allowlist.
 
-- bundle
-- concept type
-- tag
-- area
-- project
-- milestone
-- issue
-- repository
-- visibility
-- freshness
-- warning status
-- source kind
-- link kind
-- community
+Use the snapshot's directed edges to distinguish incoming and outgoing links.
+Detail arrays can lack direction. Show an undirected “Related” row when
+direction cannot be established. Use the source's recorded predicate when
+supported, otherwise the edge-kind verb. Show at most three distinct rows on
+the card, prioritizing the active step, direct citations and source support,
+then other explicit links. Deduplicate by source, predicate, target and
+locator. Keep the entire set available in the rail.
 
-Inspection:
+Open a code symbol only with unambiguous repository and symbol identity.
+A validated repository-relative file reference opens File instead. Show
+ambiguous, missing or stale destinations as such. Never present file
+co-occurrence as proof that a symbol changed.
 
-- right inspector renders frontmatter as sections and chips
-- raw YAML is available behind a toggle
-- Markdown body preview is readable and source-linked
-- citations and source refs are grouped and clickable
-- unknown frontmatter fields are preserved and shown in an advanced section
-- broken links have clear unresolved state
+## 12. Security and privacy
 
-Graph editing is out of scope for the first version. Future link editing must route through memory or docs authoring APIs and preserve OKF round-tripping.
-
-## 11. Frontmatter Presentation
-
-The default frontmatter view should be human-first:
-
-- Primary summary: title, type, description, timestamp, visibility, freshness.
-- Relationship chips: tags, areas, project, milestone, issue, repository.
-- Resource card: canonical URI with copy/open actions.
-- Source support: Linear, GitHub PR, merge SHA, snapshots, mirrored references.
-- System metadata: producer, schema version, capture time, docs sync status.
-- Advanced section: unknown keys rendered as formatted key/value rows.
-- Raw section: syntax-highlighted YAML for exact inspection.
-
-Design tone:
-
-- dense, calm, and operational
-- readable on desktop and browser
-- no decorative hero treatment
-- use color to encode meaning, not decoration
-- preserve enough contrast for long inspection sessions
-
-## 12. Security And Privacy
-
-The graph view must enforce the same visibility boundary as memory retrieval.
-
-Requirements:
-
-- Gateway filters private concepts before sending graph DTOs.
-- Hosted tokens cannot widen scope through client filters.
-- Local paths are hidden or normalized unless the client is authorized for local desktop mode.
-- Secret-like values in frontmatter are redacted before rendering.
-- Clipboard actions require explicit user interaction.
-- Tauri filesystem access is not required for normal graph browsing.
-- Any local-file open action uses a desktop capability gate.
+Filter inaccessible nodes, counts, source links, communities and route
+suggestions at the gateway before projection. Apply the shared scope-reset
+rules to cached details and background results. Keep unknown frontmatter
+subject to redaction. Clipboard, external links and local file actions need
+explicit user input and the applicable platform capability.
 
 ## 13. Accessibility
 
-Canvas-only graph views are not enough.
+Provide a searchable semantic list for every visible kind, with a separate
+ordered list for path stops. Keep all results reachable with paging or
+accessible virtualization. Announce the current bundle, active query, matching
+count, selected item and diagnostic summary. Provide keyboard actions for
+area selection, date stepping and relationship traversal. Support reduced
+motion and the [shared fallback behavior](graph-visualization-engine.md).
 
-Requirements:
+## 14. Performance targets
 
-- keyboard selection and navigation
-- searchable table/list alternative for visible nodes
-- screen-reader summary of selected graph, filters, and communities
-- inspector content uses semantic HTML
-- focus order is predictable
-- reduced-motion mode stops layout animation after initial stabilization
-- color is never the only signal for type, status, or community
+Use the shared 500 ms post-load and 100 ms cached selection targets. At
+5,000 concepts aggregate by viewport density and cap labels even when a
+hub is hovered. At 20,000 start with named, expandable groups. Distinguish
+client-side aggregation from transport cost. A bounded gateway response
+needs explicit coverage metadata before the client can claim full counts.
 
-## 14. Performance Targets
+## 15. Integration constraints
 
-Initial targets:
+Reuse fixture, HTTP and Tauri adapters. Keep event-triggered invalidation
+and reconciliation. Avoid refetching every open capsule on an unchanged
+snapshot. Use the committed graph generation, policy epoch and detail version
+to detect changes. A body edit must advance the affected detail version.
+Preserve scroll and loaded content during same-scope refresh.
 
-- 500 nodes: interactive within 500 ms after data load.
-- 5,000 nodes: usable with progressive layout and level-of-detail labels.
-- 20,000 nodes: supported through filtering, aggregation, and community overview, not full-label rendering.
-- Selection and inspector update under 100 ms for loaded concepts.
-- Filter changes show immediate busy state and stream incremental results where possible.
+## 16. Test plan
 
-Large graphs should default to community aggregation. The user can expand communities rather than receiving an unreadable hairball.
+Run the [shared engine checks](graph-visualization-engine.md#8-performance-and-acceptance).
+Extend the existing visualization fixture with dated records, undated
+records, multiple sources, unresolved links and high-overlap areas. Keep
+the baseline case unchanged. Verify the list and graph agree at each step.
+Check URL round trips for both `area:code-intelligence` and `community:1`.
+Test identical node IDs with renamed titles, new memberships, delayed detail
+responses and changed permissions.
 
-## 15. Implementation Phases
+## 17. Acceptance criteria
 
-### Phase 1: Read-Only OKF Graph
+- The standard workbench has 74 concepts and seven area controls. Selecting
+  Code Intelligence yields 16 members, one stale concept and one warning.
+  Concept names appear immediately. Counts stay correct on the list and map.
+- The fixture route retains five numbered stops. Selecting stop 4 shows
+  one outgoing and two incoming Markdown links with the correct direction.
+  The source at stop 2 opens from the reader. Back restores the prior path.
+- At overview scale, a concept-only filter works without a visible bundle
+  node. Each aggregate has an accessible name, count and expansion action.
+- A same-scope refresh cannot reset a panned camera or lose reader scroll.
+  A late result from an old profile cannot repaint the view.
+- All checks run against native drawable and overlay modes. The user can
+  complete the path using only keyboard controls and the list.
 
-- Add graph DTOs derived from OKF concepts.
-- Render bundle, directory, concept, tag, citation, and source-ref nodes.
-- Support pan, zoom, select, search, filter, and inspector.
-- Use fixture data in web and desktop builds.
+## 18. Decisions requiring additional data
 
-### Phase 2: Layouts And Communities
-
-- Move layout to a worker.
-- Add community detection and labels.
-- Add neighborhood, community, and evidence modes.
-- Add deep links and app history.
-
-### Phase 3: Live Memory Integration
-
-- Connect to live gateway or memory server.
-- Add `memory_graph_updated` event handling.
-- Support stale graph state and reindex warnings.
-- Enforce hosted visibility filtering.
-
-### Phase 4: Scale And Polish
-
-- Add aggregation for very large bundles.
-- Add minimap or overview lens.
-- Add comparative community view.
-- Add visual regression checks for desktop and browser.
-
-## 16. Test Plan
-
-Required tests:
-
-- OKF fixture graph extraction.
-- Broken-link rendering.
-- Unknown frontmatter rendering.
-- Visibility filtering.
-- Search and filter reducer behavior.
-- Community detection fixture stability.
-- Keyboard navigation.
-- Accessibility list fallback.
-- Web build excludes Tauri-only dependencies.
-- Desktop build uses the same DTO contract.
-- Playwright screenshot checks for desktop and browser viewports.
-- WebGL canvas nonblank checks for graph render.
-
-## 17. Acceptance Criteria
-
-- Users can open an accessible OKF bundle and see a navigable graph.
-- Users can select a concept and read human-friendly frontmatter without opening raw YAML.
-- Users can filter by type, tag, area, project, issue, repository, source kind, freshness, and community.
-- Users can switch between atlas, bundle, community, neighborhood, timeline, and evidence modes.
-- The graph handles private/public visibility correctly.
-- The component works in both Tauri desktop and browser clients through the same graph DTOs.
-- Three.js rendering is nonblank, responsive, and tested at desktop and mobile viewports.
-
-## 18. Open Questions
-
-1. Should the first graph API be served by the gateway, the memory MCP server, or both with shared DTOs?
-2. Should code-intelligence nodes be enabled by default, or hidden until the user opts into code context?
-3. Should local desktop mode support direct bundle opening from disk, or should all local browsing still go through the memory server?
-4. Which graph library should own layout and community detection after dependency review?
+Editorial paths, passage-level predicates and exact body-version
+invalidation require producer data beyond the minimal graph snapshot.
+Keep them independently discoverable by capability. The core visualization
+can ship with typed links, scoped exploration and explicit endpoint tracing.

@@ -2,6 +2,17 @@
 
 This document is the planning index for OpenSymphony. It is designed to be directly convertible into Linear issues.
 
+## Graph-native intelligence
+
+The [4.0 wave](tasks/graph-native-intelligence-v4-task-package.yaml) contains
+36 tasks across [nine milestones](tasks/milestones.md#graph-native-intelligence-40).
+Run correctness and storage in parallel. Start canvas work from the typed
+contracts. Join migration, semantic retrieval and graph journeys at the
+[release gates](specs/ladybug-memory-architecture.md#release-acceptance).
+Keep paid seed operations separate from conversion and publication.
+See the [implementation and verification record](graph-qualification.md) for
+the scope exercised locally and remaining release checks.
+
 ## 1. Planning principles
 
 - preserve Symphony semantics first

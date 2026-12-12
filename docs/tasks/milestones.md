@@ -345,3 +345,68 @@ Tasks:
 - OSYM-770 Contract And Local End-To-End Tests
 - OSYM-771 Web, Hosted, And Performance Tests
 - OSYM-772 Security, Accessibility, Documentation, And Developer Experience
+
+# Graph-native intelligence 4.0
+
+## M4.1: Runtime correctness
+
+- [OSYM-910 Profile isolation](osym-910-profile-isolation.md)
+- [OSYM-911 Run selection lifecycle](osym-911-run-selection-lifecycle.md)
+- [OSYM-912 Evidence based validation](osym-912-evidence-based-validation.md)
+
+## M4.2: Native graph storage
+
+- [OSYM-913 LadybugDB native integration](osym-913-ladybugdb-native-integration.md)
+- [OSYM-914 Typed graph schema](osym-914-typed-graph-schema.md)
+- [OSYM-915 Graph service lifecycle](osym-915-graph-service-lifecycle.md)
+- [OSYM-916 Code snapshot persistence](osym-916-code-snapshot-persistence.md)
+- [OSYM-917 Graph consumer cutover](osym-917-graph-consumer-cutover.md)
+
+## M4.3: Migration and project seeding
+
+- [OSYM-918 Offline source extraction](osym-918-offline-source-extraction.md)
+- [OSYM-919 Verified graph activation](osym-919-verified-graph-activation.md)
+- [OSYM-920 Archived evidence recapture](osym-920-archived-evidence-recapture.md)
+- [OSYM-921 Budgeted knowledge synthesis](osym-921-budgeted-knowledge-synthesis.md)
+- [OSYM-922 Seed review controls](osym-922-seed-review-controls.md)
+
+## M4.4: Semantic engineering memory
+
+- [OSYM-923 Engineering handoff](osym-923-engineering-handoff.md)
+- [OSYM-924 Evidence verification](osym-924-evidence-verification.md)
+- [OSYM-925 Claim revision lifecycle](osym-925-claim-revision-lifecycle.md)
+- [OSYM-926 Dependency guidance](osym-926-dependency-guidance.md)
+- [OSYM-927 Topic consolidation and feedback](osym-927-topic-consolidation-and-feedback.md)
+
+## M4.5: Shared canvas engine
+
+- [OSYM-928 Shared scene and contracts](osym-928-shared-scene-and-contracts.md)
+- [OSYM-929 Deterministic layout worker](osym-929-deterministic-layout-worker.md)
+- [OSYM-930 HTML in Canvas drawing](osym-930-html-in-canvas-drawing.md)
+- [OSYM-931 Accessible graph interaction](osym-931-accessible-graph-interaction.md)
+
+## M4.6: Knowledge and code experiences
+
+- [OSYM-932 Knowledge atlas](osym-932-knowledge-atlas.md)
+- [OSYM-933 Knowledge reader](osym-933-knowledge-reader.md)
+- [OSYM-934 Code repository exploration](osym-934-code-repository-exploration.md)
+- [OSYM-935 Code change investigation](osym-935-code-change-investigation.md)
+
+## M4.7: Connected investigations
+
+- [OSYM-936 Evidence traversal operations](osym-936-evidence-traversal-operations.md)
+- [OSYM-937 Cross graph destinations](osym-937-cross-graph-destinations.md)
+- [OSYM-938 Investigation history](osym-938-investigation-history.md)
+
+## M4.8: Operational intelligence
+
+- [OSYM-939 Bounded aggregation](osym-939-bounded-aggregation.md)
+- [OSYM-940 Independent refresh](osym-940-independent-refresh.md)
+- [OSYM-941 Dispatch explanation](osym-941-dispatch-explanation.md)
+- [OSYM-942 As of exploration](osym-942-as-of-exploration.md)
+
+## M4.9: Release qualification
+
+- [OSYM-943 Recovery and knowledge rehearsal](osym-943-recovery-and-knowledge-rehearsal.md)
+- [OSYM-944 Integrated graph qualification](osym-944-integrated-graph-qualification.md)
+- [OSYM-945 Distribution and recovery gate](osym-945-distribution-and-recovery-gate.md)
