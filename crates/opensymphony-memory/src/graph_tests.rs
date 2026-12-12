@@ -1225,8 +1225,16 @@ fn repository_identity_copy_preserves_each_snapshot_and_reset_head() {
     };
     write("first", 1, false);
     write("second", 2, false);
+    assert_eq!(
+        db.view("legacy", "same").expect("head").fingerprint,
+        "second"
+    );
     write("local", 3, true);
     write("first", 4, false);
+    let selected = db.view("legacy", "same").expect("reset");
+    assert_eq!(selected.fingerprint, "first");
+    assert!(selected.files.contains_key("src/first.rs"));
+    assert!(!selected.files.contains_key("src/second.rs"));
     migrate_code_repository_identity(&cfg, "legacy", "github:team/app").expect("migration");
     let rows=db.read("MATCH (s:Snapshot {repository:'github:team/app'})-[:INCLUDES]->(f:FileVersion) RETURN s.fingerprint,s.observed,s.dirty,f.path ORDER BY s.observed",vec![]).expect("rows");
     assert_eq!(rows.len(), 3);

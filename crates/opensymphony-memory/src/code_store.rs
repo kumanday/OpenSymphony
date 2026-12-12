@@ -196,7 +196,7 @@ impl GraphHandle {
             args.push(("rev", param(rev)));
             "s.revision=$rev AND s.dirty=false"
         };
-        let snapshot=self.read(&format!("MATCH (r:Repository {{id:$repo}})-[:HAS_SNAPSHOT]->(s:Snapshot) WHERE {select} RETURN s.id,s.revision,s.branch,s.fingerprint,s.observed,s.dirty ORDER BY s.observed DESC LIMIT 1"),args)?;
+        let snapshot=self.read(&format!("MATCH (r:Repository {{id:$repo}})-[:HAS_SNAPSHOT]->(s:Snapshot) WHERE {select} RETURN s.id,s.revision,s.branch,s.fingerprint,s.observed,s.dirty,CASE WHEN r.head=s.id THEN 1 ELSE 0 END AS isHead ORDER BY isHead DESC,s.observed DESC,s.id LIMIT 1"),args)?;
         let data = self.decode_snapshot(repo, &snapshot)?;
         self.0
             .views
