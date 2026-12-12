@@ -977,6 +977,61 @@ fn strip_documentation_impact_section(markdown: &str) -> (String, Vec<String>) {
     (output.trim_end().to_string() + "\n", docs)
 }
 
+fn valid_dependency_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 80
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+/// Only emit identifiers present in the current grant. A revoked dependency
+/// must never echo content or even an identifier from the older artifact.
+pub fn dependency_delta(previous: &str, current: &str) -> String {
+    fn revisions(text: &str) -> BTreeMap<&str, &str> {
+        let Some((_, block)) = text.split_once("\n## Dependency revisions\n\n") else {
+            return BTreeMap::new();
+        };
+        block
+            .lines()
+            .take_while(|line| line.starts_with("- "))
+            .filter_map(|line| {
+                let (key, stamp) = line[2..].split_once(' ')?;
+                (valid_dependency_key(key)
+                    && (stamp == "unavailable"
+                        || stamp.len() == 64 && stamp.bytes().all(|b| b.is_ascii_hexdigit())))
+                .then_some((key, stamp))
+            })
+            .collect()
+    }
+    let old = revisions(previous);
+    let new = revisions(current);
+    let mut out = String::new();
+    if old.keys().any(|k| !new.contains_key(k)) {
+        out.push_str("\nDiscard guidance for dependencies absent from the current context.");
+    }
+    for (key, stamp) in new {
+        if old.get(key) == Some(&stamp) {
+            continue;
+        }
+        let state = if stamp == "unavailable" {
+            "unavailable, discard older advice"
+        } else {
+            "updated"
+        };
+        let message = format!("\nDependency {key} {state}.");
+        if out.len() + message.len() > 600 {
+            out.push_str("\nAdditional dependencies changed.");
+            break;
+        }
+        out.push_str(&message);
+    }
+    if !out.is_empty() {
+        out.push_str(" Read the refreshed memory-context.md before editing.");
+    }
+    out
+}
+
 fn render_memory_context(
     issue_key: &str,
     current_issue: Option<&IssueEvidence>,
@@ -989,7 +1044,25 @@ fn render_memory_context(
     output.push_str(
         "This is pre-implementation guidance assembled from completed captured memory. It intentionally excludes any capsule for the current issue.\n\n",
     );
+    // Keep revision stamps before any untrusted Markdown. They cover the
+    // scoped, rendered brief, including accepted claims and withdrawals.
     if let Some(issue) = current_issue {
+        if !issue.blocked_by.is_empty() {
+            output.push_str("## Dependency revisions\n\n");
+            for link in &issue.blocked_by {
+                let key = normalize_issue_key(&link.identifier);
+                if !valid_dependency_key(&key) {
+                    continue;
+                }
+                let stamp = selected
+                    .iter()
+                    .find(|b| b.issue_key == key)
+                    .map(|b| format!("{:x}", Sha256::digest(b.body.as_bytes())))
+                    .unwrap_or_else(|| "unavailable".to_owned());
+                output.push_str(&format!("- {key} {stamp}\n"));
+            }
+            output.push_str("\nRecheck pending dependencies with memory.context before editing. Verify handoffs against the current checkout.\n\n");
+        }
         output.push_str(&format!("## Current Issue\n\n{}\n\n", issue_title(issue)));
         if let Some(description) = issue.description.as_deref().and_then(normalize_optional) {
             output.push_str(&format!("{}\n\n", summarize_text(&description, 600)));

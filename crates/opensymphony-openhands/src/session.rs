@@ -2191,22 +2191,42 @@ impl IssueSessionRunner {
                 .apply_runtime_snapshot(&active_session.stream);
         }
 
-        if let Err(error) = write_memory_context_artifact(
+        let prior = if active_session.prompt_kind == IssueSessionPromptKind::Continuation {
+            workspace_manager
+                .read_text_artifact(workspace, &workspace.memory_context_path())
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let refresh = write_memory_context_artifact(
             workspace_manager,
             workspace,
             issue,
             self.config.memory.as_ref(),
         )
-        .await
-        {
-            debug!(
-                %error,
-                issue = %issue.identifier,
-                "memory context artifact generation failed; continuing without it"
-            );
-        }
+        .await;
+        let delta = match refresh {
+            Ok(Some(context)) => crate::opensymphony_memory::dependency_delta(
+                prior.as_deref().unwrap_or_default(),
+                &context,
+            ),
+            Ok(None) if prior.is_none() => String::new(),
+            unavailable => {
+                if let Err(error) = unavailable {
+                    debug!(%error, issue = %issue.identifier, "memory refresh failed");
+                }
+                let warning = "\nMemory unavailable. Discard previous guidance and verify against the current checkout.";
+                let _ = workspace_manager
+                    .write_text_artifact(workspace, &workspace.memory_context_path(), warning)
+                    .await;
+                warning.to_string()
+            }
+        };
 
-        let prompt = match self.render_prompt(workflow, issue, run, active_session.prompt_kind) {
+        let mut prompt = match self.render_prompt(workflow, issue, run, active_session.prompt_kind)
+        {
             Ok(prompt) => prompt,
             Err(detail) => {
                 let summary = format!(
@@ -2227,6 +2247,7 @@ impl IssueSessionRunner {
                     .map(Step::EarlyResult);
             }
         };
+        prompt.push_str(&delta);
         // Note: Rehydration context removed - we now reuse conversations as-is
         // without deleting and recreating them
 
@@ -4108,7 +4129,7 @@ fn append_memory_scope_guidance(
         return guidance;
     };
     guidance.push_str(&format!(
-        "\nMemory tool scope: project={project}; repo={repo}. Pass these exact values as `project` and `repo` arguments to memory.context, memory.search, and memory.related; do not use process-global scope. Sibling repositories are persisted-memory and target-snapshot reads only; live code overlays are limited to the verified execution checkout."
+        "\nMemory tool scope: project={project}; repo={repo}. Pass these exact values as `project` and `repo` arguments to memory.context, memory.search, and memory.related; do not use process-global scope. Recheck pending predecessor handoffs with memory.context before editing. Sibling repositories are persisted-memory and target-snapshot reads only; live code overlays are limited to the verified execution checkout."
     ));
     if let Some(project_set) = memory.project_set.as_deref() {
         guidance.push_str(&format!(" Project set is {project_set}."));
@@ -4135,13 +4156,14 @@ async fn write_memory_context_artifact(
     workspace: &WorkspaceHandle,
     issue: &NormalizedIssue,
     memory: Option<&MemoryWorkerAccess>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     if let Some(memory) = memory {
         let context = fetch_memory_context_from_server(memory, issue).await?;
         return workspace_manager
             .write_text_artifact(workspace, &workspace.memory_context_path(), &context)
             .await
-            .map_err(|error| format!("failed to write memory context artifact: {error}"));
+            .map_err(|error| format!("failed to write memory context artifact: {error}"))
+            .map(|_| Some(context));
     }
 
     let config = MemoryConfig::load(workspace.workspace_path(), None).map_err(|error| {
@@ -4151,7 +4173,7 @@ async fn write_memory_context_artifact(
         )
     })?;
     if !config.enabled || (!config.config_path.exists() && !config.index_path.exists()) {
-        return Ok(());
+        return Ok(None);
     }
     let source = SourceFile {
         issues: vec![IssueEvidence {
@@ -4198,6 +4220,7 @@ async fn write_memory_context_artifact(
         .write_text_artifact(workspace, &workspace.memory_context_path(), &context)
         .await
         .map_err(|error| format!("failed to write memory context artifact: {error}"))
+        .map(|_| Some(context))
 }
 
 async fn fetch_memory_context_from_server(

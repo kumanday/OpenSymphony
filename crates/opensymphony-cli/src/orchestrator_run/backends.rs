@@ -7638,7 +7638,7 @@ fn worker_memory_project(issue: &NormalizedIssue, fallback: &str) -> String {
 
 fn memory_scope_prompt_values(project: &str, repo: &str) -> String {
     format!(
-        "\nMemory tool scope: project={project}; repo={repo}. Pass these exact values as `project` and `repo` arguments to memory.context, memory.search, and memory.related. For code.ast.* calls, pass repo={repo} and the current issue identifier as issue; do not use process-global scope."
+        "\nMemory tool scope: project={project}; repo={repo}. Pass these exact values as `project` and `repo` arguments to memory.context, memory.search, and memory.related. For code.ast.* calls, pass repo={repo} and the current issue identifier as issue; do not use process-global scope. Recheck pending predecessor handoffs with memory.context before editing. On resume use only changed guidance and discard withdrawn advice."
     )
 }
 
@@ -7654,7 +7654,7 @@ fn memory_scope_prompt_from_environment(environment: &BTreeMap<String, String>) 
         memory_scope_prompt_values(project, repo)
     } else {
         format!(
-            "\nMemory scope is repository-neutral for project {project} and requires an explicit repository for code access. Pass this project and a named authorized repository as `project` and `repo` arguments to memory.context, memory.search, memory.related, and code.ast.* calls; do not use process-global scope."
+            "\nMemory scope is repository-neutral for project {project} and requires an explicit repository for code access. Pass this project and a named authorized repository as `project` and `repo` arguments to memory.context, memory.search, memory.related, and code.ast.* calls; do not use process-global scope. Recheck pending predecessor handoffs with memory.context before editing. On resume use only changed guidance and discard withdrawn advice."
         )
     };
     if let Some(project_set) = environment.get("OPENSYMPHONY_MEMORY_PROJECT_SET") {

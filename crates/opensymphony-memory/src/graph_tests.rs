@@ -494,3 +494,31 @@ fn graph_claim_replacement_retains_history_and_withholds_expired_guidance() {
             .contains("superseded")
     );
 }
+
+#[test]
+fn graph_dependency_delta_is_scoped_and_bounded() {
+    let render = |items: &str| {
+        format!("# Memory Context: T-1\n\n## Dependency revisions\n\n{items}\n\nsecret findings")
+    };
+    let before = render("- T-2 unavailable\n- T-3 unavailable\n- PRIVATE-1 unavailable");
+    let after = render(&format!("- T-2 {}\n- T-3 unavailable", "f".repeat(64)));
+    let delta = dependency_delta(&before, &after);
+    assert!(delta.contains("T-2 updated") && delta.contains("Discard"));
+    for rejected in ["PRIVATE", "secret", "T-3"] {
+        assert!(!delta.contains(rejected));
+    }
+    assert!(dependency_delta(&after, &after).is_empty());
+    assert!(dependency_delta(&after, &before).contains("T-2 unavailable"));
+    assert!(
+        dependency_delta(
+            "",
+            &render(
+                &(1..300)
+                    .map(|i| format!("- T-{i} unavailable\n"))
+                    .collect::<String>()
+            )
+        )
+        .len()
+            < 800
+    );
+}

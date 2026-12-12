@@ -250,3 +250,12 @@ platform, restore after interrupted activation, test constrained disks and
 large concurrent workloads, and run the [held-out memory evaluation](specs/semantic-project-memory.md#how-to-prove-that-the-change-helps).
 Measure release size, startup and memory against v3. Keep reviewed knowledge
 quality separate from proposal counts.
+
+### Predecessor changes
+
+Worker context records a digest of each visible predecessor brief. A missing
+capture is marked unavailable. OpenHands refreshes the managed artifact on
+every attempt. Continuations identify changed dependencies and withdrawals
+within an 800-byte notice. A failed refresh invalidates prior guidance.
+Codex and ACP workers receive the same scoped recheck directive for the
+first edit and for resumed work. The scheduler never waits for a capture.
