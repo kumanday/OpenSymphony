@@ -280,11 +280,15 @@ pub fn merge_legacy_code_index(
     let Some(src) = open_existing_index_read_only(source_config)? else {
         return Ok(());
     };
-    for row in src.read(
-        "MATCH (s:Snapshot {repository:$repo}) RETURN s.revision,s.observed ORDER BY s.observed",
+    // Copy every immutable configuration and dirty view, then restore
+    // the actual head even if a branch reset selected an older snapshot.
+    let mut snapshots=src.read(
+        "MATCH (r:Repository {id:$repo})-[:HAS_SNAPSHOT]->(s:Snapshot) RETURN s.id,r.head,s.observed ORDER BY s.observed,s.id",
         vec![("repo", param(legacy_repo_id))],
-    )? {
-        let view = src.view(legacy_repo_id, string_col(&row[0])?)?;
+    )?;
+    snapshots.sort_by_key(|row| row[0] == row[1]);
+    for row in snapshots {
+        let view = src.snapshot_by_id(legacy_repo_id, string_col(&row[0])?)?;
         let mut data = CodeView {
             repo: canonical_repo_id.into(),
             files: view.files.clone(),

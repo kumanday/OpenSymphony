@@ -197,6 +197,31 @@ impl GraphHandle {
             "s.revision=$rev AND s.dirty=false"
         };
         let snapshot=self.read(&format!("MATCH (r:Repository {{id:$repo}})-[:HAS_SNAPSHOT]->(s:Snapshot) WHERE {select} RETURN s.id,s.revision,s.branch,s.fingerprint,s.observed,s.dirty ORDER BY s.observed DESC LIMIT 1"),args)?;
+        let data = self.decode_snapshot(repo, &snapshot)?;
+        self.0
+            .views
+            .lock()
+            .map_err(graph_error)?
+            .put(key, data.clone());
+        Ok(data)
+    }
+    fn snapshot_by_id(&self, repo: &str, id: &str) -> Result<Arc<CodeView>, MemoryError> {
+        let rows = self.read(
+            "MATCH (:Repository {id:$repo})-[:HAS_SNAPSHOT]->(s:Snapshot {id:$id})
+            RETURN s.id,s.revision,s.branch,s.fingerprint,s.observed,s.dirty",
+            vec![("repo", param(repo)), ("id", param(id))],
+        )?;
+        if rows.len() != 1 {
+            return Err(graph_error("code snapshot unavailable during copy"));
+        }
+        self.decode_snapshot(repo, &rows)
+    }
+
+    fn decode_snapshot(
+        &self,
+        repo: &str,
+        snapshot: &GraphRows,
+    ) -> Result<Arc<CodeView>, MemoryError> {
         let mut data = CodeView {
             repo: repo.into(),
             ..Default::default()
@@ -214,13 +239,7 @@ impl GraphHandle {
             data.files = files.into_iter().map(|f| (f.path.clone(), f)).collect();
             data.refresh();
         }
-        let data = Arc::new(data);
-        self.0
-            .views
-            .lock()
-            .map_err(graph_error)?
-            .put(key, data.clone());
-        Ok(data)
+        Ok(Arc::new(data))
     }
 }
 

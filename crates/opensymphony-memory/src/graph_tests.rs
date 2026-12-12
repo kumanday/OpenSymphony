@@ -1191,3 +1191,58 @@ fn migration_accepts_code_history_before_first_capture() {
         );
     }
 }
+
+#[test]
+fn repository_identity_copy_preserves_each_snapshot_and_reset_head() {
+    let temp = TempDir::new().expect("repo");
+    let cfg = config_for(temp.path());
+    let db = open_index(&cfg).expect("graph");
+    let write = |fingerprint: &str, day, dirty| {
+        let path = format!("src/{fingerprint}.rs");
+        let file = FileFacts {
+            path: path.clone(),
+            document: None,
+            metadata: CodeSnapshotFile {
+                language: "rust".into(),
+                content_sha256: "hash".into(),
+                parser_version: "v1".into(),
+                query_pack_version: "v1".into(),
+                analyzed: false,
+                skip_reason: Some("limit".into()),
+            },
+        };
+        CodeView {
+            repo: "legacy".into(),
+            revision: "same".into(),
+            fingerprint: fingerprint.into(),
+            observed: format!("2026-02-0{day}T00:00:00Z"),
+            dirty,
+            files: BTreeMap::from([(path, file)]),
+            ..Default::default()
+        }
+        .persist(&db)
+        .expect("persist");
+    };
+    write("first", 1, false);
+    write("second", 2, false);
+    write("local", 3, true);
+    write("first", 4, false);
+    migrate_code_repository_identity(&cfg, "legacy", "github:team/app").expect("migration");
+    let rows=db.read("MATCH (s:Snapshot {repository:'github:team/app'})-[:INCLUDES]->(f:FileVersion) RETURN s.fingerprint,s.observed,s.dirty,f.path ORDER BY s.observed",vec![]).expect("rows");
+    assert_eq!(rows.len(), 3);
+    for (i, fingerprint) in ["first", "second", "local"].iter().enumerate() {
+        assert_eq!(
+            rows[i],
+            vec![
+                param(fingerprint),
+                param(format!("2026-02-0{}T00:00:00Z", i + 1)),
+                Param::Bool(i == 2),
+                param(format!("src/{fingerprint}.rs"))
+            ]
+        );
+    }
+    assert_eq!(
+        db.view("github:team/app", "").expect("head").fingerprint,
+        "first"
+    );
+}
