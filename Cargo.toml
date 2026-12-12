@@ -8,7 +8,11 @@ authors = ["Leonardo Gonzalez <leonardo.gonzalez@trilogy.com>"]
 readme = "README.md"
 keywords = ["ai", "agents", "orchestration", "linear", "cli"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["docs/specs/task-graph-phases/*.png", "tools/offline-memory-extract/**"]
+exclude = [
+    "docs/specs/task-graph-phases/*.png",
+    "docs/images/graph-v4-*.png",
+    "tools/offline-memory-extract/**",
+]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

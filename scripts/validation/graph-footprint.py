@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -57,10 +58,17 @@ def measure(binary, samples):
                 metrics["idle_rss_kib"] = int(subprocess.check_output(["ps","-o","rss=","-p",str(server.pid)]))
             finally:
                 server.terminate()
-                try:
-                    server.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    server.kill()
+                deadline = time.monotonic() + 5
+                while True:
+                    pid, status, usage = os.wait4(server.pid, os.WNOHANG)
+                    if pid:
+                        server.returncode = os.waitstatus_to_exitcode(status)
+                        metrics["peak_rss_kib"] = int(usage.ru_maxrss / (1024 if sys.platform == "darwin" else 1))
+                        break
+                    if time.monotonic() > deadline:
+                        server.kill()
+                        raise RuntimeError("memory server failed to stop")
+                    time.sleep(.01)
         return metrics
 
 
