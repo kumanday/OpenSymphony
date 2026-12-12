@@ -164,6 +164,7 @@ fn graph_transaction_rollback_and_archive_integrity() {
 #[test]
 fn graph_claims_require_supported_quotes_and_bounded_extraction() {
     let excerpt = SourceExcerpt {
+        context: ReviewContext::default(),
         locator: "https://github.com/team/app/pull/2".into(),
         revision: String::new(),
         origin: "fixture".into(),
@@ -197,6 +198,7 @@ fn graph_claims_require_supported_quotes_and_bounded_extraction() {
 #[test]
 fn graph_seed_joins_hard_wrapped_constraints_and_abstains_on_fragments() {
     let excerpt = SourceExcerpt {
+        context: ReviewContext::default(),
         locator: "https://github.com/team/app/pull/1".into(),
         revision: String::new(),
         origin: "archive+git".into(),
@@ -384,4 +386,29 @@ async fn graph_seed_cancel_stops_before_provider_and_preserves_receipts() {
     assert_eq!(job["position"], 0);
     assert_eq!(job["requests"], 0);
     assert_eq!(seed_jobs(&cfg).expect("jobs")[0]["state"], "cancelled");
+}
+
+#[test]
+fn graph_seed_does_not_turn_unresolved_review_or_test_names_into_decisions() {
+    let view = seed_json!({"reviews":[{"state":"CHANGES_REQUESTED","body":"Decision: Remove the fallback."}],"statusCheckRollup":[{"name":"test","conclusion":"FAILURE"}],"files":[{"path":"src/graph.test.ts"}]});
+    let excerpt = SourceExcerpt {
+        context: ReviewContext::from_github(&view),
+        text: "Refactor the graph".into(),
+        locator: "PR 1".into(),
+        revision: "abc".into(),
+        origin: "github".into(),
+    };
+    assert!(local_findings(&excerpt).is_empty());
+    assert!(excerpt.context.reviews[0].starts_with("CHANGES_REQUESTED"));
+    assert!(excerpt.context.checks[0].contains("FAILURE"));
+    assert_eq!(excerpt.context.changed_tests, ["src/graph.test.ts"]);
+    let unsupported = Lesson {
+        kind: "decision".into(),
+        finding: "Remove the fallback".into(),
+        applies_when: "Updating tests".into(),
+        why: None,
+        next_check: "Run the suite".into(),
+        quote: "Remove the fallback.".into(),
+    };
+    assert!(validate_lesson(&unsupported, &excerpt).is_err());
 }

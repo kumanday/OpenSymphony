@@ -9,7 +9,7 @@ interface Proposal {
   source: string;
   sha: string;
   lesson: { kind: string; finding: string; applies_when: string; why?: string; next_check: string; quote: string };
-  evidence: { origin: string; text: string };
+  evidence: { origin: string; text: string; context?: { reviews: string[]; checks: string[]; changed_tests: string[] } };
 }
 interface Job {
   id: string; repository: string; state: string; position: number; total: number;
@@ -73,7 +73,11 @@ export class GraphAdministration {
           <p>Check · ${escapeHtml(p.lesson.next_check)}</p>
           <blockquote>${escapeHtml(p.lesson.quote)}</blockquote>
           <details><summary>Inspect evidence</summary><p>${escapeHtml(p.source)} ${escapeHtml(p.sha)} · ${escapeHtml(p.evidence.origin)}</p>
-          <pre>${escapeHtml(p.evidence.text)}</pre></details>
+          <pre>${escapeHtml(p.evidence.text)}</pre>
+          ${p.evidence.context ? `<strong>Reviews and comments</strong><pre>${escapeHtml(p.evidence.context.reviews.join("\n") || "Unavailable")}</pre>
+          <strong>Reported checks</strong><pre>${escapeHtml(p.evidence.context.checks.join("\n") || "Unavailable")}</pre>
+          <strong>Changed test files</strong><pre>${escapeHtml(p.evidence.context.changed_tests.join("\n") || "None identified")}</pre>` : ""}
+          </details>
           ${buttons(p.state === "pending" ? ["accept","reject"] : p.state === "accepted" ? ["dispute","retire"] : ["resolve","retire"], p.revision)}
         </article>`).join("")}
         ${this.offset ? buttons(["previous"], "") : ""} ${this.offset + 15 < result.count ? buttons(["next"], "") : ""}`}

@@ -90,10 +90,100 @@ struct Lesson {
 }
 #[derive(Serialize, Deserialize, Debug)]
 struct SourceExcerpt {
+    #[serde(default)]
+    context: ReviewContext,
     locator: String,
     revision: String,
     text: String,
     origin: String,
+}
+/// Review text, check results and changed files are displayed separately.
+/// They cannot serve as the quoted author's rationale for a proposal.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ReviewContext {
+    reviews: Vec<String>,
+    checks: Vec<String>,
+    changed_tests: Vec<String>,
+}
+fn test_artifact(path: &str) -> bool {
+    path.split('/')
+        .any(|s| matches!(s, "tests" | "test" | "__tests__" | "spec"))
+        || [".test.", ".spec.", "_test.", "_tests.", "test_"]
+            .iter()
+            .any(|s| path.contains(s))
+}
+impl ReviewContext {
+    fn from_pr(pr: &PullRequestEvidence) -> Self {
+        Self {
+            reviews: pr
+                .reviews
+                .iter()
+                .take(12)
+                .map(|r| {
+                    clean_excerpt(&format!(
+                        "{} · {}",
+                        r.state.as_deref().unwrap_or("unknown"),
+                        r.disposition.as_deref().unwrap_or("unresolved")
+                    ))
+                })
+                .collect(),
+            checks: pr
+                .checks
+                .iter()
+                .take(12)
+                .map(|r| {
+                    clean_excerpt(&format!(
+                        "{} · {}",
+                        r.name,
+                        r.conclusion.as_deref().unwrap_or("unknown")
+                    ))
+                })
+                .collect(),
+            changed_tests: pr
+                .changed_files
+                .iter()
+                .filter_map(|f| f.path.to_str())
+                .filter(|s| test_artifact(s) && !sensitive_evidence(s))
+                .take(30)
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+    fn from_github(view: &SeedJson) -> Self {
+        let list = |key: &str| view[key].as_array().into_iter().flatten();
+        Self {
+            reviews: list("reviews")
+                .chain(list("comments"))
+                .take(12)
+                .map(|r| {
+                    clean_excerpt(&format!(
+                        "{} · {}",
+                        r["state"].as_str().unwrap_or("comment"),
+                        r["body"].as_str().unwrap_or_default()
+                    ))
+                    .chars()
+                    .take(600)
+                    .collect()
+                })
+                .collect(),
+            checks: list("statusCheckRollup")
+                .take(12)
+                .map(|r| {
+                    clean_excerpt(&format!(
+                        "{} · {}",
+                        r["name"].as_str().unwrap_or("check"),
+                        r["conclusion"].as_str().unwrap_or("unknown")
+                    ))
+                })
+                .collect(),
+            changed_tests: list("files")
+                .filter_map(|f| f["path"].as_str())
+                .filter(|p| test_artifact(p) && !sensitive_evidence(p))
+                .take(30)
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
 }
 fn sensitive_evidence(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
@@ -502,6 +592,7 @@ async fn recover_evidence(
         let mut revision = pr.merge_sha.clone().unwrap_or_default();
         let mut text = format!("{}\n\n{}", pr.title, pr.body.as_deref().unwrap_or_default());
         let mut origin = "archive";
+        let mut context = ReviewContext::from_pr(&pr);
         // The issue export can retain the PR summary even when the provider's
         // table contains only the title, locator and merge identity.
         let prefix = format!("- PR #{number} summary: ");
@@ -523,11 +614,7 @@ async fn recover_evidence(
                 revision=sha.into();
                 origin="github";
                 text=format!("{}\n\n{}",view["title"].as_str().unwrap_or_default(),view["body"].as_str().unwrap_or_default());
-                for (kind,field) in [("reviews","body"),("comments","body"),("commits","messageHeadline"),("statusCheckRollup","conclusion"),("files","path")]{
-                    for entry in view[kind].as_array().into_iter().flatten().take(12){
-                        if let Some(value)=entry[field].as_str(){text.push_str(&format!("\n{kind}: {value}"))}
-                    }
-                }
+                context=ReviewContext::from_github(&view);
             }else{gaps.push(format!("#{number} GitHub read unavailable"))}
         }
         if !revision.is_empty()
@@ -546,7 +633,7 @@ async fn recover_evidence(
                     "--no-ext-diff",
                     "--no-textconv",
                     "--format=%B",
-                    "--stat=100,64,20",
+                    "--no-patch",
                     &revision,
                     "--",
                 ])
@@ -573,6 +660,7 @@ async fn recover_evidence(
             continue;
         }
         excerpts.push(SourceExcerpt {
+            context,
             locator,
             revision,
             text,

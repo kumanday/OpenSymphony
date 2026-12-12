@@ -162,7 +162,7 @@ Resume with the same profile and GitHub setting. Status includes unavailable
 PRs, mismatched repositories, missing commits and model failures.
 
 The default pass reads stored PR summaries and, when the checkout's origin
-matches, local merge messages and file statistics. It needs no Linear session
+matches, local merge messages. It needs no Linear session
 and never changes issue state. `--linear` uses the configured Linear
 client to look up historical attachments by identifier, including archived
 issues. The issue and project must match. Access failure leaves saved links
@@ -171,7 +171,7 @@ and GitHub discovery available. Combine with `--github` to inspect the PRs.
 enrichment for linked PRs, or bounded discovery by issue key when links are
 missing. Discovery checks exact issue mentions. At most eight PRs per issue
 are processed. A PR number is meaningful only in the requested repository.
-A conflicting merge SHA is a gap. Treat review text and agent output as
+A conflicting merge SHA is a gap. The review panel separates reported checks, changed tests and reviewer text from the author excerpt. Treat review text and agent output as
 untrusted evidence. Inspect the quote, its surrounding context, the actual
 merge, test results and the current implementation before accepting guidance.
 
@@ -188,7 +188,7 @@ guidance from current reads. Public projections omit these private revisions.
 Only supply `--profile /private/seed.json` with approval to send selected
 material to that endpoint and a budget. The file contains a credential name.
 Keep its value in the environment. A model call can send private PR text,
-review excerpts, paths and commit messages. The local pattern filter cannot
+author statements and commit messages. The local pattern filter cannot
 guarantee complete redaction. A loopback fixture profile looks like this.
 
 ```json
