@@ -1,3 +1,4 @@
+import { EvidenceHistory } from "./graph-history.js";
 import { GraphAdministration } from "./graph-administration.js";
 import type {
   ActionDispatch,
@@ -539,6 +540,19 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     }
   }
 
+  private renderHistory(surface: "knowledge" | "code" | "task"): string {
+    if (!this.graphAdapter?.administer) return "";
+    if (surface === "code") {
+      const code = this.state.codeGraph;
+      const node = this.visibleCodeGraphSnapshot()?.nodes.find(n => n.id === code.selectedNodeIds.at(-1));
+      return this.evidenceHistory.render(node?.path_display && code.repoId ? { repository: code.repoId, path: node.path_display } : null);
+    }
+    const selected = this.state.knowledgeGraph.selectedNodeIds.at(-1);
+    const issue = surface === "task" ? this.selectedTaskNode()?.identifier :
+      visibleGraphSnapshot(this.state.knowledgeGraph)?.nodes.find(n => n.id === selected)?.frontmatter_summary.work_item;
+    return this.evidenceHistory.render(typeof issue === "string" ? { issue } : null);
+  }
+
   private renderTrail(surface: "knowledge" | "code"): string {
     const snapshot = surface === "knowledge" ? visibleGraphSnapshot(this.state.knowledgeGraph) : this.visibleCodeGraphSnapshot();
     const selected = surface === "knowledge" ? this.state.knowledgeGraph.selectedNodeIds : this.state.codeGraph.selectedNodeIds;
@@ -562,6 +576,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   }
 
   private graphScope = 0;
+  private readonly evidenceHistory = new EvidenceHistory(() => this.render());
   private readonly administration = new GraphAdministration(() => this.render(), () => void this.loadKnowledgeGraph());
   private runUnconfirmed = false;
   /**
@@ -821,6 +836,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
 
   async destroy(): Promise<void> {
     this.administration.reset();
+    this.evidenceHistory.reset();
     this.destroyed = true;
     this.options.root.ownerDocument.removeEventListener("keydown", this.onDocumentKeydown);
     this.options.root.ownerDocument.defaultView?.removeEventListener("resize", this.onWindowResize);
@@ -999,6 +1015,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
 
   private resetKnowledgeGraph(): void {
     this.administration.reset();
+    this.evidenceHistory.reset();
     ++this.graphScope;
     ++this.investigationEpoch;
     this.past = [];
@@ -4047,7 +4064,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   private renderKnowledgeGraphDetailColumn(): string {
     return panel(
       "Inspector",
-      (this.graphAdapter?.administer ? this.administration.render() : "") + this.renderTrail("knowledge") + renderKnowledgeGraphInspector({
+      (this.graphAdapter?.administer ? this.administration.render() : "") + this.renderHistory("knowledge") + this.renderTrail("knowledge") + renderKnowledgeGraphInspector({
         snapshot: visibleGraphSnapshot(this.state.knowledgeGraph),
         layout: this.state.knowledgeGraphLayout,
         state: this.state.knowledgeGraph,
@@ -4070,7 +4087,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   private renderCodeGraphDetailColumn(): string {
     return panel(
       "Symbol Detail",
-      this.renderTrail("code") + renderCodeGraphInspector({
+      this.renderHistory("code") + this.renderTrail("code") + renderCodeGraphInspector({
         snapshot: this.visibleCodeGraphSnapshot(),
         layout: this.codeGraphLayout,
         state: this.state.codeGraph,
@@ -4226,6 +4243,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     return panel(
       "Inspector",
       `
+        ${this.renderHistory("task")}
         <div class="os-segmented" data-testid="evidence-toggle">
           <button type="button" class="${showingDiff ? "is-selected" : ""}" data-evidence-view="diff">Diff</button>
           <button type="button" class="${showingActivity ? "is-selected" : ""}" data-evidence-view="activity">Activity</button>
@@ -4628,6 +4646,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   }
 
   private bindCrossGraphNavigation(root: HTMLElement): void {
+    if (this.graphAdapter?.administer) this.evidenceHistory.bind(root, this.graphAdapter.administer.bind(this.graphAdapter));
     root.querySelectorAll<HTMLElement>("[data-code-deeplink]").forEach((button) => {
       button.onclick = () => {
         const link = button.dataset.codeDeeplink;
@@ -7845,6 +7864,11 @@ function appShellStyles(): string {
     [data-seed] { border-radius: 5px; padding: 5px 9px; background: transparent; border: 1px solid #7897ab91; color: inherit; font-size: 12px; margin: 4px 0; }
     [data-seed="accept"], [data-seed="run"] { background: #095571; color: white; }
     .os-node-search { position: sticky; top: 0; z-index: 2; background: inherit; padding: 3px 0 8px; display: grid; gap: 6px; }
+    .os-history { font-size: 12px; padding: 10px; border: 1px solid #8299aa66; border-radius: 8px; max-height: 40vh; overflow: auto; overflow-wrap: anywhere; }
+    .os-history label, .os-history small { display: block; margin: 5px 0; }
+    .os-history ol { padding: 0; list-style: none; }
+    .os-history li { padding-block: 6px; border-top: 1px solid #8299aa44; }
+    .os-history button, [data-history-query] { color: inherit; background: transparent; border-radius: 6px; border: 1px solid #879eac90; cursor: pointer; padding: 5px 8px; }
     .os-facets { font-size: 12px; margin-bottom: 6px; }
     .os-facets summary { cursor: pointer; font-weight: 600; padding-block: 4px; }
     .os-facets > div { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px; align-items: end; margin-block: 6px; }
