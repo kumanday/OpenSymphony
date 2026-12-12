@@ -718,6 +718,12 @@ fn refresh_memory_index_from_okf_inner(
     let bundle_root = canonicalize_existing_path(bundle_root)?;
     let is_central_catalog_bundle = canonicalize_existing_prefix(&config.memory_root)
         .is_ok_and(|memory_root| bundle_root == memory_root);
+    let rebuilding_local = replace_existing && is_central_catalog_bundle && source_id.is_none();
+    let repository_id = if rebuilding_local {
+        config.default_repository_id.as_deref()
+    } else {
+        repository_id
+    };
     let containment_root = if is_central_catalog_bundle {
         config
             .containment_root
@@ -864,7 +870,14 @@ fn refresh_memory_index_from_okf_inner(
         rows.push(row);
     }
 
-    let owner = source_id.unwrap_or("local:okf");
+    // Local reindex and capture share an owner. Imported bundles retain
+    // their distinct owner so a live recapture cannot replace another source.
+    let local_owner = live_capture_owner(repository_id);
+    let owner = if rebuilding_local {
+        local_owner.as_str()
+    } else {
+        source_id.unwrap_or("local:okf")
+    };
     let db = open_index(config)?;
     let mut records = Vec::new();
     let mut seen = BTreeSet::new();
@@ -938,16 +951,6 @@ fn refresh_memory_index_from_okf_inner(
             "MATCH (v:Capture {owner:$owner}) WHERE v.active SET v.active=false",
             vec![("owner", param(owner))],
         )?;
-        if replace_existing && is_central_catalog_bundle {
-            run_query(
-                c,
-                "MATCH (v:Capture {owner:$owner}) WHERE v.active SET v.active=false",
-                vec![(
-                    "owner",
-                    param(live_capture_owner(config.default_repository_id.as_deref())),
-                )],
-            )?;
-        }
         for record in &records {
             record.insert(c, owner, repository_id.unwrap_or_default())?;
         }

@@ -1037,3 +1037,41 @@ fn revisiting_an_older_code_snapshot_only_moves_the_head() {
         2
     );
 }
+
+#[test]
+fn local_rebuild_allows_a_changed_live_recapture() {
+    for repo in [None, Some("github:team/app")] {
+        let temp = TempDir::new().expect("temp");
+        let mut cfg = config_for(temp.path());
+        cfg.default_repository_id = repo.map(str::to_owned);
+        let mut input = sample_source();
+        let selection = IssueSelection {
+            identifiers: vec!["COE-123".into()],
+            ..Default::default()
+        };
+        let capture = |source: &SourceFile| {
+            let plan = plan_capture(&cfg, source, &selection, true, false).expect("plan");
+            write_capture_plan(&cfg, &plan, false).expect("write");
+        };
+        capture(&input);
+        refresh_memory_index_from_okf(&cfg, &cfg.memory_root).expect("rebuild");
+        let rebuilt = load_captures(&cfg, Some("COE-123")).expect("read");
+        assert_eq!(rebuilt.len(), 1);
+        assert!(
+            rebuilt[0]
+                .issue
+                .source_scope_refs
+                .contains_key(&live_capture_owner(repo))
+        );
+        input
+            .issues
+            .iter_mut()
+            .find(|i| i.identifier == "COE-123")
+            .expect("task")
+            .title = "Revised handling of disconnects".into();
+        capture(&input);
+        let current = load_captures(&cfg, Some("COE-123")).expect("load");
+        assert_eq!(current.len(), 1);
+        assert!(current[0].issue.title.contains("Revised handling"));
+    }
+}
