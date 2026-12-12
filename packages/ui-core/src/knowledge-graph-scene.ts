@@ -714,7 +714,9 @@ export function buildGraphScene(input: SceneBuildInput): GraphScene {
       y: point.y,
       screenRadius,
       depth: point.depth,
-      color: style?.color ?? (node.kind === "concept" && node.communityId ? areaColors.get(node.communityId) : undefined) ?? nodeColor(node.kind),
+      color: node.kind === "directory" && node.communityId && areaColors.has(node.communityId)
+        ? areaColors.get(node.communityId)!
+        : style?.color ?? (node.kind === "concept" && node.communityId ? areaColors.get(node.communityId) : undefined) ?? nodeColor(node.kind),
       alpha,
       borderStyle: style?.borderStyle ?? "solid",
       freshnessLabel: style?.freshnessLabel,

@@ -1177,12 +1177,16 @@ function drawFrame(
   const host = overlayContainer(stage ?? root);
   if (host) {
     const labels: GraphLabel[] = [];
+    const titles = new Set<string>();
     const smallMap = (scene.nodes.length <= 18 || scene.hulls.length === 1) && !state.options.matches;
     for (const hull of smallMap || state.options.matches ? [] : scene.hulls) {
       if (hull.labelAlpha <= 0.05 || !state.options.onSelectArea) continue;
+      const group = state.options.snapshot?.communities.find(c => c.id === hull.areaId);
+      const count = group?.concept_count || group?.node_ids.length || 0;
+      titles.add(hull.label);
       labels.push({
-        key: `area:${hull.areaId}`, area: hull.areaId,
-        text: `${hull.label}  ·  ${state.options.snapshot?.communities.find((c) => c.id === hull.areaId)?.concept_count ?? 0}`,
+        key: `area:${hull.areaId}`, area: hull.areaId, color: hull.color,
+        text: `${hull.label}  ·  ${count}`,
         x: hull.labelX, y: hull.labelY, opacity: hull.labelAlpha, priority: 3,
         select: () => state.options.onSelectArea?.(hull.areaId),
       });
@@ -1192,6 +1196,7 @@ function drawFrame(
       if (opacity <= 0.05) continue;
       const selected = node.emphasis === "selected";
       const hovered = node.emphasis === "hovered";
+      if (titles.has(node.labelText) && !selected && !hovered) continue;
       labels.push({
         key: `node:${node.nodeId}`, node: node.nodeId, text: node.labelText,
         x: node.x, y: node.y + node.screenRadius + 5, opacity,
@@ -1271,6 +1276,7 @@ function drawCanvas2d(canvas: HTMLCanvasElement, scene: GraphScene): void {
   if (!ctx) return;
   const ratio = canvas.width / Number.parseFloat(canvas.style.width || String(canvas.width));
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  const code = canvas.dataset.testid === "code-graph-canvas";
   ctx.fillStyle = surfaceColor(canvas);
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
@@ -1280,10 +1286,10 @@ function drawCanvas2d(canvas: HTMLCanvasElement, scene: GraphScene): void {
     ctx.moveTo(hull.outline[0].x, hull.outline[0].y);
     for (const point of hull.outline.slice(1)) ctx.lineTo(point.x, point.y);
     ctx.closePath();
-    ctx.globalAlpha = hull.alpha;
+    ctx.globalAlpha = Math.min(1, hull.alpha * (code ? 2.2 : 1));
     ctx.fillStyle = hull.color;
     ctx.fill();
-    ctx.globalAlpha = Math.min(1, hull.alpha * 2);
+    ctx.globalAlpha = Math.min(1, hull.alpha * (code ? 4 : 2));
     ctx.lineWidth = 1.5;
     ctx.strokeStyle = hull.color;
     ctx.stroke();
@@ -1291,7 +1297,7 @@ function drawCanvas2d(canvas: HTMLCanvasElement, scene: GraphScene): void {
 
   ctx.lineWidth = 1;
   for (const edge of scene.edges) {
-    ctx.globalAlpha = edge.alpha;
+    ctx.globalAlpha = Math.min(1, edge.alpha * (code ? 2 : 1));
     ctx.strokeStyle = edge.color;
     ctx.lineWidth = edge.emphasized ? 1.6 : 1;
     ctx.setLineDash?.(edge.lineStyle === "dashed" ? [8, 5] : edge.lineStyle === "dotted" ? [2, 4] : []);

@@ -12,6 +12,7 @@ export interface GraphLabel {
   opacity: number;
   priority: number;
   area?: string;
+  color?: string;
   node?: string;
   freshness?: string;
   selected?: boolean;
@@ -141,6 +142,7 @@ class GraphHtml {
         this.pool.set(l.key, button);
       }
       if (button.textContent !== l.text) button.textContent = button.title = l.text;
+      if (l.color) button.style.setProperty("--group-color", l.color);
       button.hidden = false;
       button.onclick = l.select;
       button.ondblclick = l.explore ?? null;

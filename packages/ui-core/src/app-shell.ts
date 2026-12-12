@@ -7823,6 +7823,8 @@ function appShellStyles(): string {
     @media (prefers-reduced-motion: reduce) { .os-kg-label { transition: none; } }
     .os-knowledge-stage :is(.os-kg-label, .os-kg-area-label) { inset: 0 auto auto 0; transform: none; transform-origin: 0 0; width: max-content; max-width: min(255px, 70%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; pointer-events: auto; transition: none; }
     .os-knowledge-stage .os-kg-area-label { font-size: 12px; text-transform: none; letter-spacing: .015em; color: #183447; border-radius: 7px; border: 1px solid #91adbd64; background: #f8fcffef; padding: 5px 10px; }
+    .os-knowledge-stage .os-kg-area-label::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 7px; background: var(--group-color,#579888); }
+    .os-code-graph .os-knowledge-stage .os-kg-area-label { background: #182732f5; color: #f2f7fb; border: 1px solid var(--group-color,#668599); text-shadow: none; }
     .os-knowledge-stage :is(.os-kg-label, .os-kg-area-label):focus-visible { outline: 3px solid #3284f4; outline-offset: 1px; }
     @media (min-width: 1060px) {
       .os-workspace-shell:is([data-graph-surface="knowledge"], [data-graph-surface="code"]) { grid-template-columns: clamp(316px, 27vw, 416px) minmax(0, 1fr); align-items: start; }
