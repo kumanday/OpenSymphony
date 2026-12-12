@@ -50,3 +50,16 @@ URLs, and merge SHAs when making audit claims. Merge SHA is an immutable pointer
 to the merged code state, not an area inference signal. If memory is stale,
 missing, or warning-heavy, inspect the linked PRs, current docs, and
 current repository state before depending on it.
+
+## Engineering handoff
+
+Before planning, read direct dependency handoffs. Check the cited source in
+the selected revision and record which test or plan step changes. Recheck
+pending captures before editing. Treat a conflicting source as a challenge
+to review. On resume, read changed or withdrawn guidance.
+
+In the existing workpad, put up to three entries under `### Engineering handoff`.
+Start each entry with `####` and use bullets labeled `Applies when`, `Finding`,
+`Why` (when known), `Next check` and `Evidence`. Keep each under 120 words.
+Cite a specific diff, test or observation. Distinguish advice from verified
+behavior. Remove superseded advice and leave routine work empty.

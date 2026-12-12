@@ -214,74 +214,11 @@ attempt to disable an existing OpenHands review workflow. If `gh` is
 unavailable, unauthorized, or cannot access Actions, verify or adjust the
 workflow state manually.
 
-Normal user installs use bundled DuckDB. This keeps `cargo install
-opensymphony` and `opensymphony update` turnkey even when the memory database is
-enabled.
-
-Power users who want to avoid compiling bundled DuckDB may install a system
-DuckDB development package and build without default features. On the
-macOS/Homebrew development host, install and pin DuckDB once:
-
-```bash
-brew install duckdb
-brew pin duckdb
-```
-
-Homebrew currently provides `duckdb`, not a versioned `duckdb@...` formula.
-Pinning keeps the verified local version from moving during routine Homebrew
-upgrades. The expected version for this release line is DuckDB `1.5.6`; Homebrew's
-`duckdb` formula now installs the 2.x line, so verify `duckdb --version` before
-linking against it. To
-build manually against that system library:
-
-```bash
-export DUCKDB_LIB_DIR="$(brew --prefix duckdb)/lib"
-export DUCKDB_INCLUDE_DIR="$(brew --prefix duckdb)/include"
-export DYLD_LIBRARY_PATH="$DUCKDB_LIB_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-cargo install opensymphony --no-default-features --features duckdb-prebuilt
-```
-
-On Linux, set `DUCKDB_LIB_DIR`, `DUCKDB_INCLUDE_DIR`, and `LD_LIBRARY_PATH` to
-the matching DuckDB installation. On Windows, set `DUCKDB_LIB_DIR`,
-`DUCKDB_INCLUDE_DIR`, and add the DuckDB DLL directory to `PATH` before running
-the same Cargo install command. This is a manual optimization path: verify a
-memory command after installation, and expect to keep the runtime library
-available anywhere the installed binary runs.
-
-To update a power-user system-linked install, run the same Cargo install command
-with the same environment first. Then run `opensymphony update` from a target
-repository only to refresh template-managed agent assets. Starting with
-`opensymphony update` may reinstall the default bundled build when a newer
-release exists.
+The v4 memory engine uses the LadybugDB library pinned by the workspace.
+Read the [upgrade guide](graph-upgrade.md) before starting an existing
+instance. Back up the capsule tree, configuration and checkpoint together.
 
 ## 3. Recommended validation commands
-
-For fast iterative development inside this repository on the macOS/Homebrew
-host, use the system-linked developer aliases:
-
-```bash
-cargo fmt --check
-cargo check-system-duckdb
-cargo test-system-duckdb
-cargo test-system-duckdb --test memory
-cargo clippy-system-duckdb
-```
-
-If system DuckDB is unavailable, use the portable downloaded fallback aliases:
-
-```bash
-cargo check-dev
-cargo test-dev
-cargo clippy-dev
-```
-
-The system aliases set `DUCKDB_LIB_DIR`, `DUCKDB_INCLUDE_DIR`, and
-`DYLD_LIBRARY_PATH` for the aliased command. The fallback aliases set
-`DUCKDB_DOWNLOAD_LIB=1` only for the aliased command. Both alias families use
-`--no-default-features --features duckdb-prebuilt`. If a downloaded fallback
-command must override `CARGO_TARGET_DIR`, use an absolute path. Release-
-sensitive, packaging, and dependency work should still include the default
-bundled-mode checks so `cargo install opensymphony` remains turnkey for users:
 
 ```bash
 cargo fmt --check
@@ -364,7 +301,7 @@ requests are serialized by the index writer.
 
 The operator-facing equivalent is the Code Graph empty state: select the
 configured repository and choose `Index repository`. It is safe to start from
-an empty `.opensymphony/memory/memory.duckdb`; the repository row is exposed
+an empty `.opensymphony/memory/memory.lbug`; the repository row is exposed
 with zero counts until the job begins. `accepted` and `progress` reports show
 coverage, `failed` and `unavailable` reports show diagnostics with a retry
 action, and `code_graph_updated` causes the shell to refresh the baseline. If
@@ -553,15 +490,10 @@ deterministic imports, migrations, tests, or external exports. Failed Linear or
 GitHub access should be fixed before live capture is retried.
 
 `memory capture` creates or refreshes issue capsules, updates
-`.opensymphony/memory/memory.duckdb`, and refreshes markdown indexes when
-enabled. Normal builds use DuckDB's bundled native library so operators do not
-need to install DuckDB separately, at the cost of heavier Rust compile time and
-a larger binary. Repository development can opt into the `duckdb-prebuilt`
-feature through the system-linked `cargo check-system-duckdb`,
-`cargo test-system-duckdb`, and `cargo clippy-system-duckdb` aliases, or the
-downloaded fallback `cargo check-dev`, `cargo test-dev`, and `cargo clippy-dev`
-aliases. Treat that native dependency as part of the hosted deployment threat
-model before enabling memory in a multi-tenant service.
+`.opensymphony/memory/memory.lbug`, and refreshes markdown indexes when
+enabled. The memory server holds the graph handle while the instance is
+running. Run offline maintenance after stopping the instance.
+
 Memory capture does not archive Linear issues.
 When automatic capture completes a terminal parent capsule, `opensymphony run`
 persists a capture acknowledgement before allowing subtree cleanup. A failed
@@ -576,13 +508,13 @@ conversation manifest on any generation-bound cleanup target blocks removal
 until its archival evidence is repaired.
 
 Read commands such as `memory status`, `memory brief`, `memory related`, and
-`memory context` open the DuckDB index in read-only mode and do not run schema
+`memory context` open the LadybugDB index in read-only mode and do not run schema
 migrations. Capture, import, OKF import/export, docs sync, reindex, archive,
 automatic terminal capture, and code-intelligence persistence acquire the
 instance coordination lock before writing. The local MCP server holds that
 same lock for its lifetime, so migration and direct writers cannot copy or
 index a torn catalog. Prefer the CLI or MCP admin surface for maintenance;
-direct file or DuckDB access is an offline recovery and diagnostics fallback
+direct file or LadybugDB access is an offline recovery and diagnostics fallback
 only.
 
 Each `opensymphony run` claims the configured state and workspace roots before
@@ -915,7 +847,7 @@ repo-local GraphQL helper assets copied by `opensymphony init`.
 
 ## ACP client validation and limits
 
-`cargo test-system-duckdb --test acp` launches the reusable Python fake peer through
+`cargo test --test acp` launches the reusable Python fake peer through
 `opensymphony_acp::run_turn`, the same executable client API intended for host
 integration. It requires Python 3, no provider credential, and creates a distinct
 issue checkout inside a temporary workspace root. These subprocess tests establish

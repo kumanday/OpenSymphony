@@ -54,7 +54,23 @@ pub fn plan_docs_sync(
         } else {
             None
         };
-        let after = render_topic_doc(config, &area, &issues, before.as_deref(), with_diagrams);
+        let reviewed = if area.visibility == MemoryVisibility::Private {
+            guidance(
+                config,
+                &MemoryScopeFilter::default(),
+                &issues.iter().map(|i| i.issue_key.clone()).collect(),
+            )?
+        } else {
+            BTreeMap::new()
+        };
+        let after = render_topic_doc(
+            config,
+            &area,
+            &issues,
+            before.as_deref(),
+            with_diagrams,
+            &reviewed,
+        );
         if area.visibility == MemoryVisibility::Public
             && config.docs.deny_private_links
             && contains_private_memory_link(&markdown_visible_text(&after))

@@ -12,8 +12,14 @@ pub fn load_issue_capsule_with_scope(
     scope: &MemoryScopeFilter,
 ) -> Result<String, MemoryError> {
     let issue_key = normalize_issue_key(issue_key);
-    let indexed = find_indexed_issue(config, &issue_key)?
-        .ok_or_else(|| MemoryError::InvalidInput(format!("no capsule found for {issue_key}")))?;
+    let indexed = scoped_issues(config, Some(&issue_key), scope)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MemoryError::InvalidInput(format!(
+                "no capsule found for {issue_key} in the requested scope"
+            ))
+        })?;
     if !indexed_issue_matches_scope(config, &indexed, scope) {
         return Err(MemoryError::InvalidInput(format!(
             "no capsule found for {issue_key} in the requested scope"
@@ -35,14 +41,26 @@ pub fn brief_with_scope(
     scope: &MemoryScopeFilter,
 ) -> Result<String, MemoryError> {
     let issue_key = normalize_issue_key(issue_key);
-    let indexed = find_indexed_issue(config, &issue_key)?
-        .ok_or_else(|| MemoryError::InvalidInput(format!("no capsule found for {issue_key}")))?;
+    let indexed = scoped_issues(config, Some(&issue_key), scope)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MemoryError::InvalidInput(format!(
+                "no capsule found for {issue_key} in the requested scope"
+            ))
+        })?;
     if !indexed_issue_matches_scope(config, &indexed, scope) {
         return Err(MemoryError::InvalidInput(format!(
             "no capsule found for {issue_key} in the requested scope"
         )));
     }
-    Ok(render_indexed_brief(config, &indexed, scope))
+    let mut brief = render_indexed_brief(config, &indexed, scope);
+    if let Some(lines) =
+        guidance(config, scope, &BTreeSet::from([issue_key.clone()]))?.get(&issue_key)
+    {
+        brief.push_str(&format!("\n## Reviewed guidance\n\n{}\n", lines.join("\n")));
+    }
+    Ok(brief)
 }
 
 fn render_indexed_brief(
@@ -91,20 +109,24 @@ fn display_capsule_path(
         .map(|(repository_id, _)| repository_id.as_str())
         .collect::<BTreeSet<_>>();
     let requested_repository_id = requested_repository_id(config, scope);
-    let repository_id = if let Some(requested_repository_id) = requested_repository_id.as_deref()
-    {
-        let owns_requested_repository = indexed_issue_matches_repo(config, indexed, requested_repository_id);
+    let repository_id = if let Some(requested_repository_id) = requested_repository_id.as_deref() {
+        let owns_requested_repository =
+            indexed_issue_matches_repo(config, indexed, requested_repository_id);
         (owns_requested_repository
             && (path_repositories.is_empty()
                 || path_repositories.contains(requested_repository_id)))
-            .then_some(requested_repository_id)
+        .then_some(requested_repository_id)
     } else if path_repositories.len() == 1 {
         path_repositories.iter().next().copied()
     } else if path_repositories.is_empty() {
         let mut candidates = source_ref_repositories;
         candidates.extend(scope_repositories);
-        (candidates.len() == 1)
-            .then(|| candidates.into_iter().next().expect("one repository candidate"))
+        (candidates.len() == 1).then(|| {
+            candidates
+                .into_iter()
+                .next()
+                .expect("one repository candidate")
+        })
     } else {
         None
     };
@@ -227,10 +249,16 @@ pub fn search_with_scope(
     }
 
     let mut scored = Vec::new();
-    for indexed in load_indexed_issues(config)?
-        .into_iter()
-        .filter(|issue| indexed_issue_visible_in_scope(config, issue, scope))
-    {
+    let issues = scoped_issues(config, None, scope)?;
+    let reviewed = guidance(
+        config,
+        scope,
+        &issues.iter().map(|i| i.issue_key.clone()).collect(),
+    )?;
+    for mut indexed in issues {
+        if let Some(lines) = reviewed.get(&indexed.issue_key) {
+            indexed.body = format!("{}\n{}", lines.join("\n"), indexed.body);
+        }
         let haystack = format!(
             "{} {} {} {}",
             indexed.issue_key,
@@ -284,8 +312,14 @@ pub fn related_by_issue_with_scope(
     scope: &MemoryScopeFilter,
 ) -> Result<Vec<SearchResult>, MemoryError> {
     let issue_key = normalize_issue_key(issue_key);
-    let indexed = find_indexed_issue(config, &issue_key)?
-        .ok_or_else(|| MemoryError::InvalidInput(format!("no capsule found for {issue_key}")))?;
+    let indexed = scoped_issues(config, Some(&issue_key), scope)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MemoryError::InvalidInput(format!(
+                "no capsule found for {issue_key} in the requested scope"
+            ))
+        })?;
     if !indexed_issue_visible_in_scope(config, &indexed, scope) {
         return Err(MemoryError::InvalidInput(format!(
             "no capsule found for {issue_key} in the requested scope"
@@ -293,7 +327,7 @@ pub fn related_by_issue_with_scope(
     }
     let mut related = Vec::new();
     let indexed_areas = indexed.areas_for_scope(config, scope);
-    for candidate in load_indexed_issues(config)?
+    for candidate in scoped_issues(config, None, scope)?
         .into_iter()
         .filter(|issue| indexed_issue_visible_in_scope(config, issue, scope))
     {
@@ -347,7 +381,7 @@ pub fn related_by_area_with_scope(
 ) -> Result<Vec<SearchResult>, MemoryError> {
     let area = slugify(area);
     let mut results = Vec::new();
-    for candidate in load_indexed_issues(config)?
+    for candidate in scoped_issues(config, None, scope)?
         .into_iter()
         .filter(|issue| indexed_issue_visible_in_scope(config, issue, scope))
     {
@@ -381,16 +415,43 @@ pub fn related_by_paths_with_scope(
     limit: usize,
     scope: &MemoryScopeFilter,
 ) -> Result<Vec<SearchResult>, MemoryError> {
+    let mut direct = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(db) = open_existing_index_read_only(config)? {
+        for path in paths.iter().take(64) {
+            let Some(path) = path.to_str() else { continue };
+            if path.is_empty()
+                || !Path::new(path)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                continue;
+            }
+            for row in db.read("MATCH (c:Capture)-[:TOUCHED]->(p:CodePath {path:$path}) WHERE c.active RETURN c.payload ORDER BY c.observed DESC,c.workKey",vec![("path",param(path))])?{
+                let record:StoredCapture=serde_json::from_str(string_col(&row[0])?)?;
+                let issue=record.issue;
+                if !indexed_issue_matches_scope(config,&issue,scope)||!seen.insert(issue.issue_key.clone()){continue}
+                direct.push(SearchResult{issue_key:issue.issue_key.clone(),title:issue.title.clone(),capsule_path:display_capsule_path(config,&issue,scope).into(),areas:issue.areas_for_scope(config,scope),snippet:format!("Changed {path}")});
+                if direct.len()>=limit.max(1){return Ok(direct)}
+            }
+        }
+    }
     let terms = paths
         .iter()
-        .flat_map(|path| {
-            path.components()
-                .map(|component| component.as_os_str().to_string_lossy().to_string())
-                .collect::<Vec<_>>()
+        .flat_map(|p| {
+            p.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
         })
-        .filter_map(|value| normalize_optional(&value))
+        .filter_map(|v| normalize_optional(&v))
         .collect::<Vec<_>>();
-    search_with_scope(config, &terms.join(" "), limit, scope)
+    let fallback = search_with_scope(config, &terms.join(" "), limit, scope)?;
+    direct.extend(
+        fallback
+            .into_iter()
+            .filter(|r| seen.insert(r.issue_key.clone())),
+    );
+    direct.truncate(limit.max(1));
+    Ok(direct)
 }
 
 pub fn docs_for_area(config: &MemoryConfig, area: &str) -> Result<String, MemoryError> {
@@ -599,12 +660,7 @@ pub fn context_for_issue_with_options(
     source: &SourceFile,
     options: &MemoryContextOptions,
 ) -> Result<String, MemoryError> {
-    context_for_issue_with_options_and_scope(
-        config,
-        source,
-        options,
-        &MemoryScopeFilter::default(),
-    )
+    context_for_issue_with_options_and_scope(config, source, options, &MemoryScopeFilter::default())
 }
 
 pub fn context_for_issue_with_options_and_scope(
@@ -615,7 +671,7 @@ pub fn context_for_issue_with_options_and_scope(
 ) -> Result<String, MemoryError> {
     let issue_key = normalize_issue_key(&options.issue);
     let max_total = options.limit.clamp(1, 20);
-    let indexed_issues = load_indexed_issues(config)?
+    let indexed_issues = scoped_issues(config, None, scope)?
         .into_iter()
         .filter(|issue| indexed_issue_matches_scope(config, issue, scope))
         .collect::<Vec<_>>();
@@ -642,6 +698,28 @@ pub fn context_for_issue_with_options_and_scope(
         );
     }
 
+    if current_issue.is_none()
+        && indexed_by_key.contains_key(&issue_key)
+        && let Some(db) = open_existing_index_read_only(config)?
+    {
+        let rows=db.read("MATCH (w:WorkItem {id:$issue})-[e:DEPENDS_ON]->(b:WorkItem),(w)-[:HAS_CAPTURE]->(v:Capture) WHERE e.origin=v.id AND v.active RETURN DISTINCT b.id,v.payload ORDER BY b.id",vec![("issue",param(&issue_key))])?;
+        for r in rows {
+            let key = string_col(&r[0])?;
+            let source: StoredCapture = serde_json::from_str(string_col(&r[1])?)?;
+            if indexed_by_key.contains_key(key)
+                && indexed_issue_matches_scope(config, &source.issue, scope)
+                && indexed_issue_matches_scope(config, &source.issue, &options.scope)
+            {
+                add_context_candidate(
+                    &mut candidates,
+                    ContextBucket::BlockingPredecessors,
+                    key,
+                    &issue_key,
+                    ContextBucket::BlockingPredecessors.reason(),
+                );
+            }
+        }
+    }
     if let Some(issue) = current_issue {
         for blocker in &issue.blocked_by {
             let blocker_key = normalize_issue_key(&blocker.identifier);
@@ -776,6 +854,25 @@ pub fn context_for_issue_with_options_and_scope(
         }
     }
 
+    let reviewed = guidance(
+        config,
+        scope,
+        &selected.iter().map(|b| b.issue_key.clone()).collect(),
+    )?;
+    // Reserve at most 800 UTF-8 bytes for extra guidance. This is also a
+    // conservative upper bound for byte-fallback tokenizers.
+    let mut remaining = 800usize;
+    for item in &mut selected {
+        if let Some(lines) = reviewed.get(&item.issue_key) {
+            for line in lines {
+                let extra = format!("Reviewed guidance\n{line}\n\n");
+                if extra.len() <= remaining {
+                    remaining -= extra.len();
+                    item.body.insert_str(0, &extra);
+                }
+            }
+        }
+    }
     Ok(render_memory_context(
         &issue_key,
         current_issue,
@@ -868,10 +965,7 @@ fn strip_documentation_impact_section(markdown: &str) -> (String, Vec<String>) {
             in_documentation = false;
         }
         if in_documentation {
-            if let Some(path) = trimmed
-                .strip_prefix("- ")
-                .and_then(normalize_optional)
-            {
+            if let Some(path) = trimmed.strip_prefix("- ").and_then(normalize_optional) {
                 docs.push(path);
             }
             continue;
@@ -966,8 +1060,7 @@ pub fn status_with_scope(
     selection: &IssueSelection,
     scope: &MemoryScopeFilter,
 ) -> Result<StatusReport, MemoryError> {
-    let mut issues = load_indexed_issues(config)?;
-    issues.retain(|issue| indexed_issue_visible_in_scope(config, issue, scope));
+    let mut issues = scoped_issues(config, None, scope)?;
     if let Some(area) = selection.area.as_ref().map(|area| slugify(area)) {
         issues.retain(|issue| issue.areas_for_scope(config, scope).contains(&area));
     }
@@ -1058,7 +1151,10 @@ fn indexed_issue_matches_scope(
             return false;
         }
     }
-    if let Some(milestone) = scope.milestone.as_ref().and_then(|value| normalize_optional(value))
+    if let Some(milestone) = scope
+        .milestone
+        .as_ref()
+        .and_then(|value| normalize_optional(value))
         && issue.milestone.as_deref() != Some(milestone.as_str())
     {
         return false;
@@ -1071,7 +1167,10 @@ fn indexed_issue_matches_scope(
     {
         return false;
     }
-    if let Some(project) = scope.project.as_ref().and_then(|value| normalize_optional(value))
+    if let Some(project) = scope
+        .project
+        .as_ref()
+        .and_then(|value| normalize_optional(value))
         && !indexed_issue_matches_project(issue, &project, scope.project_id_only)
     {
         return false;
@@ -1081,7 +1180,10 @@ fn indexed_issue_matches_scope(
     {
         return false;
     }
-    if let Some(repo) = scope.repo.as_ref().and_then(|value| normalize_optional(value))
+    if let Some(repo) = scope
+        .repo
+        .as_ref()
+        .and_then(|value| normalize_optional(value))
         && !indexed_issue_matches_repo(config, issue, &repo)
     {
         return false;
@@ -1182,7 +1284,9 @@ fn issue_scope_matches_request(
         let owned_scopes = issue
             .source_scope_refs
             .iter()
-            .filter(|(source_id, _)| issue_source_belongs_to_repository(issue, source_id, repository_id))
+            .filter(|(source_id, _)| {
+                issue_source_belongs_to_repository(issue, source_id, repository_id)
+            })
             .flat_map(|(_, scopes)| scopes.iter())
             .collect::<Vec<_>>();
         if !owned_scopes.is_empty() {
@@ -1213,17 +1317,14 @@ fn issue_scope_matches_request(
                 });
         }
     }
-    issue
-        .scope_refs
-        .iter()
-        .any(|scope| {
-            scope.kind == kind
-                && scope_ref_matches(
-                    scope,
-                    requested,
-                    kind == KnowledgeScopeKind::Project && project_id_only,
-                )
-        })
+    issue.scope_refs.iter().any(|scope| {
+        scope.kind == kind
+            && scope_ref_matches(
+                scope,
+                requested,
+                kind == KnowledgeScopeKind::Project && project_id_only,
+            )
+    })
 }
 
 fn scope_ref_matches(scope: &KnowledgeScope, requested: &str, id_only: bool) -> bool {
@@ -1277,9 +1378,11 @@ fn indexed_issue_matches_repo(config: &MemoryConfig, issue: &IndexedIssue, repo:
         // rejected above so they cannot bypass a worker's repository grant.
         return true;
     };
-    if issue.scope_refs.iter().any(|scope| {
-        scope.kind == KnowledgeScopeKind::Repository && scope.id == repo
-    }) {
+    if issue
+        .scope_refs
+        .iter()
+        .any(|scope| scope.kind == KnowledgeScopeKind::Repository && scope.id == repo)
+    {
         return true;
     }
     if repo.is_empty() || repo == "." {

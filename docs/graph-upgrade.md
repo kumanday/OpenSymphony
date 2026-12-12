@@ -1,0 +1,199 @@
+# OpenSymphony 4 graph upgrade
+
+This guide covers the development build. Keep an existing project on its
+current release until the [qualification checks](#release-qualification) pass.
+
+## What the operator gets
+
+The memory server holds one native LadybugDB database per instance. Its
+writer commits the capture, ownership, predecessor edges, PR citations,
+changed paths and handoffs together. A code snapshot links immutable file
+versions to declarations, resolved calls and unresolved hints. Code and issue
+records meet at a repository-qualified path. A changed file indicates overlap.
+Only explicit evidence can support a claim about a symbol.
+
+Inspect the [schema](../crates/opensymphony-memory/src/schema.cypher) and
+[storage code](../crates/opensymphony-memory/src/store.rs). In the source
+checkout, `.cargo/config.toml` selects `LBUG_VERSION=0.23.1`. When preparing
+a release, pin that native version in the build environment too. To use
+verified local artifacts, set `LBUG_LIBRARY_DIR` and `LBUG_INCLUDE_DIR` to the
+matching static library and headers and `OPENSSL_DIR` to the matching OpenSSL
+prefix. Build the root binary with `cargo build --locked`. Keep application
+credentials out of the build.
+
+## Upgrade a copy first
+
+1. Stop writers. Back up the complete instance, including configuration,
+   source snapshots, Markdown, code worktrees and the checkpointed v3 catalog.
+   Preserve the v3 executable. Compare the source digest with a trusted backup.
+2. Run the separate [extractor](../tools/offline-memory-extract/extract.py)
+   on the old host with Python 3.11+ and a compatible DuckDB CLI. It uses
+   read-only SQL and refuses a live WAL. Give it an empty destination outside
+   the vault. Protect it as private project data. Verify the provider-qualified
+   name against the repository remote and the stored code repository ID.
+3. In a disposable copy of the project, keep the capsule files and set
+   `index_path: .opensymphony/memory/memory.lbug` in the selected memory YAML.
+   A fresh project can start with `opensymphony memory init`. Use a new graph
+   path. Leave the source database unchanged.
+
+```sh
+python3 tools/offline-memory-extract/extract.py \
+  /backup/project/.opensymphony/memory/memory.duckdb \
+  /private/recovery/project-v3 \
+  --repository github:team/project --code-repo-id project
+
+# Run the following in the destination project using the v4 binary.
+opensymphony memory migrate preflight /private/recovery/project-v3
+opensymphony memory migrate import /private/recovery/project-v3
+opensymphony memory migrate verify /private/recovery/project-v3
+opensymphony memory migrate activate /private/recovery/project-v3
+opensymphony memory status
+```
+
+Preflight validates file digests, inventory counts, owner identity, path
+containment and file membership. A manifest checksum identifies the staging
+file. Digests detect corruption. They provide no proof of authorship. Use a
+trusted archive. Import commits at most 32 captures per transaction and one
+snapshot per transaction. Repeat import with the same archive after an
+interruption. Verification compares active capture payloads and archive flags,
+dependency pairs, PR payloads by owner, and each recovered snapshot's file
+versions. Activation repeats the checks and uses a non-overwriting hard link
+beside the staged checkpoint. A failed link leaves the target untouched.
+If the graph is already present, stop and inspect the destination.
+
+The archive retains the original tables. The converter handles a single
+repository per bundle and refuses ambiguous shared ownership. It reconstructs
+completed code snapshots from matching path, digest, parser and query-pack
+versions. A missing fact becomes an explicit skip. Reindex the destination
+against its target revision to refresh derived analysis and sizes. Raw source
+registration records, older sync receipts, partial staging tables and
+unattached facts remain in the archive. Review those separately before
+retiring v3. Keep Markdown alongside the graph for editing, docs sync and OKF.
+
+Before new work begins, rollback means restoring the frozen v3 executable
+and backup together. After accepting v4 writes, stop the writer, preserve
+the complete new instance and reconcile those changes before any rollback.
+An OKF export alone does not contain all review and code history.
+
+## Capture guidance during work
+
+A completion comment or PR can include up to three entries in this format.
+
+```md
+### Engineering handoff
+#### Parser diagnostics
+- Applies when: a Rust file falls back to text analysis.
+- Finding: The caller needs the original parser diagnostic.
+- Why: Without it an empty symbol set looks like a successful parse.
+- Next check: exercise an unsupported file and inspect the provider trace.
+- Evidence: the fallback trace test and the PR that changed the provider.
+```
+
+Replace the example evidence with the exact test, path, revision or review
+reference. Omit the entry for routine work. The parser reads this section
+before comment summarization, skips fences and rejects missing fields or
+oversized entries. It stores the author's note separately from reviewed
+guidance. Search and briefs use the compact capsule. Context prefers explicit
+includes and blocking predecessors, omits the current issue and adds at most
+800 UTF-8 bytes of reviewed guidance across the selected briefs. A saved
+predecessor edge can supply the relationship when the live issue is absent.
+
+## Recover knowledge from archived work
+
+Stop the instance and run these local maintenance commands from the destination
+checkout. Set the same canonical repository used for import. The CLI emits JSON.
+
+```sh
+opensymphony memory seed preview --repository github:team/project
+opensymphony memory seed run --repository github:team/project --batch 10
+opensymphony memory seed status --job "$JOB"
+opensymphony memory seed resume --job "$JOB" --batch 10
+opensymphony memory review list APP-123
+opensymphony memory review accept "$REVISION"
+opensymphony memory brief APP-123
+opensymphony memory history APP-123 --as-of 2026-12-01T00:00:00Z
+```
+
+Use the returned job ID for `JOB` and a proposal's revision ID for `REVISION`.
+Repeat `--issue APP-123` to limit a preview or a run. A batch processes 1–100
+captures. Each incomplete batch pauses. `pause` and `cancel` act between
+batches under the offline writer lock. Cancellation preserves prior decisions.
+Resume with the same profile and GitHub setting. Status includes unavailable
+PRs, mismatched repositories, missing commits and model failures.
+
+The default pass reads stored PR summaries and, when the checkout's origin
+matches, local merge messages and file statistics. It needs no Linear session
+and never changes issue state. `--github` enables read-only GitHub CLI
+enrichment for linked PRs, or bounded discovery by issue key when links are
+missing. Discovery checks exact issue mentions. At most eight PRs per issue
+are processed. A PR number is meaningful only in the requested repository.
+A conflicting merge SHA is a gap. Treat review text and agent output as
+untrusted evidence. Inspect the quote, its surrounding context, the actual
+merge, test results and the current implementation before accepting guidance.
+
+Use `review reject ID` for an unsupported proposal, `review retire ID` for an
+obsolete accepted statement and `review accept NEW --replaces OLD` for an
+explicit replacement of the same claim. History uses observation times,
+so recovering an old PR today cannot add advice to yesterday's view.
+Private reviewed guidance appears in current authorized briefs, search,
+private topic sync and the full-access graph. Withdrawal removes source-backed
+guidance from current reads. Public projections omit these private revisions.
+
+### Optional model extraction
+
+Only supply `--profile /private/seed.json` with approval to send selected
+material to that endpoint and a budget. The file contains a credential name.
+Keep its value in the environment. A model call can send private PR text,
+review excerpts, paths and commit messages. The local pattern filter cannot
+guarantee complete redaction. A loopback fixture profile looks like this.
+
+```json
+{
+  "endpoint": "http://127.0.0.1:9800/v1/chat/completions",
+  "model": "fixture",
+  "key_env": "OPENSYMPHONY_SEED_KEY",
+  "input_micros_per_million": 1000000,
+  "output_micros_per_million": 1000000,
+  "max_input_tokens": 2000,
+  "max_output_tokens": 500,
+  "budget_micros": 5000,
+  "max_requests": 2
+}
+```
+
+Use the provider's actual prices in millionths of a dollar per million
+tokens. Preview reserves nothing. Before each request the worker persists a
+maximum reservation rounded up to a whole microdollar. It retains that
+reservation on failure or ambiguous shutdown. Resume skips recorded requests.
+The ledger accounts for reservations at configured rates. It cannot enforce
+provider billing, tokenization or surcharges. The endpoint must return a JSON
+object and token usage. Invalid quotes, unsupported rationale and unbounded
+responses fail validation. Every accepted model output starts pending review.
+
+## Investigate a change
+
+Open a completed task's capsule. Inspect its reviewed guidance, dependency
+links and evidence. Follow an indexed file to Code Graph. Open a symbol's
+neighborhood and use the issue or memory links to return. The investigation
+arrows restore the earlier view. Choose **Trace connections from here** and
+select another record to inspect the bounded path, direction and confidence.
+Search highlights matching records in the
+current view. Timeline highlights dated records through the selected UTC day.
+Use `memory history` for proposal and review events. The map date filter does
+not reconstruct a historical scheduler snapshot.
+
+## Release qualification
+
+Run `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test`, `npm run type-check` and `npm test -- --runInBand`. The local
+CLI fixture `python3 tools/offline-memory-extract/test_seed.py` uses a mock
+HTTP endpoint, an archived issue, a failure response and a bounded budget.
+The [workbench](graph-view.md#graph-visualization-workbench) covers native
+painting and `?fixtures&nohic`. Supply `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`
+to run the browser test against an installed compatible browser.
+
+Before distribution, qualify clean installation and signed bundles for each
+platform, restore after interrupted activation, test constrained disks and
+large concurrent workloads, and run the [held-out memory evaluation](specs/semantic-project-memory.md#how-to-prove-that-the-change-helps).
+Measure release size, startup and memory against v3. Keep reviewed knowledge
+quality separate from proposal counts.

@@ -377,6 +377,7 @@ Use this only when completion is blocked by missing required tools or missing au
 9.  Merge latest configured target branch into branch, resolve conflicts, and rerun checks.
 10. Update the workpad comment with final checklist status and validation notes.
     - Mark completed plan/acceptance/validation checklist items as checked.
+    - Update `Engineering handoff` after a surprising test, design choice or review change. Cite the final source or test. Remove invalidated advice and label suggestions. Leave it empty when nothing transfers.
     - Add final handoff notes (commit + validation summary) in the same workpad comment.
     - Do not include PR URL in the workpad comment; keep PR linkage on the issue via attachment/link fields.
     - Add a short `### Confusions` section at the bottom when any part of task execution was unclear/confusing, with concise bullets.
@@ -612,6 +613,10 @@ Use this exact structure for the persistent workpad comment and keep it updated 
 ### Validation
 
 - [ ] targeted tests: `<command>`
+
+### Engineering handoff
+
+<!-- At most three findings, 120 words each. Use a level-four heading for each entry and bullets labeled Applies when, Finding, Why (optional), Next check and Evidence. Cite a test, revision or reproducible observation. -->
 
 ### Notes
 

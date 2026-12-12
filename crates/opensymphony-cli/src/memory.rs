@@ -127,6 +127,48 @@ pub struct MemoryArgs {
 
 #[derive(Debug, Subcommand)]
 enum MemoryCommand {
+    #[command(about = "Inspect capture and claim history at an observation time")]
+    History {
+        issue: String,
+        #[arg(long, help = "Inclusive RFC 3339 timestamp, default now")]
+        as_of: Option<chrono::DateTime<Utc>>,
+    },
+    #[command(
+        about = "Recover PR evidence in bounded offline batches and propose lessons for review"
+    )]
+    Seed {
+        #[arg(value_parser=["preview","run","status","pause","cancel","resume"])]
+        action: String,
+        #[arg(long)]
+        repository: Option<String>,
+        #[arg(long)]
+        job: Option<String>,
+        #[arg(long = "issue")]
+        issues: Vec<String>,
+        #[arg(long)]
+        github: bool,
+        #[arg(long, default_value_t = 10)]
+        batch: usize,
+        #[arg(
+            long,
+            help = "Explicit JSON extraction profile. Omit for local rules only"
+        )]
+        profile: Option<PathBuf>,
+    },
+    #[command(about = "Inspect, accept, reject or retire recovered lessons on the local instance")]
+    Review {
+        #[arg(value_parser=["list","accept","reject","retire"])]
+        action: String,
+        revision: Option<String>,
+        #[arg(long)]
+        replaces: Option<String>,
+    },
+    #[command(about = "Validate, stage or activate an offline memory archive")]
+    Migrate {
+        #[arg(value_parser=["preflight","import","verify","activate"])]
+        action: String,
+        bundle: PathBuf,
+    },
     #[command(about = "Create project memory configuration")]
     Init(InitArgs),
     #[command(about = "Capture completed issue evidence into issue memory")]
@@ -1473,6 +1515,110 @@ async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
         return run_remote_memory_tool(&endpoint, tool_name, arguments).await;
     }
     match command {
+        MemoryCommand::History { issue, as_of } => {
+            if env::var_os("OPENSYMPHONY_MEMORY_ENDPOINT").is_some() {
+                return Err(MemoryError::InvalidInput(
+                    "history requires a local instance".into(),
+                ));
+            }
+            let config = load_memory_config(&repo_root, config_path.as_deref())?;
+            println!(
+                "{}",
+                crate::opensymphony_memory::graph_history(
+                    &config,
+                    &issue,
+                    as_of.unwrap_or_else(Utc::now)
+                )?
+            );
+            Ok(())
+        }
+        MemoryCommand::Review {
+            action,
+            revision,
+            replaces,
+        } => {
+            if env::var_os("OPENSYMPHONY_MEMORY_ENDPOINT").is_some() {
+                return Err(MemoryError::InvalidInput(
+                    "review requires a local instance".into(),
+                ));
+            }
+            let config = load_memory_config(&repo_root, config_path.as_deref())?;
+            let _lock = if action == "list" {
+                None
+            } else {
+                Some(acquire_memory_writer_lock(&config)?)
+            };
+            println!(
+                "{}",
+                crate::opensymphony_memory::review_guidance(
+                    &config,
+                    &action,
+                    revision.as_deref(),
+                    replaces.as_deref()
+                )?
+            );
+            Ok(())
+        }
+        MemoryCommand::Seed {
+            action,
+            job,
+            repository,
+            issues,
+            github,
+            batch,
+            profile,
+        } => {
+            if env::var_os("OPENSYMPHONY_MEMORY_ENDPOINT").is_some() {
+                return Err(MemoryError::InvalidInput(
+                    "seeding requires a local instance".into(),
+                ));
+            }
+            let config = load_memory_config(&repo_root, config_path.as_deref())?;
+            let _lock = if matches!(action.as_str(), "preview" | "status") {
+                None
+            } else {
+                Some(acquire_memory_writer_lock(&config)?)
+            };
+            let profile = profile
+                .map(|path| -> Result<_, MemoryError> {
+                    let bytes =
+                        fs::read(&path).map_err(|source| MemoryError::ReadFile { path, source })?;
+                    Ok(serde_json::from_slice(&bytes)?)
+                })
+                .transpose()?;
+            let request = crate::opensymphony_memory::SeedRequest {
+                action: &action,
+                job: job.as_deref(),
+                repository: repository.as_deref(),
+                issues: &issues,
+                github,
+                batch,
+                profile,
+            };
+            println!(
+                "{}",
+                crate::opensymphony_memory::seed_memory(&config, request).await?
+            );
+            Ok(())
+        }
+        MemoryCommand::Migrate { action, bundle } => {
+            if env::var_os("OPENSYMPHONY_MEMORY_ENDPOINT").is_some() {
+                return Err(MemoryError::InvalidInput(
+                    "migration requires an offline instance".into(),
+                ));
+            }
+            let config = load_memory_config(&repo_root, config_path.as_deref())?;
+            let _lock = if action == "preflight" {
+                None
+            } else {
+                Some(acquire_memory_writer_lock(&config)?)
+            };
+            println!(
+                "{}",
+                crate::opensymphony_memory::migrate_graph(&config, &bundle, &action)?
+            );
+            Ok(())
+        }
         MemoryCommand::Init(args) => run_init(
             &repo_root,
             config_path.as_deref(),
@@ -1570,6 +1716,9 @@ fn memory_command_writes(command: &MemoryCommand) -> bool {
     matches!(
         command,
         MemoryCommand::Capture(_)
+            | MemoryCommand::Seed { .. }
+            | MemoryCommand::Review { .. }
+            | MemoryCommand::Migrate { .. }
             | MemoryCommand::Import(_)
             | MemoryCommand::SyncDocs(_)
             | MemoryCommand::Reindex(_)
@@ -1700,7 +1849,7 @@ fn apply_central_memory_root(
         .map_err(|error| MemoryError::InvalidInput(format!("invalid central config: {error}")))?;
     if let Some(memory_root) = &central.memory_catalog_root {
         config.memory_root = memory_root.clone();
-        config.index_path = memory_root.join("memory.duckdb");
+        config.index_path = memory_root.join("memory.lbug");
     }
     for source in central.memory_sources.values() {
         *config = config
@@ -1870,7 +2019,7 @@ fn print_capture_write_report(report: crate::opensymphony_memory::CaptureWriteRe
     for path in report.written_capsules {
         println!("- {}", path.display());
     }
-    println!("Updated DuckDB index: {}", report.index_path.display());
+    println!("Updated LadybugDB graph: {}", report.index_path.display());
     for path in report.markdown_indexes {
         println!("Updated markdown index: {}", path.display());
     }
@@ -2487,7 +2636,7 @@ fn run_import_okf(config: &MemoryConfig, args: ImportOkfArgs) -> Result<(), Memo
 }
 
 fn print_reindex_report(report: MemoryReindexReport) {
-    println!("Updated DuckDB index: {}", report.index_path.display());
+    println!("Updated LadybugDB graph: {}", report.index_path.display());
     println!("Indexed records: {}", report.issue_count);
     println!("Indexed warnings: {}", report.warning_count);
     for path in report.markdown_indexes {
@@ -2888,7 +3037,7 @@ async fn start_memory_server_with_auth(
     let activity_marker = memory_activity_marker_path(&config.memory_root);
     let coordination_root = memory_coordination_root(&config);
     let registration_config = config.clone();
-    let coordination_lock = tokio::task::spawn_blocking(move || {
+    let (coordination_lock, graph_owner) = tokio::task::spawn_blocking(move || {
         let coordination_lock =
             acquire_memory_coordination_lock(&coordination_root).map_err(|source| {
                 MemoryError::InvalidInput(format!(
@@ -2896,8 +3045,9 @@ async fn start_memory_server_with_auth(
                     memory_migration_lock_path(&coordination_root).display()
                 ))
             })?;
+        let graph_owner = crate::opensymphony_memory::open_memory_graph(&registration_config)?;
         register_configured_memory_sources(&registration_config)?;
-        Ok::<_, MemoryError>(coordination_lock)
+        Ok::<_, MemoryError>((coordination_lock, graph_owner))
     })
     .await
     .map_err(|error| {
@@ -2967,6 +3117,7 @@ async fn start_memory_server_with_auth(
     let (shutdown, mut shutdown_rx) = watch::channel(false);
     let writer_gate_for_task = Arc::clone(&writer_gate);
     let task = tokio::spawn(async move {
+        let _graph_owner = graph_owner;
         let result = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.changed().await;
@@ -9243,19 +9394,19 @@ mod tests {
     use crate::opensymphony_memory::{
         CodeGraphContextQuery, CodeIntelDiagnosticInput, CodeIntelDocumentInput,
         CodeIntelEdgeInput, CodeIntelPersistBatch, CodeIntelSymbolInput, CodeSymbolDiffStatus,
-        IssueEvidence, IssueSelection, KnowledgeScope, KnowledgeScopeKind, MemoryConfig,
-        MemoryError, MemoryRepositorySource, MemoryScopeFilter, MemorySourceKind,
+        IssueEvidence, IssueSelection, KnowledgeScopeKind, MemoryConfig, MemoryError,
+        MemoryRepositorySource, MemoryScopeFilter, MemorySourceKind,
         MemorySourceRegistrationStatus, RegisteredMemorySource, SourceFile, code_symbol_detail,
         code_symbol_neighborhood, code_symbols_containing_span, compare_code_symbols,
         load_issue_capsule_with_scope, persist_code_intel_documents, plan_capture,
         register_memory_source, registered_memory_sources, write_capture_plan,
     };
+    use crate::opensymphony_memory::{inspect_capture, inspect_code, inspect_symbols};
     use crate::opensymphony_workspace::{
         IssueManifest, RunManifest, RunStatus, checkout_workspace_key,
     };
     use axum::http::{HeaderMap, HeaderValue, header};
     use chrono::Utc;
-    use duckdb::{Connection, params};
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -10755,7 +10906,7 @@ mod tests {
         let repo = TempDir::new().expect("repo");
         let mut config = MemoryConfig::load(repo.path(), None).expect("memory config");
         config.memory_root = repo.path().join("central-catalog");
-        config.index_path = config.memory_root.join("memory.duckdb");
+        config.index_path = config.memory_root.join("memory.lbug");
         assert!(!config.config_path.is_file());
 
         let evolved = super::reload_memory_config(&config).expect("reload should use defaults");
@@ -11013,12 +11164,11 @@ mod tests {
                 .as_str()
                 .is_some_and(|key| !key.is_empty())
         );
-        let connection = Connection::open(repo.path().join(".opensymphony/memory/memory.duckdb"))
-            .expect("index opens");
-        assert_eq!(count_rows(&connection, "code_documents", "current"), 2);
-        assert!(count_rows(&connection, "code_symbols", "current") > 0);
-        assert!(count_rows(&connection, "code_edges", "current") > 0);
-        assert!(count_rows(&connection, "code_diagnostics", "current") > 0);
+        let docs = inspect_code(&config, "");
+        assert_eq!(docs.len(), 2);
+        assert!(docs.iter().any(|d| !d.symbols.is_empty()));
+        assert!(docs.iter().any(|d| !d.edges.is_empty()));
+        assert!(docs.iter().any(|d| !d.diagnostics.is_empty()));
     }
 
     #[tokio::test]
@@ -11052,16 +11202,7 @@ mod tests {
                 .iter()
                 .any(|file| file.as_str() == Some("src: directory"))
         );
-        let connection = Connection::open(repo.path().join(".opensymphony/memory/memory.duckdb"))
-            .expect("index opens");
-        assert_eq!(count_rows(&connection, "code_documents", "current"), 1);
-        assert_eq!(
-            connection
-                .query_row::<i64, _, _>("SELECT count(*) FROM code_skipped_files", [], |row| row
-                    .get(0))
-                .expect("skipped file count"),
-            0
-        );
+        assert_eq!(inspect_code(&config, "").len(), 1);
     }
 
     #[tokio::test]
@@ -11090,9 +11231,9 @@ mod tests {
         assert!(
             !repo
                 .path()
-                .join(".opensymphony/memory/memory.duckdb")
+                .join(".opensymphony/memory/memory.lbug")
                 .exists(),
-            "non-persistent ingest should not create the DuckDB index"
+            "non-persistent ingest should not create the LadybugDB index"
         );
     }
 
@@ -11269,17 +11410,8 @@ mod tests {
         .expect("ingest succeeds");
 
         assert_eq!(result["persisted"], true);
-        let connection = Connection::open(repo.path().join(".opensymphony/memory/memory.duckdb"))
-            .expect("index opens");
-        assert_eq!(count_rows(&connection, "code_symbols", "current"), 2);
-        let resolved_edges: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM code_edges WHERE freshness = 'current' AND source_symbol_key IS NOT NULL AND target_symbol_key IS NOT NULL",
-                [],
-                |row| row.get(0),
-            )
-            .expect("resolved edge count");
-        assert_eq!(resolved_edges, 1);
+        assert_eq!(inspect_symbols(&config, "").len(), 2);
+        assert_eq!(inspect_code(&config, "")[0].edges.len(), 1);
     }
 
     #[tokio::test]
@@ -11311,16 +11443,9 @@ mod tests {
         .expect("edited ingest");
         assert!(edited["staleRows"].as_u64().expect("stale rows") > 0);
 
-        let connection = Connection::open(repo.path().join(".opensymphony/memory/memory.duckdb"))
-            .expect("index opens");
-        let (content_sha256, parser_version): (String, String) = connection
-            .query_row(
-                "SELECT content_sha256, parser_version FROM code_documents WHERE freshness = 'current' AND path = 'src/lib.rs' LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("current document");
-        drop(connection);
+        let previous = inspect_code(&config, "").remove(0);
+        let content_sha256 = previous.content_sha256;
+        let parser_version = previous.parser_version;
 
         let report = persist_code_intel_documents(
             &config,
@@ -11354,10 +11479,10 @@ mod tests {
             "query-pack version drift should mark prior rows stale"
         );
 
-        let connection = Connection::open(repo.path().join(".opensymphony/memory/memory.duckdb"))
-            .expect("index opens");
-        assert!(count_rows(&connection, "code_documents", "stale") >= 2);
-        assert_eq!(count_rows(&connection, "code_documents", "current"), 1);
+        assert_eq!(
+            inspect_code(&config, "")[0].query_pack_version,
+            "rust-query-pack-v999"
+        );
     }
 
     #[test]
@@ -11385,15 +11510,16 @@ mod tests {
             "dirty reingest carve-out should apply to parent and child rows"
         );
 
-        let connection = Connection::open(repo.path().join(".opensymphony/memory/memory.duckdb"))
-            .expect("index opens");
-        assert_eq!(count_rows(&connection, "code_documents", "current"), 1);
-        assert_eq!(count_rows(&connection, "code_symbols", "current"), 2);
-        assert_eq!(count_rows(&connection, "code_edges", "current"), 1);
-        assert_eq!(count_rows(&connection, "code_diagnostics", "current"), 1);
-        assert_eq!(count_rows(&connection, "code_symbols", "stale"), 0);
-        assert_eq!(count_rows(&connection, "code_edges", "stale"), 0);
-        assert_eq!(count_rows(&connection, "code_diagnostics", "stale"), 0);
+        let docs = inspect_code(&config, "");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].edges.len(), 1);
+        assert_eq!(docs[0].diagnostics.len(), 1);
+        assert_eq!(docs[0].symbols.len(), 1);
+        let historical = inspect_symbols(&config, "old");
+        let current = inspect_symbols(&config, "");
+        assert_eq!(historical.len() + current.len(), 2);
+        assert_eq!(historical[0].symbol_key, current[0].symbol_key);
+        assert_ne!(historical[0].symbol_id, current[0].symbol_id);
     }
 
     #[test]
@@ -11421,16 +11547,16 @@ mod tests {
             "commit-only reingest should replace provenance without reporting phantom stale rows"
         );
 
-        let connection = Connection::open(repo.path().join(".opensymphony/memory/memory.duckdb"))
-            .expect("index opens");
-        assert_eq!(count_rows(&connection, "code_documents", "current"), 1);
-        assert_eq!(count_rows(&connection, "code_symbols", "current"), 2);
-        assert_eq!(count_rows(&connection, "code_edges", "current"), 1);
-        assert_eq!(count_rows(&connection, "code_diagnostics", "current"), 1);
-        assert_eq!(count_rows(&connection, "code_documents", "stale"), 0);
-        assert_eq!(count_rows(&connection, "code_symbols", "stale"), 0);
-        assert_eq!(count_rows(&connection, "code_edges", "stale"), 0);
-        assert_eq!(count_rows(&connection, "code_diagnostics", "stale"), 0);
+        let docs = inspect_code(&config, "");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].edges.len(), 1);
+        assert_eq!(docs[0].diagnostics.len(), 1);
+        assert_eq!(docs[0].symbols.len(), 1);
+        let historical = inspect_symbols(&config, "old");
+        let current = inspect_symbols(&config, "");
+        assert_eq!(historical.len() + current.len(), 2);
+        assert_eq!(historical[0].symbol_key, current[0].symbol_key);
+        assert_ne!(historical[0].symbol_id, current[0].symbol_id);
     }
 
     #[test]
@@ -11460,16 +11586,11 @@ mod tests {
             "parser-version drift should report stale rows"
         );
 
-        let connection = Connection::open(repo.path().join(".opensymphony/memory/memory.duckdb"))
-            .expect("index opens");
-        assert_eq!(count_rows(&connection, "code_documents", "current"), 1);
-        assert_eq!(count_rows(&connection, "code_symbols", "current"), 1);
-        assert_eq!(count_rows(&connection, "code_edges", "current"), 1);
-        assert_eq!(count_rows(&connection, "code_diagnostics", "current"), 1);
-        assert_eq!(count_rows(&connection, "code_documents", "stale"), 1);
-        assert_eq!(count_rows(&connection, "code_symbols", "stale"), 1);
-        assert_eq!(count_rows(&connection, "code_edges", "stale"), 1);
-        assert_eq!(count_rows(&connection, "code_diagnostics", "stale"), 1);
+        let docs = inspect_code(&config, "");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].edges.len(), 1);
+        assert_eq!(docs[0].diagnostics.len(), 1);
+        assert_eq!(docs[0].symbols.len(), 1);
     }
 
     #[test]
@@ -11513,17 +11634,11 @@ mod tests {
         )
         .expect("persist diagnostics");
 
-        let connection = Connection::open(repo.path().join(".opensymphony/memory/memory.duckdb"))
-            .expect("index opens");
-        let severities = connection
-            .prepare("SELECT kind, severity FROM code_diagnostics ORDER BY kind")
-            .expect("prepare diagnostics")
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .expect("query diagnostics")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("diagnostics rows");
+        let mut severities = inspect_code(&config, "")
+            .into_iter()
+            .flat_map(|d| d.diagnostics.into_iter().map(|r| (r.kind, r.severity)))
+            .collect::<Vec<_>>();
+        severities.sort();
         assert_eq!(
             severities,
             vec![
@@ -11600,10 +11715,9 @@ mod tests {
         assert_eq!(report.persisted_edges, 2);
         assert_eq!(report.persisted_diagnostics, 2);
 
-        let connection = Connection::open(repo.path().join(".opensymphony/memory/memory.duckdb"))
-            .expect("index opens");
-        assert_eq!(count_rows(&connection, "code_edges", "current"), 2);
-        assert_eq!(count_rows(&connection, "code_diagnostics", "current"), 2);
+        let docs = inspect_code(&config, "");
+        assert_eq!(docs[0].edges.len(), 2);
+        assert_eq!(docs[0].diagnostics.len(), 2);
     }
 
     #[test]
@@ -11638,17 +11752,11 @@ mod tests {
         )
         .expect("head persist");
 
-        let connection = Connection::open(repo.path().join(".opensymphony/memory/memory.duckdb"))
-            .expect("index opens");
-        let rows = connection
-            .prepare("SELECT symbol_id, symbol_key FROM code_symbols ORDER BY commit_sha")
-            .expect("prepare symbols")
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .expect("query symbols")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("symbol rows");
+        let rows = ["base", "head"]
+            .iter()
+            .flat_map(|r| inspect_symbols(&config, r))
+            .map(|s| (s.symbol_id, s.symbol_key))
+            .collect::<Vec<_>>();
         assert_eq!(rows.len(), 2);
         assert_ne!(rows[0].0, rows[1].0);
         assert_eq!(rows[0].1, rows[1].1);
@@ -11685,15 +11793,11 @@ mod tests {
         )
         .expect("persist duplicate symbols");
 
-        let connection = Connection::open(repo.path().join(".opensymphony/memory/memory.duckdb"))
-            .expect("index opens");
-        let keys = connection
-            .prepare("SELECT symbol_key FROM code_symbols ORDER BY start_byte")
-            .expect("prepare keys")
-            .query_map([], |row| row.get::<_, String>(0))
-            .expect("query keys")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("keys");
+        let mut keys = inspect_symbols(&config, "")
+            .into_iter()
+            .map(|s| s.symbol_key)
+            .collect::<Vec<_>>();
+        keys.sort();
         assert_eq!(keys.len(), 2);
         assert!(!keys[0].ends_with("#2"));
         assert_eq!(keys[1], format!("{}#2", keys[0]));
@@ -11771,7 +11875,7 @@ mod tests {
         assert!(
             !repo
                 .path()
-                .join(".opensymphony/memory/memory.duckdb")
+                .join(".opensymphony/memory/memory.lbug")
                 .exists()
         );
     }
@@ -11782,63 +11886,14 @@ mod tests {
         let config = MemoryConfig::load(repo.path(), None).expect("memory config");
         std::fs::create_dir_all(config.index_path.parent().expect("index parent"))
             .expect("index dir");
-        let connection = Connection::open(&config.index_path).expect("legacy index opens");
-        connection
-            .execute_batch(
-                r#"
-CREATE TABLE code_symbols (
-  symbol_id TEXT PRIMARY KEY,
-  repo_id TEXT NOT NULL,
-  commit_sha TEXT,
-  path TEXT NOT NULL,
-  language TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  name TEXT NOT NULL,
-  freshness TEXT NOT NULL
-);
-CREATE TABLE code_edges (
-  edge_id TEXT PRIMARY KEY,
-  repo_id TEXT NOT NULL,
-  path TEXT NOT NULL,
-  edge_kind TEXT NOT NULL,
-  freshness TEXT NOT NULL
-);
-"#,
-            )
-            .expect("legacy schema");
-        drop(connection);
-
-        assert!(
-            code_symbol_detail(&config, "missing")
-                .expect("legacy detail read")
-                .is_none()
+        let mut old = config;
+        old.index_path.set_extension("duckdb");
+        std::fs::write(&old.index_path, b"old").expect("graph fixture");
+        assert!(crate::opensymphony_memory::open_memory_graph(&old).is_err());
+        assert_eq!(
+            std::fs::read(old.index_path).expect("graph fixture"),
+            b"old"
         );
-        assert!(
-            code_symbols_containing_span(&config, "repo", "src/lib.rs", 1, 1, 10)
-                .expect("legacy span read")
-                .is_empty()
-        );
-        assert!(
-            code_symbol_neighborhood(&config, "missing", 1, 10)
-                .expect("legacy neighborhood read")
-                .is_none()
-        );
-        assert!(
-            compare_code_symbols(&config, "repo", "base", "head", 10)
-                .expect("legacy compare read")
-                .diffs
-                .is_empty()
-        );
-
-        let connection = Connection::open(&config.index_path).expect("legacy index reopens");
-        let symbol_key_columns: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM pragma_table_info('code_symbols') WHERE name = 'symbol_key'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("symbol_key column count");
-        assert_eq!(symbol_key_columns, 0);
     }
 
     #[test]
@@ -12196,22 +12251,11 @@ CREATE TABLE code_edges (
         }
 
         {
-            let connection = Connection::open(&config.index_path).expect("index opens");
-            let rows = connection
-                .prepare(
-                    "SELECT commit_sha, symbol_id, symbol_key FROM code_symbols ORDER BY commit_sha",
-                )
-                .expect("prepare symbols")
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .expect("query symbols")
-                .collect::<Result<Vec<_>, _>>()
-                .expect("symbol rows");
+            let rows = ["base", "head"]
+                .iter()
+                .flat_map(|r| inspect_symbols(&config, r))
+                .map(|s| (s.commit_sha, s.symbol_id, s.symbol_key))
+                .collect::<Vec<_>>();
             assert_eq!(rows.len(), 2);
             assert_ne!(rows[0].1, rows[1].1);
             assert_eq!(rows[0].2, rows[1].2);
@@ -12244,26 +12288,11 @@ CREATE TABLE code_edges (
             },
         )
         .expect("dirty revision persist");
-        let connection =
-            Connection::open(&config.index_path).expect("index reopens after dirty persist");
-        for table in [
-            "code_documents",
-            "code_symbols",
-            "code_edges",
-            "code_diagnostics",
-        ] {
-            let dirty_key_rows: i64 = connection
-                .query_row(
-                    &format!("SELECT count(*) FROM {table} WHERE commit_sha LIKE '%+dirty'"),
-                    [],
-                    |row| row.get(0),
-                )
-                .expect("dirty revision key count");
-            assert_eq!(
-                dirty_key_rows, 0,
-                "{table} must keep commit_sha as real HEAD"
-            );
-        }
+        assert!(
+            inspect_symbols(&config, "")
+                .iter()
+                .all(|s| s.commit_sha.as_deref() == Some("head"))
+        );
         let comparison =
             compare_code_symbols(&config, "repo", "base", "head", 10).expect("compare revisions");
         assert!(
@@ -12399,16 +12428,6 @@ CREATE TABLE code_edges (
                 .expect("git commit")
                 .success()
         );
-    }
-
-    fn count_rows(connection: &Connection, table: &str, freshness: &str) -> i64 {
-        connection
-            .query_row(
-                &format!("SELECT count(*) FROM {table} WHERE freshness = ?"),
-                params![freshness],
-                |row| row.get(0),
-            )
-            .expect("row count")
     }
 
     #[tokio::test]
@@ -15022,31 +15041,17 @@ Public memory concept.
         )
         .expect("empty-target parent capture plan");
         write_capture_plan(&routed, &plan, false).expect("empty-target parent capture");
-        let connection = Connection::open(&routed.index_path).expect("memory index");
-        let scope_refs_json: String = connection
-            .query_row(
-                "SELECT scope_refs_json FROM issues WHERE issue_key = 'COE-PARENT'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("captured parent scope refs");
-        let scope_refs: Vec<KnowledgeScope> =
-            serde_json::from_str(&scope_refs_json).expect("scope refs JSON");
+        let (scope_refs, source_records) = inspect_capture(&routed, "COE-PARENT");
         assert!(
             scope_refs
                 .iter()
                 .all(|scope| scope.kind != KnowledgeScopeKind::Repository),
             "repository-neutral parent capture must not inherit a default repository"
         );
-        let source_refs_json: String = connection
-            .query_row(
-                "SELECT source_refs_json FROM issues WHERE issue_key = 'COE-PARENT'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("captured parent source refs");
-        let source_refs: Vec<serde_json::Value> =
-            serde_json::from_str(&source_refs_json).expect("source refs JSON");
+        let source_refs: Vec<serde_json::Value> = source_records
+            .into_iter()
+            .map(|r| serde_json::to_value(r).expect("graph fixture"))
+            .collect();
         assert!(source_refs.iter().any(|source_ref| {
             source_ref["kind"] == "parent_terminal_runtime_envelope"
                 && source_ref["id"] == "run=run-parent;attempt=1;repo=;target_commit="

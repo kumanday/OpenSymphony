@@ -81,7 +81,7 @@ including complete file membership. Parsed documents, symbols, edges,
 diagnostics, and skipped-file coverage are persisted in bounded batches. When a
 later target-branch commit exists, unchanged files reuse their prior snapshot
 membership and only changed, added, or deleted paths are parsed or staled.
-DuckDB writes are serialized through the repository index writer; reads remain
+LadybugDB writes are serialized through the repository index writer; reads remain
 available while a gateway request performs the background job.
 
 An index run lists the tree once with `git ls-tree -l`, which also supplies
@@ -130,7 +130,7 @@ GET /api/v1/runs/{run_id}/code/diff-overlay
 
 Both reads rebuild from the recoverable workspace after a process restart;
 workspace removal makes the projection unavailable. There is no continuous
-watcher or second per-workspace DuckDB index.
+watcher or second per-workspace LadybugDB index.
 
 ## Agent Workflow
 

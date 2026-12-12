@@ -129,35 +129,16 @@ pub fn mark_archived(config: &MemoryConfig, issue_keys: &[String]) -> Result<(),
     if !config.index_path.exists() {
         return Ok(());
     }
-    let mut connection = open_index(config)?;
-    migrate_index(&connection).map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    let transaction = connection
-        .transaction()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    for issue_key in issue_keys {
-        transaction
-            .execute(
-                "UPDATE issues SET archive_status = 'archived' WHERE issue_key = ?",
-                params![normalize_issue_key(issue_key)],
-            )
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-    }
-    transaction
-        .commit()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    Ok(())
+    open_index(config)?.write(|c| {
+        for k in issue_keys {
+            run_query(
+                c,
+                "MATCH (v:Capture {workKey:$k}) WHERE v.active SET v.archived=true",
+                vec![("k", param(normalize_issue_key(k)))],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 pub fn expand_issue_range(range: &str) -> Result<Vec<String>, MemoryError> {
@@ -221,17 +202,16 @@ impl IndexedIssue {
                                 && issue_has_repository_scope)
                             || self.source_refs.iter().any(|source| {
                                 source.repo_id.as_deref() == Some(repository_id)
-                                    && (source.registration_source_id.as_deref()
-                                        == Some(source_id)
+                                    && (source.registration_source_id.as_deref() == Some(source_id)
                                         || source.id == *source_id)
                             })
                     });
                     let project_matches = scope.project.as_deref().is_none_or(|project| {
                         let source_scopes = self.source_scope_refs.get(source_id);
                         let has_source_project_scope = source_scopes.is_some_and(|scopes| {
-                            scopes
-                                .iter()
-                                .any(|source_scope| source_scope.kind == KnowledgeScopeKind::Project)
+                            scopes.iter().any(|source_scope| {
+                                source_scope.kind == KnowledgeScopeKind::Project
+                            })
                         });
                         source_scopes.is_some_and(|scopes| {
                             scopes.iter().any(|source_scope| {

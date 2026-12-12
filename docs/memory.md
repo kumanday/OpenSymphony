@@ -1,11 +1,13 @@
 # Project Memory
 
+Read the [graph upgrade and recapture guide](graph-upgrade.md) before starting v4 with an existing catalog.
+
 OpenSymphony project memory turns completed Linear work into durable development
 context. During `opensymphony run`, terminal issue transitions are captured
 automatically when memory auto-capture is enabled. The capture uses Linear issue
 narrative, active Workpad content, issue hierarchy, milestones, GitHub PR
 descriptions, reviews, checks, and source refs. It writes private issue capsules
-under `.opensymphony/memory/`, updates a DuckDB index, evolves
+under `.opensymphony/memory/`, updates a LadybugDB index, evolves
 `.opensymphony/memory/memory.yaml`, and syncs stable topics into public docs.
 
 The operator projection reports memory scope, source freshness, degradation,
@@ -16,6 +18,12 @@ Related specifications:
 
 - [OKF Memory System Specification](specs/okf-memory-spec.md) describes how the
   Markdown memory corpus should evolve into Open Knowledge Format bundles.
+- [Project memory design proposal](specs/semantic-project-memory.md) covers
+  handoffs to dependent tasks and the maintenance of engineering decisions,
+  warnings and their supporting evidence across issues.
+- [LadybugDB reference architecture](specs/ladybug-memory-architecture.md)
+  defines the single graph database, one-way upgrade and release checks for
+  the next major version. The operations below describe the shipping version.
 - [Knowledge Graph Specification](specs/llm-wiki-graph-view-spec.md) describes
   the client-side graph explorer for those bundles.
 
@@ -114,7 +122,7 @@ public redaction checks as the CLI command.
 
 `opensymphony memory import-okf <bundle-root> [--force]` validates an OKF
 directory bundle, copies its Markdown concepts into the configured memory root
-without rewriting frontmatter, and rebuilds the derived DuckDB catalog from the
+without rewriting frontmatter, and rebuilds the derived LadybugDB catalog from the
 imported bundle. The import source and target memory root are canonicalized,
 checked against the repository containment policy, and rejected when they
 overlap. Import preflights the full copy set before writing so predictable
@@ -127,13 +135,13 @@ links, and missing generated indexes are warning-level import inputs; malformed
 concepts remain errors with file paths in the diagnostic.
 
 Import is not transactional after the preflight succeeds. A filesystem write or
-DuckDB reindex failure can leave already-copied Markdown files in the memory
+LadybugDB reindex failure can leave already-copied Markdown files in the memory
 root. Fix the underlying failure, inspect the partially copied files, and rerun
 with `--force` only when replacing those files is intentional.
 
 The memory MCP admin surface exposes the same import operation as
 `memory.import_okf` with `bundleRoot` and optional `force` arguments. Prefer the
-CLI or MCP admin tools for normal maintenance; direct file or DuckDB inspection
+CLI or MCP admin tools for normal maintenance; direct file or LadybugDB inspection
 is an offline fallback for recovery and diagnostics only.
 
 OKF lint diagnostics are intentionally actionable. Errors cover missing or
@@ -183,7 +191,7 @@ Private capsules may include Linear comments, review context, and source
 snapshots, while public docs should contain public source refs such as issue
 identifiers, PR URLs, and commit SHAs. Public docs must not link directly to
 private capsule paths. Public memory is supported only by explicit
-configuration, and generated indexes such as DuckDB should remain local unless a
+configuration, and generated indexes such as LadybugDB should remain local unless a
 project deliberately publishes them.
 
 Generated memory `indexes/log.md` output groups entries under `## YYYY-MM-DD`
@@ -254,14 +262,14 @@ Documents, symbols, edges, diagnostics, and skipped coverage are persisted in
 batches. A later commit reuses unchanged membership, parses changed or added
 paths, and marks deleted current rows stale without rewriting older revisions.
 One process-wide index writer lock serializes concurrent indexing requests while
-DuckDB read paths remain usable. The gateway journals accepted/progress,
+LadybugDB read paths remain usable. The gateway journals accepted/progress,
 completed, unavailable, and failed outcomes; `code_graph_updated` is emitted
 only after a completed snapshot is available.
 
 This index is a shared target-branch baseline. It must not be treated as the
 live code state of an issue workspace; workspace overlays provide that view.
 
-An empty DuckDB is a supported starting state. The gateway advertises the
+An empty LadybugDB is a supported starting state. The gateway advertises the
 configured repository with zero coverage, allowing the web or desktop Code
 Graph surface to start indexing directly. The surface renders accepted and
 progress coverage, skipped-file diagnostics, retryable failures, and refreshes
@@ -277,7 +285,7 @@ opensymphony memory init
 ```
 
 This creates `.opensymphony/memory/memory.yaml` and updates `.gitignore` so only
-that config is tracked. Capsules, indexes, DuckDB, source snapshots, and
+that config is tracked. Capsules, indexes, LadybugDB, source snapshots, and
 automation logs remain local runtime artifacts.
 
 The config is not a hand-maintained docs map. It is a policy plus learned
@@ -286,7 +294,7 @@ structure file that capture can evolve as more work lands:
 ```yaml
 memory_root: .opensymphony/memory
 visibility: private
-index_path: .opensymphony/memory/memory.duckdb
+index_path: .opensymphony/memory/memory.lbug
 confidence_threshold: 75
 source_snapshots: hashes
 markdown_indexes: true
@@ -441,13 +449,12 @@ for the same style of kickoff bundle and writes it to
 `.opensymphony/generated/memory-context.md` inside the issue workspace. If the
 server is disabled, the runner falls back to direct local memory reads.
 
-Read commands open the DuckDB index in read-only mode and do not run migrations.
-Startup and write paths own schema creation or migration. A completed migration
-records its fingerprint in the `memory_migrations` table. The fingerprint
-covers the migration SQL, the per-table column steps, the schema version, and
-the OpenSymphony version. Later write opens skip the migration while the
-recorded fingerprint matches, so a new release, a changed migration, or a fresh
-or recreated store migrates once.
+Read commands use the existing graph. The supervised server holds a graph
+handle throughout its lifetime. A writer checks the instance schema in
+`GraphMeta` and serializes changes in transactions. The generation advances
+with each commit. Project records, their support and code versions have
+separate identities. The [graph upgrade guide](graph-upgrade.md) describes
+the offline import, verification, activation and review commands.
 
 When central configuration is active, one supervised memory server owns one
 instance-wide catalog. Repository inventory entries are registered in that
@@ -455,7 +462,7 @@ catalog by canonical repository ID and exact checkout commit. Policy files,
 public documentation, portable OKF bundles, and legacy stores remain
 repository-owned sources; private issue, project, milestone, and cross-
 repository records remain in the instance catalog. Source registration is a
-startup/write operation and records its status and generation in DuckDB, while
+startup/write operation and records its status and generation in LadybugDB, while
 ordinary MCP reads only inspect the existing schema. Code-intelligence lookups
 use the registered canonical repository ID rather than a caller-supplied local
 path.
@@ -584,15 +591,11 @@ parser version, query-pack version, trace, and truncation metadata for targeted
 agent inspection. `memory.context` remains the recommended kickoff path.
 `memory.ingest_code_intel` generates code-intelligence artifacts without
 persistence by default. Admin callers can pass `persist=true` to write derived
-DuckDB rows for code documents, symbols, query-pack edges, and parser
-diagnostics. Persisted rows store metadata, hashes, spans, parser/query-pack
-versions, freshness, and snippet hashes only; full parse trees and source
-snippets are rendered from files on demand. Re-ingesting a changed file or a
-different parser/query-pack version marks older derived rows stale before
-writing current rows. Commit SHA and dirty-worktree state are stored as
-provenance on the current rows; a clean re-ingest with identical content,
-parser version, and query-pack version updates that provenance without reporting
-phantom stale rows.
+file versions, declarations, call sites, unresolved hints and diagnostics
+to LadybugDB. Each repository head names a snapshot. Its membership determines
+current files. Explicit revision reads resolve symbols and their adjacent
+edges in that snapshot. Ingestion stores hashes, signatures, spans and parser
+versions. The provider renders source snippets from files on demand.
 
 Generated, vendor, build, and cache directories are skipped during directory
 traversal with trace warnings, as are files over `code_intel.ast.max_file_bytes`.
@@ -604,7 +607,7 @@ manager scripts, tests, or macros. See
 workflow.
 
 `opensymphony memory reindex --from-okf [bundle-root]` rebuilds the derived
-DuckDB catalog from OKF concept documents, defaulting to the configured memory
+LadybugDB catalog from OKF concept documents, defaulting to the configured memory
 root. Broken links and unknown concept types are indexed as warnings; malformed
 OKF frontmatter remains fatal because those files are not parseable concepts.
 The OKF rebuild clears derived GitHub metadata tables (`pull_requests`,

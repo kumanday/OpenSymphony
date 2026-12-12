@@ -7,7 +7,6 @@ use std::{
     thread,
 };
 
-use duckdb::Connection;
 use tempfile::TempDir;
 
 #[test]
@@ -50,7 +49,7 @@ fn memory_capture_write_query_and_sync_docs_are_reviewable() {
     );
     assert!(
         repo.path()
-            .join(".opensymphony/memory/memory.duckdb")
+            .join(".opensymphony/memory/memory.lbug")
             .is_file()
     );
 
@@ -94,7 +93,7 @@ fn memory_capture_write_query_and_sync_docs_are_reviewable() {
 fn memory_reindex_from_okf_preserves_query_commands() {
     let repo = TempDir::new().expect("temp repo should exist");
     write_okf_reindex_fixture(repo.path());
-    let index_path = repo.path().join(".opensymphony/memory/memory.duckdb");
+    let index_path = repo.path().join(".opensymphony/memory/memory.lbug");
     let _ = fs::remove_file(&index_path);
 
     let reindex = run(
@@ -712,7 +711,7 @@ fn memory_init_creates_private_config_and_gitignore_policy() {
     assert!(
         !repo
             .path()
-            .join(".opensymphony/memory/memory.duckdb")
+            .join(".opensymphony/memory/memory.lbug")
             .exists()
     );
 
@@ -951,7 +950,7 @@ fn memory_admin_commands_can_use_mcp_endpoint() {
         r#"{"jsonrpc":"2.0","id":"opensymphony-cli","result":{"findingCount":0,"findings":[]}}"#,
         r#"{"jsonrpc":"2.0","id":"opensymphony-cli","result":{"findingCount":0,"findings":[]}}"#,
         r#"{"jsonrpc":"2.0","id":"opensymphony-cli","result":{"outputPath":"public-okf","visibility":"public","copiedFiles":["issues/COE-123.md"],"skippedPrivateFiles":[],"findingCount":0}}"#,
-        r#"{"jsonrpc":"2.0","id":"opensymphony-cli","result":{"sourcePath":"incoming-okf","targetPath":".opensymphony/memory","copiedFiles":["issues/COE-500.md"],"findingCount":0,"reindex":{"issueCount":1,"warningCount":0,"indexPath":".opensymphony/memory/memory.duckdb","markdownIndexes":[]}}}"#,
+        r#"{"jsonrpc":"2.0","id":"opensymphony-cli","result":{"sourcePath":"incoming-okf","targetPath":".opensymphony/memory","copiedFiles":["issues/COE-500.md"],"findingCount":0,"reindex":{"issueCount":1,"warningCount":0,"indexPath":".opensymphony/memory/memory.lbug","markdownIndexes":[]}}}"#,
     ]);
 
     let output = Command::new(env!("CARGO_BIN_EXE_opensymphony"))
@@ -2136,15 +2135,28 @@ fn write_executable(path: std::path::PathBuf, contents: &str) {
 }
 
 fn archive_status(repo: &std::path::Path, issue_key: &str) -> String {
-    let connection = Connection::open(repo.join(".opensymphony/memory/memory.duckdb"))
-        .expect("memory index should open");
-    connection
-        .query_row(
-            "SELECT archive_status FROM issues WHERE issue_key = ?",
-            [issue_key],
-            |row| row.get::<_, String>(0),
-        )
-        .expect("archive status should exist")
+    let db = lbug::Database::new(
+        repo.join(".opensymphony/memory/memory.lbug"),
+        lbug::SystemConfig::default()
+            .buffer_pool_size(128 << 20)
+            .read_only(true),
+    )
+    .expect("read archive flag");
+    let c = lbug::Connection::new(&db).expect("read archive flag");
+    let mut q = c
+        .prepare("MATCH (v:Capture {workKey:$key}) WHERE v.active RETURN v.archived")
+        .expect("read archive flag");
+    let row = c
+        .execute(&mut q, vec![("key", lbug::Value::String(issue_key.into()))])
+        .expect("read archive flag")
+        .next()
+        .expect("read archive flag")
+        .expect("read archive flag");
+    if matches!(row[0], lbug::Value::Bool(true)) {
+        "archived".into()
+    } else {
+        "not_archived".into()
+    }
 }
 
 struct TinyGraphqlServer {

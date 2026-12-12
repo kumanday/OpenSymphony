@@ -111,13 +111,9 @@ Current implementation:
 
 - the repository, CI, Clippy MSRV checks, root package, and desktop package all
   use Rust 1.97.1; the Edition 2024 workspace uses Cargo Resolver 3
-- `cargo check-dev`, `cargo test-dev`, and `cargo clippy-dev` are repository
-  aliases for iterative OpenSymphony development. The aliases set
-  `DUCKDB_DOWNLOAD_LIB=1` only for the aliased command and build with
-  `--no-default-features --features duckdb-prebuilt` so the native DuckDB
-  library is downloaded into
-  `target/duckdb-download` and reused across rebuilds in the same target
-  directory.
+- `python3 tools/offline-memory-extract/test_seed.py` runs a local HTTP fixture
+  against the built CLI and checks the request budget, pause, resume, failure
+  and review lifecycle.
 - `cargo test` exercises the full root package, including the fake-server contract suite from `tests/fake_server_contract.rs`
 - `cargo test --test linear_client` exercises fixture-backed GraphQL normalization, parent/child hierarchy extraction, personal-API-key auth headers, required API-key/project/state configuration validation, issue URL/raw-priority preservation, full label pagination, raw workflow-state type preservation alongside normalized kinds, non-archived candidate polling, lightweight dispatch-summary reads, archived terminal cleanup reads, archived by-ID state refresh, GraphQL 400/429 rate-limit retries including reset-header handling, long rate-limit reset return-without-sleep behavior with the 30s inline cap, retryable 5xx GraphQL error envelopes, project-scoped by-ID state refresh with bounded unscoped fallback for moved issues, and tracker error mapping against a local stub server
 - `cargo test --test linear_client live_linear_client_reads_opensymphony_project -- --ignored --nocapture` is a read-only live evidence probe for PRs that need to show the actual Linear HTTP/GraphQL client path against the OpenSymphony project
@@ -141,7 +137,7 @@ Current implementation:
 - `tests/issue_session_runner.rs` now covers continuation reuse, already-running conversation wait/retry behavior, launch reporting for reused running conversations before prior-turn drain completes, delayed `/run` conflicts that surface an active prior turn only after attach, missing-conversation recreation that stays on continuation guidance, **simplified conversation resumption that reuses conversations as-is without LLM config drift checks**, configured `persistence_dir_relative` handling, terminal-error normalization, and temp-repo smoke execution
 - `tests/supervisor.rs` now covers startup rejection when a foreign ready server is already bound to the supervised target port
 - `tests/update.rs` covers the new `opensymphony update` maintenance flow: skipping `cargo install opensymphony --locked` when the running CLI already matches the newest published release, running the locked install when a newer release exists, refreshing template-managed skill files in place for an existing target repo, and skipping that skill refresh outside a repo that lacks `WORKFLOW.md` plus `config.yaml`
-- `tests/memory.rs` covers the first memory workflow: capture dry runs, capsule writes, DuckDB indexing, compact briefs, search, docs-sync dry-run diffs, public/private link handling, OKF lint fixture diagnostics, OKF MCP admin payloads, date-grouped generated memory logs, and Linear archive eligibility gating
+- `tests/memory.rs` covers the first memory workflow: capture dry runs, capsule writes, LadybugDB indexing, compact briefs, search, docs-sync dry-run diffs, public/private link handling, OKF lint fixture diagnostics, OKF MCP admin payloads, date-grouped generated memory logs, and Linear archive eligibility gating
 - `opensymphony-gateway-schema/tests/gateway_schema.rs` and
   `opensymphony-gateway/tests/gateway.rs` cover Codex local readiness rendering
   with fake command outputs for installed, logged-out, unsupported, and
@@ -151,10 +147,10 @@ Current implementation:
 
 Focused OKF memory validation for implementation work:
 
-- `cargo test-system-duckdb okf_lint_fixture_reports_errors_warnings_and_info`
+- `cargo test okf_lint_fixture_reports_errors_warnings_and_info`
   verifies OKF lint errors, warnings, info diagnostics, and metadata
   preservation for the migration fixture corpus.
-- `cargo test-system-duckdb --test memory` runs the CLI-facing OKF fixture test,
+- `cargo test --test memory` runs the CLI-facing OKF fixture test,
   MCP `memory.lint` argument coverage for `okf` and `bundleRoot`, generated
   `log.md` date grouping, OKF import/export redaction checks, import preflight
   failure coverage, documented non-transactional mid-copy import behavior,
@@ -242,14 +238,14 @@ and login -> Enable device code authorization for Codex before retrying.
 
 ## 3.1.1 Code Graph repository indexing
 
-- exercise the empty-DuckDB gateway flow: repository discovery, target-branch
+- exercise the empty-LadybugDB gateway flow: repository discovery, target-branch
   index, accepted/progress/completed events, nonempty snapshot, baseline
   `code.graph.context`, dirty workspace overlay, and cleanup
 - verify a dirty cross-module call produces an added edge and module-connection
   delta against the configured target branch
 - assert the fixture, production HTTP, and Tauri-native adapters return the same
   index-report and graph DTO shapes
-- bootstrap an empty DuckDB index from the configured target branch and assert
+- bootstrap an empty LadybugDB index from the configured target branch and assert
   nonzero documents, symbols, and edges for supported source
 - keep base and later commits independently queryable, including identical
   content hashes
@@ -391,7 +387,7 @@ smoke must use production adapters; passing only `?fixtures` is insufficient.
 Release-sensitive evidence for this surface includes:
 
 ```bash
-cargo clippy-system-duckdb
+cargo clippy
 npm run type-check
 npm run package:release --workspace=@opensymphony/desktop -- --dry-run
 ```
@@ -626,20 +622,14 @@ Expected assertions:
 aggregate `rust` job is the stable check name and passes only when every Rust
 job passed or was intentionally skipped.
 
-- `rust-lint` runs `cargo fmt --all --check` and Clippy with
-  `--no-default-features --features duckdb-prebuilt`.
+- `rust-lint` checks formatting and Clippy with warnings denied.
 - `rust-test` builds the test binaries, runs them with
   `cargo nextest run --profile ci`, then runs doctests with `cargo test --doc`.
   The nextest profile lives in `.config/nextest.toml`.
 - `rust-bundled` builds the shipped library and binary with default features,
-  which compile the bundled DuckDB C++ sources. It runs on pushes to `main` and
-  on pull requests that change `Cargo.toml`, `Cargo.lock`, `.cargo/`, the
-  toolchain file, or the CI workflow.
+  including LadybugDB. It runs on main and on dependency or build changes.
 
-Lint and test link the prebuilt DuckDB library (`DUCKDB_DOWNLOAD_LIB=1`), the
-same mode as the `cargo *-dev` aliases. No Rust code is conditional on the
-DuckDB feature, so the bundled build only adds C++ compilation and linking,
-which `rust-bundled` covers. CI builds without debuginfo
+CI builds without debuginfo
 (`CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`) to cut link time for
 the integration-test binaries and keep the cache small.
 
@@ -647,12 +637,6 @@ Only `main` saves the Rust caches (`Swatinem/rust-cache` with `save-if`). A pull
 request can read the `main` cache but not another pull request's cache, so
 per-PR caches only consumed the 10 GB repository quota and evicted the shared
 one.
-rust-cache prunes the library under `target/duckdb-download` before it saves,
-but keeps the `libduckdb-sys` build-script output that links against it, so a
-cache hit would skip the download and the test binaries would fail to link
-against `-lduckdb`. The `rust-test` job removes that build-script output after
-restoring the cache, and the build script downloads the library again.
-
 Timing evidence is attached to every run:
 
 - the `rust-test` job summary lists the slowest tests, summed time per test
@@ -665,9 +649,7 @@ Timing evidence is attached to every run:
 
 nextest runs each test in its own process and reports tests running longer
 than 30 s without terminating them. To reproduce the CI test run locally, use
-`cargo nextest run --no-default-features --features duckdb-prebuilt --profile ci`
-with `DUCKDB_DOWNLOAD_LIB=1`, or the system-DuckDB environment from the
-`cargo *-system-duckdb` aliases.
+`cargo nextest run --profile ci`.
 
 Keep long tests event-driven rather than clock-driven. A process-level test
 that waits for the scheduler to notice a tracker transition on a running issue
@@ -690,7 +672,7 @@ That document covers:
 
 ## ACP stdio client tests
 
-`cargo test-system-duckdb --test acp` includes the executable
+`cargo test --test acp` includes the executable
 `tests/fixtures/acp_services_peer.py` peer. It exercises line ranges and endings,
 invalid UTF-8, missing write parents, traversal/symlinks, oversized content,
 capability absence, cross-session rejection, UTF-8 terminal truncation, exit
@@ -699,8 +681,8 @@ advertised configuration changes and an authenticated scoped MCP HTTP attachment
 These deterministic tests establish client behavior; live harness qualification
 is tracked separately in OSYM-906.
 
-Run `cargo test-system-duckdb --test acp` for the executable client contract and
-`cargo test-system-duckdb --lib acp` for central configuration coverage. The reusable
+Run `cargo test --test acp` for the executable client contract and
+`cargo test --lib acp` for central configuration coverage. The reusable
 `tests/fixtures/acp_peer.py` peer validates initialize/authenticate/new/prompt,
 process/session cwd equality, capability honesty, credential exclusion,
 interleaved updates and callbacks, opaque string/zero IDs, unknown notifications,
@@ -806,11 +788,11 @@ validation harness uses the same deny-by-default unsafe lint as the root crate.
 Dependencies are read from the root manifest. On another host,
 `--check-target x86_64-pc-windows-gnu` checks compilation with that Rust target
 installed; cross-compilation alone does not prove Windows process behavior.
-Run `cargo fmt --check` and `cargo clippy-system-duckdb`; dependency changes also
+Run `cargo fmt --check` and `cargo clippy`; dependency changes also
 require bundled-mode validation. Vendor interoperability evidence belongs to the
 later live-qualification task and must not be inferred from fake-peer tests.
 
-`cargo test-system-duckdb --test acp_session_host` exercises the retained owner
+`cargo test --test acp_session_host` exercises the retained owner
 with executable subprocesses: repeated attempts, concurrent issues, live leases,
 idle expiry, cancellation/busy fencing, negotiated load/replay and resume, fresh
 nonpersistent reset, durable uncertain-submission refusal and stale generations.
@@ -831,16 +813,16 @@ exact wire contents with structural redaction in retained history and evidence.
 Configuration tests check preparation-frame attribution on success, cancellation
 and timeout; MCP tests reject query strings and aliased excluded credentials.
 The peer verifies that the submitted marker is already on disk when a prompt
-arrives. `cargo test-system-duckdb --lib opensymphony_acp::durable::tests` covers
+arrives. `cargo test --lib opensymphony_acp::durable::tests` covers
 owner locks, process-group loss, the launch checkpoint gap, compatibility bounds,
 identity mismatches and legacy manifests. Workspace and control-plane regression
 targets remain required for changes to persistence or the host observation seam.
 
-`cargo test-system-duckdb --test run run_dispatches_acp` exercises the actual CLI
+`cargo test --test run run_dispatches_acp` exercises the actual CLI
 against a fake tracker and ACP executable with an unreachable OpenHands endpoint.
 It verifies exact cwd, workspace hooks, scoped memory, persisted profile routing,
 public capabilities and distinct plan/context/turn usage activity with absent
-counters preserved. `cargo test-system-duckdb --lib acp` covers continuation,
+counters preserved. `cargo test --lib acp` covers continuation,
 profile switching and dry runs, persisted recovery, permission waiting, safe
 setup retry, ten concurrent workers, interrupt/abort, unreadable submission
 evidence and known-finished versus uncertain owner-loss cleanup. Use `tests/fixtures/acp_worker_peer.py`
@@ -855,10 +837,10 @@ tracker suites so local OAuth configuration does not override fixture credential
 commands and redacted outcomes for two independent vendor CLIs through tracked
 `opensymphony run` paths. The ignored tests assert workspace edits, Cursor
 operator decision and cancellation acknowledgement, plus live Cursor/Devin
-`session/load` without prompt resend. `cargo test-system-duckdb --test acp`
+`session/load` without prompt resend. `cargo test --test acp`
 covers the Devin-observed pre-response update ordering, authoritative
 snapshot, and wrong-session rejection. Keep these manual tests separate from
-unauthenticated CI and run the full system-DuckDB and Rust/TypeScript schema
+unauthenticated CI and run the full system-LadybugDB and Rust/TypeScript schema
 checks for changes to the adapter.
 
 <!-- BEGIN OPENSYMPHONY MANAGED MEMORY SYNC -->

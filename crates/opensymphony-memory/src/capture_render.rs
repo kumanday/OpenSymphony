@@ -219,14 +219,10 @@ fn area_alias_matches(area: &AreaConfig, value: &str) -> bool {
             let alias_slug = slugify(alias);
             value_slug == alias_slug || value == alias
         })
-        || area
-            .source_refs
-            .linear_labels
-            .iter()
-            .any(|label| {
-                canonical_area_label_slug(label).as_deref() == Some(area.slug.as_str())
-                    || value_slug == slugify(label)
-            })
+        || area.source_refs.linear_labels.iter().any(|label| {
+            canonical_area_label_slug(label).as_deref() == Some(area.slug.as_str())
+                || value_slug == slugify(label)
+        })
 }
 
 fn canonical_area_label_slug(value: &str) -> Option<String> {
@@ -246,7 +242,7 @@ fn area_matches_evidence(
     let evidence = search_tokens(&area_evidence_text(issue, prs));
     let mut candidates = vec![area.slug.clone(), area.title.to_ascii_lowercase()];
     candidates.extend(area.aliases.clone());
-    candidates.extend(area.source_refs.linear_milestones.clone());
+
     candidates.into_iter().any(|candidate| {
         let candidate = candidate.trim().to_ascii_lowercase();
         candidate.len() >= 4 && token_sequence_contains(&evidence, &search_tokens(&candidate))
@@ -275,9 +271,7 @@ fn area_evidence_text(issue: &IssueEvidence, prs: &[PullRequestEvidence]) -> Str
     if let Some(description) = &issue.description {
         parts.push(description.clone());
     }
-    if let Some(milestone) = &issue.milestone {
-        parts.push(milestone.clone());
-    }
+
     if let Some(parent) = &issue.parent
         && let Some(title) = &parent.title
     {
@@ -331,7 +325,10 @@ fn is_generic_milestone(milestone: &str) -> bool {
     slug.is_empty()
         || slug.chars().all(|character| character.is_ascii_digit())
         || slug.len() <= 2
-        || matches!(slug.as_str(), "mvp" | "v1" | "v2" | "m1" | "m2" | "m3" | "m4")
+        || matches!(
+            slug.as_str(),
+            "mvp" | "v1" | "v2" | "m1" | "m2" | "m3" | "m4"
+        )
 }
 
 fn infer_candidate_area_from_narrative(
@@ -346,7 +343,12 @@ fn infer_candidate_area_from_narrative(
                 .iter()
                 .filter_map(|parent| parent.title.as_deref()),
         )
-        .chain(issue.children.iter().filter_map(|child| child.title.as_deref()))
+        .chain(
+            issue
+                .children
+                .iter()
+                .filter_map(|child| child.title.as_deref()),
+        )
         .chain(issue.comments.iter().map(|comment| comment.body.as_str()))
         .chain(prs.iter().map(|pr| pr.title.as_str()))
         .chain(prs.iter().filter_map(|pr| pr.body.as_deref()))
@@ -406,7 +408,9 @@ fn looks_like_issue_key_token(token: &str) -> bool {
     let Some((prefix, suffix)) = token.split_once('-') else {
         return false;
     };
-    prefix.chars().all(|character| character.is_ascii_alphabetic())
+    prefix
+        .chars()
+        .all(|character| character.is_ascii_alphabetic())
         && suffix.chars().all(|character| character.is_ascii_digit())
 }
 
@@ -436,10 +440,7 @@ fn is_area_stopword(token: &str) -> bool {
     )
 }
 
-fn evolve_memory_config(
-    config: &MemoryConfig,
-    plan: &CapturePlan,
-) -> MemoryConfig {
+fn evolve_memory_config(config: &MemoryConfig, plan: &CapturePlan) -> MemoryConfig {
     let mut evolved = config.clone();
     for issue_plan in &plan.selected {
         for area_slug in &issue_plan.areas {
@@ -456,9 +457,6 @@ fn merge_area_evidence(
     issue_plan: &CaptureIssuePlan,
     confidence_threshold: u8,
 ) {
-    if let Some(milestone) = issue_plan.issue.milestone.as_deref().and_then(normalize_optional) {
-        push_unique(&mut area.source_refs.linear_milestones, milestone);
-    }
     for label in normalize_list(issue_plan.issue.labels.clone()) {
         let label_area = canonical_area_label_slug(&label);
         if label_area.as_deref() == Some(area.slug.as_str())
@@ -486,8 +484,7 @@ fn inferred_area_confidence(area: &AreaConfig, issue_plan: &CaptureIssuePlan) ->
         .any(|label| {
             canonical_area_label_slug(label).as_deref() == Some(area.slug.as_str())
                 || (slugify(label) == area.slug && !is_generic_label(label))
-        })
-    {
+        }) {
         90
     } else if issue_plan
         .issue
@@ -633,6 +630,11 @@ fn render_issue_capsule(
     markdown.push_str(&format!("# {issue_key}: {}\n\n", issue_title(&plan.issue)));
     markdown.push_str("## Original intent\n\n");
     markdown.push_str(&render_original_intent(&plan.issue));
+    let handoffs = engineering_handoffs(plan);
+    if !handoffs.is_empty() {
+        markdown.push_str("\n\n## Engineering handoff\n\n");
+        markdown.push_str(&handoffs.join("\n\n"));
+    }
     if let Some(relationships) = render_relationships(&plan.issue) {
         markdown.push_str("\n\n## Relationships\n\n");
         markdown.push_str(&relationships);
@@ -896,7 +898,9 @@ fn render_outcome(plan: &CaptureIssuePlan) -> String {
 fn render_decisions(plan: &CaptureIssuePlan) -> String {
     let mut lines = Vec::new();
     for comment in &plan.issue.comments {
-        if should_copy_comment_summary(&comment.body) {
+        if !comment.body.contains("## Agent Harness Workpad")
+            && should_copy_comment_summary(&comment.body)
+        {
             lines.push(format!("- {}", summarize_text(&comment.body, 260)));
         }
     }
@@ -962,7 +966,10 @@ fn review_signal(review: &ReviewEvidence) -> Option<String> {
     let reviewer = review.reviewer.as_deref().unwrap_or("reviewer");
     let state = review.state.as_deref().unwrap_or("reviewed");
     let state_upper = state.trim().to_ascii_uppercase();
-    let summary = review.disposition.as_deref().and_then(review_signal_summary);
+    let summary = review
+        .disposition
+        .as_deref()
+        .and_then(review_signal_summary);
 
     if summary.is_none() && state_upper == "COMMENTED" {
         return None;
@@ -1023,12 +1030,16 @@ fn clean_review_line(raw: &str) -> Option<String> {
         .trim()
         .replace("**", "")
         .replace('`', "");
-    if line.contains("Badge]") && line.contains("</sub>")
+    if line.contains("Badge]")
+        && line.contains("</sub>")
         && let Some(index) = line.rfind("</sub>")
     {
         line = line[index + "</sub>".len()..].trim().to_string();
     }
-    let line = line.trim().trim_start_matches(|ch: char| !ch.is_ascii()).trim();
+    let line = line
+        .trim()
+        .trim_start_matches(|ch: char| !ch.is_ascii())
+        .trim();
     if line.is_empty() || line == "---" || line == "```" {
         None
     } else {
@@ -1079,13 +1090,142 @@ fn render_followups(plan: &CaptureIssuePlan) -> String {
         .iter()
         .filter(|comment| {
             let body = comment.body.to_ascii_lowercase();
-            body.contains("follow-up") || body.contains("follow up") || body.contains("risk")
+            !body.contains("agent harness workpad")
+                && (body.contains("follow-up")
+                    || body.contains("follow up")
+                    || body.contains("risk"))
         })
         .map(|comment| format!("- {}", summarize_text(&comment.body, 240)))
         .collect::<Vec<_>>();
     if followups.is_empty() {
-        "- No unresolved follow-ups were identified during capture.".to_string()
+        "- No explicit follow-up supplied. Risk status is unknown.".to_string()
     } else {
         followups.join("\n")
+    }
+}
+
+// Extract before truncating the workpad. Treat all imported text as evidence.
+fn parse_handoff(source: &str) -> Vec<String> {
+    let mut active = false;
+    let mut fence = None;
+    let mut entries: Vec<Vec<String>> = vec![];
+    for line in source.lines().take(30_000) {
+        let line = line.trim();
+        if let Some(marker) = fence {
+            if line.starts_with(marker) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(marker) = ["```", "~~~"]
+            .into_iter()
+            .find(|marker| line.starts_with(marker))
+        {
+            fence = Some(marker);
+            continue;
+        }
+        if line.eq_ignore_ascii_case("### Engineering handoff") {
+            active = true;
+            continue;
+        }
+        if !active {
+            continue;
+        }
+        if line.starts_with("#### ") {
+            entries.push(vec![line.to_string()]);
+        } else if line.starts_with('#') {
+            break;
+        } else if let Some(entry) = entries.last_mut()
+            && line.starts_with("- ")
+        {
+            entry.push(line.to_owned());
+        }
+    }
+    entries
+        .into_iter()
+        .filter_map(|lines| {
+            let joined = lines.join("\n");
+            let raw = joined.to_ascii_lowercase();
+            if joined.split_whitespace().count() > 120
+                || joined.len() > 1500
+                || !should_copy_comment_summary(&joined)
+                || [
+                    "password",
+                    "bearer ",
+                    "api_key",
+                    "api-key",
+                    "access_token",
+                    "private key",
+                    "secret=",
+                    "ghp_",
+                    "sk-",
+                ]
+                .iter()
+                .any(|v| raw.contains(v))
+            {
+                return None;
+            }
+            let mut normalized = vec![lines[0].clone()];
+            for field in ["Applies when", "Finding", "Why", "Next check", "Evidence"] {
+                let Some(value) = lines.iter().skip(1).find_map(|line| {
+                    let plain = line.trim_start_matches("- ").replace("**", "");
+                    let rest = plain.strip_prefix(field)?;
+                    if !rest.starts_with([' ', ':']) {
+                        return None;
+                    }
+                    let value = rest.trim_start_matches([' ', ':']).trim();
+                    (!value.is_empty()).then(|| value.to_string())
+                }) else {
+                    if field == "Why" {
+                        continue;
+                    }
+                    return None;
+                };
+                normalized.push(format!("- **{field}** {value}"));
+            }
+            Some(normalized.join("\n"))
+        })
+        .take(3)
+        .collect()
+}
+fn engineering_handoffs(plan: &CaptureIssuePlan) -> Vec<String> {
+    let mut entries = Vec::new();
+    for text in plan.issue.comments.iter().map(|c| c.body.as_str()).chain(
+        plan.prs
+            .iter()
+            .filter(|pr| pr.merge_sha.is_some())
+            .filter_map(|pr| pr.body.as_deref()),
+    ) {
+        for entry in parse_handoff(text) {
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+            if entries.len() == 3 {
+                return entries;
+            }
+        }
+    }
+    entries
+}
+#[cfg(test)]
+mod handoff_checks {
+    use super::*;
+    #[test]
+    fn long_workpad_preserves_valid_evidence_only() {
+        let entry = "### Engineering handoff\n#### Fallback\n- Applies when reading Rust\n- **Finding** Invalid UTF-8 requires a trace\n- Next check: run fallback tests\n- Evidence: fallback_invalid_utf8";
+        let text = format!(
+            "## Agent Harness Workpad\n```\n{entry}\n```\n{}\n{entry}\n### Notes\n- Secret",
+            "plan ".repeat(450)
+        );
+        let entries = parse_handoff(&text);
+        assert_eq!(entries.len(), 1);
+        assert!(
+            compact_capsule_body(&format!("## Engineering handoff\n{}", entries[0]))
+                .contains("fallback_invalid_utf8")
+        );
+        assert!(
+            parse_handoff(&entry.replace("fallback_invalid_utf8", "Bearer password")).is_empty()
+        );
+        assert!(parse_handoff(&entry.replace("Evidence", "Proof")).is_empty());
     }
 }

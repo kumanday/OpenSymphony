@@ -87,7 +87,7 @@ export interface MemorySearchResult {
 
 /**
  * One page of completed tasks for the task graph's Completed pane.
- * Primary source is the memory catalog (DuckDB issue capsules with PR
+ * Primary source is the memory catalog (LadybugDB issue capsules with PR
  * evidence); orchestrator-known completed issues not yet captured are
  * merged in with `source: "orchestrator"`.
  */

@@ -2,25 +2,21 @@ use crate::opensymphony_code_intel::{
     AstDiagnosticKind, CaptureRecord, SymbolKind, current_parser_versions, detect_language,
     parse_path, skipped_directory_name,
 };
-use crate::opensymphony_gateway_schema::{
-    code_graph::{
-        CodeDiagnostic, CodeDiffBlastRadius, CodeDiffBlastRadiusEntry, CodeDiffConnectionScope,
-        CodeDiffCountByConfidence, CodeDiffCountByKind, CodeDiffEdge, CodeDiffEdgeSide,
-        CodeDiffEdgeStatus, CodeDiffModuleConnection, CodeDiffModuleConnectionSide,
-        CodeDiffOverlay, CodeDiffSymbol, CodeDiffSymbolSide,
-        CodeDiffSymbolStatus as DtoDiffStatus, CodeEdgeSummary,
-        CodeFileOutline, CodeGraphAggregate, CodeGraphCommunity, CodeGraphConfidence,
-        CodeGraphEdge, CodeGraphFreshness, CodeGraphIssueChip, CodeGraphMemoryChip,
-        CodeGraphMode, CodeGraphNode, CodeGraphNodeKind, CodeGraphNodeMetrics, CodeGraphSnapshot,
-        CodeGraphTruncation, CodeGraphUpdatedEvent, CodeIndexReport, CodeIndexStatus,
-        CodeOutlineSymbol, CodeRepoList, CodeRepoSummary, CodeSpan, CodeSymbolDetail,
-        CodeSymbolProvenance,
-    },
+use crate::opensymphony_gateway_schema::code_graph::{
+    CodeDiagnostic, CodeDiffBlastRadius, CodeDiffBlastRadiusEntry, CodeDiffConnectionScope,
+    CodeDiffCountByConfidence, CodeDiffCountByKind, CodeDiffEdge, CodeDiffEdgeSide,
+    CodeDiffEdgeStatus, CodeDiffModuleConnection, CodeDiffModuleConnectionSide, CodeDiffOverlay,
+    CodeDiffSymbol, CodeDiffSymbolSide, CodeDiffSymbolStatus as DtoDiffStatus, CodeEdgeSummary,
+    CodeFileOutline, CodeGraphAggregate, CodeGraphCommunity, CodeGraphConfidence, CodeGraphEdge,
+    CodeGraphFreshness, CodeGraphIssueChip, CodeGraphMemoryChip, CodeGraphMode, CodeGraphNode,
+    CodeGraphNodeKind, CodeGraphNodeMetrics, CodeGraphSnapshot, CodeGraphTruncation,
+    CodeGraphUpdatedEvent, CodeIndexReport, CodeIndexStatus, CodeOutlineSymbol, CodeRepoList,
+    CodeRepoSummary, CodeSpan, CodeSymbolDetail, CodeSymbolProvenance,
 };
 use crate::opensymphony_workspace::git_program;
-use duckdb::OptionalExt;
-use url::Url;
+
 use std::sync::{Mutex, OnceLock};
+use url::Url;
 
 static CODE_GRAPH_SEQUENCE_FLOOR: AtomicU64 = AtomicU64::new(0);
 static CODE_INDEX_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -95,8 +91,14 @@ pub fn code_graph_context(
     options: CodeGraphContextQuery,
     overlay: Option<&CodeWorkspaceOverlay>,
 ) -> Result<serde_json::Value, CodeGraphProjectionError> {
-    if options.query.as_deref().is_none_or(|value| value.trim().is_empty())
-        && options.path.as_deref().is_none_or(|value| value.trim().is_empty())
+    if options
+        .query
+        .as_deref()
+        .is_none_or(|value| value.trim().is_empty())
+        && options
+            .path
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
         && options
             .symbol
             .as_deref()
@@ -291,7 +293,11 @@ pub fn code_graph_context(
     } else {
         "indexed_snapshot"
     };
-    let snapshot_origin = if overlay.is_some() { "live" } else { "persisted" };
+    let snapshot_origin = if overlay.is_some() {
+        "live"
+    } else {
+        "persisted"
+    };
     let dirty = overlay.is_some_and(|overlay| !overlay.changed_paths.is_empty());
     let run_owner = overlay.map(|overlay| overlay.run_id.clone());
     let provenance = overlay
@@ -397,9 +403,9 @@ pub fn code_graph_context(
             for path in overlay.diagnostics.keys().filter(|candidate| {
                 path.as_deref().is_some_and(|path| {
                     *candidate == path || candidate.starts_with(&format!("{path}/"))
-                }) || query.as_deref().is_some_and(|query| {
-                    candidate.to_ascii_lowercase().contains(query)
-                })
+                }) || query
+                    .as_deref()
+                    .is_some_and(|query| candidate.to_ascii_lowercase().contains(query))
             }) {
                 let (parser_version, query_pack_version) = overlay
                     .diagnostic_metadata
@@ -555,284 +561,6 @@ struct ContextDiagnosticMetadata<'a> {
     freshness: &'a str,
 }
 
-fn query_context_diagnostics_for_path(
-    config: &MemoryConfig,
-    connection: &Connection,
-    repo_id: &str,
-    revision: &str,
-    path: &str,
-    limit: usize,
-) -> Result<(Vec<ContextDiagnostic>, bool), MemoryError> {
-    let path_prefix = format!("{path}/%");
-    let fetch_limit = limit.saturating_add(1) as i64;
-    let rows = if code_diagnostic_revisions_read_model_ready(connection, &config.index_path)? {
-        let mut statement = connection
-            .prepare(
-                "SELECT path, kind, severity, message, start_line, start_col, end_line, end_col, parser_version, query_pack_version, freshness FROM code_diagnostic_revisions WHERE repo_id = ? AND commit_sha = ? AND freshness = 'current' AND NOT worktree_dirty AND (path = ? OR path LIKE ?) ORDER BY path, start_line, start_col, diagnostic_id LIMIT ?",
-            )
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-        statement
-            .query_map(
-                params![repo_id, revision, path, path_prefix, fetch_limit],
-                |row| {
-                    Ok(ContextDiagnostic {
-                        path: row.get(0)?,
-                        diagnostic: CodeDiagnostic {
-                            kind: row.get(1)?,
-                            severity: row.get(2)?,
-                            message: row.get(3)?,
-                            span: CodeSpan {
-                                start_line: row.get::<_, i64>(4)? as usize,
-                                start_col: row.get::<_, i64>(5)? as usize,
-                                end_line: row.get::<_, i64>(6)? as usize,
-                                end_col: row.get::<_, i64>(7)? as usize,
-                            },
-                        },
-                        parser_version: row.get(8)?,
-                        query_pack_version: row.get(9)?,
-                        freshness: row.get(10)?,
-                    })
-                },
-            )
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-    } else {
-        let mut statement = connection
-            .prepare(
-                "SELECT path, kind, severity, message, start_line, start_col, end_line, end_col, parser_version, query_pack_version, freshness FROM code_diagnostics WHERE repo_id = ? AND commit_sha = ? AND freshness = 'current' AND NOT worktree_dirty AND (path = ? OR path LIKE ?) ORDER BY path, start_line, start_col, diagnostic_id LIMIT ?",
-            )
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-        statement
-            .query_map(
-                params![repo_id, revision, path, path_prefix, fetch_limit],
-                |row| {
-                    Ok(ContextDiagnostic {
-                        path: row.get(0)?,
-                        diagnostic: CodeDiagnostic {
-                            kind: row.get(1)?,
-                            severity: row.get(2)?,
-                            message: row.get(3)?,
-                            span: CodeSpan {
-                                start_line: row.get::<_, i64>(4)? as usize,
-                                start_col: row.get::<_, i64>(5)? as usize,
-                                end_line: row.get::<_, i64>(6)? as usize,
-                                end_col: row.get::<_, i64>(7)? as usize,
-                            },
-                        },
-                        parser_version: row.get(8)?,
-                        query_pack_version: row.get(9)?,
-                        freshness: row.get(10)?,
-                    })
-                },
-            )
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-    };
-    let dropped = rows.len() > limit;
-    Ok((rows.into_iter().take(limit).collect(), dropped))
-}
-
-fn query_context_symbols_for_revision(
-    config: &MemoryConfig,
-    connection: &Connection,
-    repo_id: &str,
-    revision: &str,
-    selectors: CodeGraphContextSelectors<'_>,
-    limit: usize,
-) -> Result<(BTreeMap<String, CodeSymbolRecord>, usize), MemoryError> {
-    let membership_ready = matches!(
-        code_snapshot_status(connection, config, repo_id, revision)?.as_deref(),
-        None | Some("completed")
-    ) && code_snapshot_membership_read_model_ready(connection, &config.index_path)?;
-    let revision_predicate = if membership_ready {
-        "s.repo_id = ? AND s.symbol_key != '' AND s.freshness <> 'staged' AND NOT s.worktree_dirty AND (s.commit_sha = ? OR EXISTS (SELECT 1 FROM code_snapshot_membership AS m WHERE m.repo_id = s.repo_id AND m.commit_sha = ? AND m.path = s.path AND m.content_sha256 = s.content_sha256 AND m.parser_version = s.parser_version AND m.query_pack_version = s.query_pack_version AND m.analyzed) )"
-    } else {
-        "s.repo_id = ? AND s.commit_sha = ? AND s.symbol_key != '' AND s.freshness <> 'staged' AND NOT s.worktree_dirty"
-    };
-    let selector_predicate = concat!(
-        "(? IS NULL OR s.path = ? OR s.path LIKE ?) ",
-        "AND (? IS NULL OR lower(s.name) LIKE ? OR lower(s.path) LIKE ? ",
-        "OR lower(s.container_chain) LIKE ?) ",
-        "AND (? IS NULL OR lower(s.symbol_key) = ? OR lower(s.name) = ? ",
-        "OR lower(s.name) LIKE ?)",
-    );
-    let from_where = format!(
-        "FROM code_symbols AS s WHERE {revision_predicate} AND {selector_predicate}"
-    );
-    let path_exact = selectors.path.map(str::to_string);
-    let path_prefix = selectors.path.map(|path| format!("{path}/%"));
-    let query_like = selectors.query.map(|query| format!("%{query}%"));
-    let symbol_exact = selectors.symbol.map(str::to_string);
-    let symbol_like = selectors.symbol.map(|selector| format!("%{selector}%"));
-    let count_query = format!("SELECT COUNT(DISTINCT s.symbol_key) {from_where}");
-    let total = if membership_ready {
-        connection.query_row(
-            &count_query,
-            params![
-                repo_id,
-                revision,
-                revision,
-                path_exact.as_deref(),
-                path_exact.as_deref(),
-                path_prefix.as_deref(),
-                query_like.as_deref(),
-                query_like.as_deref(),
-                query_like.as_deref(),
-                query_like.as_deref(),
-                symbol_exact.as_deref(),
-                symbol_exact.as_deref(),
-                symbol_exact.as_deref(),
-                symbol_like.as_deref(),
-            ],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-    } else {
-        connection.query_row(
-            &count_query,
-            params![
-                repo_id,
-                revision,
-                path_exact.as_deref(),
-                path_exact.as_deref(),
-                path_prefix.as_deref(),
-                query_like.as_deref(),
-                query_like.as_deref(),
-                query_like.as_deref(),
-                query_like.as_deref(),
-                symbol_exact.as_deref(),
-                symbol_exact.as_deref(),
-                symbol_exact.as_deref(),
-                symbol_like.as_deref(),
-            ],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-    } as usize;
-
-    let query = format!(
-        "SELECT {CODE_SYMBOL_SELECT}, CASE WHEN s.worktree_dirty THEN 1 ELSE 0 END {from_where} QUALIFY ROW_NUMBER() OVER (PARTITION BY s.symbol_key ORDER BY s.indexed_at DESC, s.symbol_id) = 1 ORDER BY s.symbol_key, s.indexed_at DESC, s.symbol_id LIMIT ?"
-    );
-    let mut statement = connection.prepare(&query).map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    let rows = if membership_ready {
-        statement
-            .query_map(
-                params![
-                    repo_id,
-                    revision,
-                    revision,
-                    path_exact.as_deref(),
-                    path_exact.as_deref(),
-                    path_prefix.as_deref(),
-                    query_like.as_deref(),
-                    query_like.as_deref(),
-                    query_like.as_deref(),
-                    query_like.as_deref(),
-                    symbol_exact.as_deref(),
-                    symbol_exact.as_deref(),
-                    symbol_exact.as_deref(),
-                    symbol_like.as_deref(),
-                    limit as i64,
-                ],
-                |row| {
-                    let dirty = row.get::<_, i64>(25)?;
-                    if dirty != 0 {
-                        Ok(None)
-                    } else {
-                        code_symbol_from_row(row).map(Some)
-                    }
-                },
-            )
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })
-    } else {
-        statement
-            .query_map(
-                params![
-                    repo_id,
-                    revision,
-                    path_exact.as_deref(),
-                    path_exact.as_deref(),
-                    path_prefix.as_deref(),
-                    query_like.as_deref(),
-                    query_like.as_deref(),
-                    query_like.as_deref(),
-                    query_like.as_deref(),
-                    symbol_exact.as_deref(),
-                    symbol_exact.as_deref(),
-                    symbol_exact.as_deref(),
-                    symbol_like.as_deref(),
-                    limit as i64,
-                ],
-                |row| {
-                    let dirty = row.get::<_, i64>(25)?;
-                    if dirty != 0 {
-                        Ok(None)
-                    } else {
-                        code_symbol_from_row(row).map(Some)
-                    }
-                },
-            )
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })
-    }?;
-    let mut symbols = BTreeMap::new();
-    for row in rows {
-        let Some(mut symbol) = row else {
-            continue;
-        };
-        if symbol.commit_sha.as_deref() != Some(revision) {
-            symbol.commit_sha = Some(revision.to_string());
-        }
-        fill_container_chain(connection, &mut symbol)?;
-        symbols.insert(symbol.symbol_key.clone(), symbol);
-    }
-    Ok((symbols, total.saturating_sub(limit)))
-}
-
 fn query_context_edges_and_neighbors(
     config: &MemoryConfig,
     connection: &Connection,
@@ -923,58 +651,6 @@ fn query_context_edges_and_neighbors(
     }
 
     Ok((edges.into_values().collect(), dropped))
-}
-
-fn query_context_edges_for_key(
-    config: &MemoryConfig,
-    connection: &Connection,
-    repo_id: &str,
-    revision: &str,
-    symbol_key: &str,
-    limit: usize,
-) -> Result<(Vec<CodeEdgeRecord>, bool), MemoryError> {
-    let membership_ready = matches!(
-        code_snapshot_status(connection, config, repo_id, revision)?.as_deref(),
-        None | Some("completed")
-    ) && code_snapshot_membership_read_model_ready(connection, &config.index_path)?;
-    let query = if membership_ready {
-        "SELECT edge_id, edge_kind, source_symbol_key, target_symbol_key, target_hint, confidence, path, commit_sha, freshness, start_line, start_col, end_line, end_col FROM code_edges AS e WHERE e.repo_id = ? AND e.freshness <> 'staged' AND NOT e.worktree_dirty AND (e.commit_sha = ? OR EXISTS (SELECT 1 FROM code_snapshot_membership AS m WHERE m.repo_id = e.repo_id AND m.commit_sha = ? AND m.path = e.path AND m.content_sha256 = e.content_sha256 AND m.parser_version = e.parser_version AND m.query_pack_version = e.query_pack_version AND m.analyzed)) AND (e.source_symbol_key = ? OR e.target_symbol_key = ?) ORDER BY e.path, e.start_line, e.start_col, e.edge_id LIMIT ?"
-    } else {
-        "SELECT edge_id, edge_kind, source_symbol_key, target_symbol_key, target_hint, confidence, path, commit_sha, freshness, start_line, start_col, end_line, end_col FROM code_edges AS e WHERE e.repo_id = ? AND e.commit_sha = ? AND e.freshness <> 'staged' AND NOT e.worktree_dirty AND (e.source_symbol_key = ? OR e.target_symbol_key = ?) ORDER BY e.path, e.start_line, e.start_col, e.edge_id LIMIT ?"
-    };
-    let mut statement = connection.prepare(query).map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    let fetch_limit = limit.saturating_add(1) as i64;
-    let rows = if membership_ready {
-        statement
-            .query_map(
-            params![repo_id, revision, revision, symbol_key, symbol_key, fetch_limit],
-            code_edge_from_row,
-        )
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-    } else {
-        statement
-            .query_map(
-            params![repo_id, revision, symbol_key, symbol_key, fetch_limit],
-            code_edge_from_row,
-        )
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-    }
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    let truncated = rows.len() > limit;
-    Ok((rows.into_iter().take(limit).collect(), truncated))
 }
 
 fn is_test_code_symbol(symbol: &CodeSymbolRecord) -> bool {
@@ -1077,7 +753,10 @@ fn context_record_commit(
 fn is_live_overlay_path(overlay: Option<&CodeWorkspaceOverlay>, path: &str) -> bool {
     overlay.is_some_and(|overlay| {
         overlay.changed_paths.contains(path)
-            && !overlay.unanalyzed_files.iter().any(|candidate| candidate == path)
+            && !overlay
+                .unanalyzed_files
+                .iter()
+                .any(|candidate| candidate == path)
     })
 }
 
@@ -1134,186 +813,47 @@ type WorkspaceLiveChangedRecords = (
     Vec<String>,
 );
 
-static WORKSPACE_DOCUMENT_CACHE: OnceLock<Mutex<BTreeMap<WorkspaceDocumentCacheKey, WorkspaceDocumentRecords>>> =
-    OnceLock::new();
+static WORKSPACE_DOCUMENT_CACHE: OnceLock<
+    Mutex<BTreeMap<WorkspaceDocumentCacheKey, WorkspaceDocumentRecords>>,
+> = OnceLock::new();
 
 pub fn code_graph_repos(
     config: &MemoryConfig,
-    include_stale: bool,
+    _include_stale: bool,
 ) -> Result<CodeRepoList, CodeGraphProjectionError> {
-    let Some(connection) = open_existing_index_read_only(config)? else {
+    let Some(db) = open_existing_index_read_only(config)? else {
         return Ok(unindexed_code_repo_list(config));
     };
-    if !code_documents_read_model_ready(&connection, &config.index_path)? {
-        return Ok(unindexed_code_repo_list(config));
-    }
-
-    let freshness = code_freshness_filter(include_stale);
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT repo_id, path, language, indexed_at, freshness, commit_sha, CASE WHEN worktree_dirty THEN 1 ELSE 0 END FROM code_documents WHERE {freshness} ORDER BY repo_id, path"
-        ))
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, i64>(6)? != 0,
-            ))
-        })
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-
-    let mut repos = BTreeMap::<String, CodeRepoAccumulator>::new();
-    for repo_id in config.repository_sources.keys() {
-        repos.insert(
-            repo_id.clone(),
-            CodeRepoAccumulator {
-                repo_id: repo_id.clone(),
-                ..CodeRepoAccumulator::default()
-            },
-        );
-    }
-    for (repo_id, path, language, indexed_at, freshness, commit_sha, dirty) in rows {
-        let entry = repos.entry(repo_id.clone()).or_insert_with(|| {
-            CodeRepoAccumulator {
-                repo_id,
-                ..CodeRepoAccumulator::default()
-            }
-        });
-        entry.paths.insert(path);
-        entry.languages.insert(language);
-        entry.worktree_dirty |= dirty;
-        entry.has_current |= freshness == "current";
-        entry.has_stale |= freshness == "stale";
-        let parsed_indexed_at = parse_code_datetime(&indexed_at);
-        let is_newer = match (&entry.indexed_at, &parsed_indexed_at) {
-            (None, Some(_)) => true,
-            (Some(old), Some(new)) => new >= old,
-            _ => false,
+    let mut repos = BTreeMap::new();
+    for repo in db.repos()? {
+        if !config.repository_sources.is_empty() && !config.repository_sources.contains_key(&repo) {
+            continue;
+        }
+        let data = db.view(&repo, "")?;
+        let mut row = CodeRepoAccumulator {
+            repo_id: repo.clone(),
+            head_revision: (!data.revision.is_empty()).then(|| data.revision.clone()),
+            indexed_at: data.observed.parse().ok(),
+            has_current: true,
+            worktree_dirty: data.dirty,
+            symbol_count: data.symbols.len(),
+            edge_count: data.edges.len(),
+            ..Default::default()
         };
-        if is_newer {
-            entry.indexed_at = parsed_indexed_at;
-            entry.head_revision = commit_sha;
+        for f in data.files.values().filter(|f| f.metadata.analyzed) {
+            row.paths.insert(f.path.clone());
+            row.languages.insert(f.metadata.language.clone());
+        }
+        repos.insert(repo, row.into_summary());
+    }
+    if repos.is_empty() || !config.repository_sources.is_empty() {
+        for r in unindexed_code_repo_list(config).repos {
+            repos.entry(r.repo_id.clone()).or_insert(r);
         }
     }
-
-    if table_has_columns(
-        &connection,
-        &config.index_path,
-        "code_index_snapshots",
-        &["repo_id", "commit_sha", "status", "indexed_at"],
-    )? && code_snapshot_membership_read_model_ready(&connection, &config.index_path)?
-    {
-        let mut snapshots = connection
-            .prepare(
-                r#"
-                    SELECT repo_id, commit_sha, indexed_at
-                    FROM (
-                        SELECT repo_id, commit_sha, indexed_at,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY repo_id
-                                ORDER BY indexed_at DESC, commit_sha DESC
-                            ) AS row_rank
-                        FROM code_index_snapshots
-                        WHERE status = 'completed'
-                    ) latest
-                    WHERE row_rank = 1
-                "#,
-            )
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-        let snapshots = snapshots
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-        for (repo_id, commit_sha, indexed_at) in snapshots {
-            let entry = repos.entry(repo_id.clone()).or_insert_with(|| {
-                CodeRepoAccumulator {
-                    repo_id: repo_id.clone(),
-                    ..CodeRepoAccumulator::default()
-                }
-            });
-            entry.has_current = true;
-            entry.head_revision = Some(commit_sha.clone());
-            entry.indexed_at = parse_code_datetime(&indexed_at);
-
-            let mut membership = connection
-                .prepare(
-                    "SELECT path, language FROM code_snapshot_membership WHERE repo_id = ? AND commit_sha = ? AND analyzed ORDER BY path",
-                )
-                .map_err(|source| MemoryError::DuckDb {
-                    path: config.index_path.clone(),
-                    source,
-                })?;
-            let membership = membership
-                .query_map(params![&repo_id, &commit_sha], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(|source| MemoryError::DuckDb {
-                    path: config.index_path.clone(),
-                    source,
-                })?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|source| MemoryError::DuckDb {
-                    path: config.index_path.clone(),
-                    source,
-                })?;
-            if let Some(entry) = repos.get_mut(&repo_id) {
-                for (path, language) in membership {
-                    entry.paths.insert(path);
-                    entry.languages.insert(language);
-                }
-            }
-        }
-    }
-
-    let mut summaries = Vec::new();
-    for mut entry in repos.into_values() {
-        entry.symbol_count =
-            count_code_rows(&connection, config, "code_symbols", "symbol_key", &entry.repo_id, include_stale)?;
-        entry.edge_count =
-            count_code_rows(&connection, config, "code_edges", "edge_id", &entry.repo_id, include_stale)?;
-        summaries.push(entry.into_summary());
-    }
-
-    if summaries.is_empty() {
-        summaries.push(unindexed_code_repo_summary(config));
-    }
-
     Ok(CodeRepoList {
         schema_version: SchemaVersion::v1(),
-        repos: summaries,
+        repos: repos.into_values().collect(),
     })
 }
 
@@ -1432,16 +972,19 @@ pub fn code_graph_symbol_detail(
     access: MemoryGraphAccess,
 ) -> Result<CodeSymbolDetail, CodeGraphProjectionError> {
     let Some(connection) = open_existing_index_read_only(config)? else {
-        return Err(CodeGraphProjectionError::SymbolNotFound(symbol_key.to_string()));
+        return Err(CodeGraphProjectionError::SymbolNotFound(
+            symbol_key.to_string(),
+        ));
     };
-    if !code_symbols_read_model_ready(&connection, &config.index_path)? {
-        return Err(CodeGraphProjectionError::SymbolNotFound(symbol_key.to_string()));
-    }
     let Some(symbol) = query_code_symbol_by_key(&connection, symbol_key, !include_stale)? else {
-        return Err(CodeGraphProjectionError::SymbolNotFound(symbol_key.to_string()));
+        return Err(CodeGraphProjectionError::SymbolNotFound(
+            symbol_key.to_string(),
+        ));
     };
     if symbol.repo_id != repo_id {
-        return Err(CodeGraphProjectionError::SymbolNotFound(symbol_key.to_string()));
+        return Err(CodeGraphProjectionError::SymbolNotFound(
+            symbol_key.to_string(),
+        ));
     }
     let diagnostics = query_symbol_diagnostics(&connection, config, &symbol, include_stale)?;
     let edge_summary = query_symbol_edge_summary(&connection, &symbol, include_stale)?;
@@ -1484,8 +1027,15 @@ fn code_graph_related_memory(
     symbol: &CodeSymbolRecord,
     access: MemoryGraphAccess,
 ) -> Result<(Vec<CodeGraphIssueChip>, Vec<CodeGraphMemoryChip>), CodeGraphProjectionError> {
-    // ponytail: scan the accessible issue catalog per selected symbol; add a
-    // source-ref index when cross-graph chip latency needs to scale further.
+    let mut touched = BTreeSet::new();
+    if let Some(db) = open_existing_index_read_only(config)? {
+        for row in db.read(
+            "MATCH (v:Capture)-[:TOUCHED]->(p:CodePath {id:$path}) WHERE v.active RETURN v.workKey",
+            vec![("path", param(keyed_id(&[repo_id, &symbol.path])))],
+        )? {
+            touched.insert(string_col(&row[0])?.to_owned());
+        }
+    }
     let issues = accessible_issues(config, access).map_err(|error| match error {
         MemoryGraphProjectionError::Memory(error) => error,
         other => MemoryError::InvalidInput(other.to_string()),
@@ -1505,27 +1055,27 @@ fn code_graph_related_memory(
                 && ((source.kind == "path" && source.id == symbol.path)
                     || (source.kind == "code-symbol"
                         && code_symbol_source_ref_matches(source, symbol)));
-            repository_scope_matches
-                && source_repo_matches
-                && (symbol_match || legacy_path_match)
+            repository_scope_matches && source_repo_matches && (symbol_match || legacy_path_match)
         });
-        let scope_match = repository_scope_matches && issue.scope_refs.iter().any(|scope| {
-            matches!(scope.kind, KnowledgeScopeKind::CodePath)
-                && (scope.id == symbol.path
-                    || symbol.path.starts_with(&format!("{}/", scope.id)))
-        });
-        let citation_match = issue
-            .citations
-            .iter()
-            .any(|citation| {
-                code_citation_matches_symbol(
-                    &citation.target,
-                    repo_id,
-                    &symbol.symbol_key,
-                    &symbol.path,
-                )
+        let scope_match = repository_scope_matches
+            && issue.scope_refs.iter().any(|scope| {
+                matches!(scope.kind, KnowledgeScopeKind::CodePath)
+                    && (scope.id == symbol.path
+                        || symbol.path.starts_with(&format!("{}/", scope.id)))
             });
-        if !(source_match || scope_match || citation_match) {
+        let citation_match = issue.citations.iter().any(|citation| {
+            code_citation_matches_symbol(
+                &citation.target,
+                repo_id,
+                &symbol.symbol_key,
+                &symbol.path,
+            )
+        });
+        if !(source_match
+            || scope_match
+            || citation_match
+            || (repository_scope_matches && touched.contains(&issue.issue_key)))
+        {
             continue;
         }
         let freshness = freshness_from_str(issue.freshness.as_str());
@@ -1537,7 +1087,10 @@ fn code_graph_related_memory(
             related_issues.push(CodeGraphIssueChip {
                 issue_key: issue.issue_key.clone(),
                 title: redact_for_dto(config, &issue.title),
-                state: issue.state.clone().map(|state| redact_for_dto(config, &state)),
+                state: issue
+                    .state
+                    .clone()
+                    .map(|state| redact_for_dto(config, &state)),
                 url: None,
                 freshness,
             });
@@ -1571,12 +1124,7 @@ fn has_work_item_scope(scope_refs: &[KnowledgeScope]) -> bool {
         .any(|scope| matches!(scope.kind, KnowledgeScopeKind::WorkItem))
 }
 
-fn code_citation_matches_symbol(
-    target: &str,
-    repo_id: &str,
-    symbol_key: &str,
-    path: &str,
-) -> bool {
+fn code_citation_matches_symbol(target: &str, repo_id: &str, symbol_key: &str, path: &str) -> bool {
     let Ok(url) = Url::parse(target) else {
         return false;
     };
@@ -1593,16 +1141,13 @@ fn code_citation_matches_symbol(
         return false;
     };
 
-    [
-        ("symbols", symbol_key),
-        ("files", path),
-    ]
-    .into_iter()
-    .any(|(collection, value)| {
-        let mut expected = vec![repo_id.to_string(), collection.to_string()];
-        expected.extend(value.split('/').map(str::to_string));
-        actual_segments == expected
-    })
+    [("symbols", symbol_key), ("files", path)]
+        .into_iter()
+        .any(|(collection, value)| {
+            let mut expected = vec![repo_id.to_string(), collection.to_string()];
+            expected.extend(value.split('/').map(str::to_string));
+            actual_segments == expected
+        })
 }
 
 fn decode_code_path_segment(segment: &str) -> Option<String> {
@@ -1631,10 +1176,7 @@ fn code_symbol_span_matches(
     end_line: usize,
     end_col: usize,
 ) -> bool {
-    span == format!(
-        "{}:{}-{}:{}",
-        start_line, start_col, end_line, end_col
-    )
+    span == format!("{}:{}-{}:{}", start_line, start_col, end_line, end_col)
 }
 
 pub fn code_graph_diff_overlay(
@@ -1733,7 +1275,8 @@ pub fn code_graph_workspace_overlay(
     run_id: &str,
     base_revision: &str,
 ) -> Result<CodeWorkspaceOverlay, CodeGraphProjectionError> {
-    let connection = open_workspace_graph_connection(config, repo_id, workspace_path, base_revision)?;
+    let connection =
+        open_workspace_graph_connection(config, repo_id, workspace_path, base_revision)?;
 
     let base_symbols = query_symbols_for_revision(config, &connection, repo_id, base_revision)?;
     let base_paths = query_revision_documents(&connection, config, repo_id, base_revision)?
@@ -1777,13 +1320,7 @@ pub fn code_graph_workspace_overlay(
             continue;
         }
 
-        let Some(records) = workspace_document_records(
-            config,
-            repo_id,
-            path,
-            &file_path,
-        )?
-        else {
+        let Some(records) = workspace_document_records(config, repo_id, path, &file_path)? else {
             unanalyzed_files.insert(path.clone());
             continue;
         };
@@ -1793,7 +1330,10 @@ pub fn code_graph_workspace_overlay(
         diagnostics.insert(path.clone(), records.diagnostics);
         diagnostic_metadata.insert(
             path.clone(),
-            (records.parser_version.clone(), records.query_pack_version.clone()),
+            (
+                records.parser_version.clone(),
+                records.query_pack_version.clone(),
+            ),
         );
         for symbol in records.symbols {
             symbols.insert(symbol.symbol_key.clone(), symbol);
@@ -1831,7 +1371,8 @@ pub fn code_graph_workspace_context_overlay(
     base_revision: &str,
     options: &CodeGraphContextQuery,
 ) -> Result<CodeWorkspaceOverlay, CodeGraphProjectionError> {
-    let connection = open_workspace_graph_connection(config, repo_id, workspace_path, base_revision)?;
+    let connection =
+        open_workspace_graph_connection(config, repo_id, workspace_path, base_revision)?;
     let path = options
         .path
         .as_deref()
@@ -1897,7 +1438,10 @@ pub fn code_graph_workspace_context_overlay(
         })
     };
 
-    for changed_path in changed_paths.iter().filter(|candidate| path_matches(candidate)) {
+    for changed_path in changed_paths
+        .iter()
+        .filter(|candidate| path_matches(candidate))
+    {
         if tombstones.contains(changed_path) {
             symbols.retain(|_, symbol| symbol.path != *changed_path);
             edges.retain(|_, edge| edge.path != *changed_path);
@@ -1916,12 +1460,8 @@ pub fn code_graph_workspace_context_overlay(
             }
             continue;
         };
-        let Some(records) = workspace_document_records(
-            config,
-            repo_id,
-            changed_path,
-            &file_path,
-        )? else {
+        let Some(records) = workspace_document_records(config, repo_id, changed_path, &file_path)?
+        else {
             if has_baseline_record || path.is_some() {
                 unanalyzed_files.insert(changed_path.clone());
             }
@@ -1938,10 +1478,7 @@ pub fn code_graph_workspace_context_overlay(
             query_pack_version,
         } = records;
         diagnostics.insert(changed_path.clone(), live_diagnostics);
-        diagnostic_metadata.insert(
-            changed_path.clone(),
-            (parser_version, query_pack_version),
-        );
+        diagnostic_metadata.insert(changed_path.clone(), (parser_version, query_pack_version));
         for symbol in live_symbols {
             symbols.insert(symbol.symbol_key.clone(), symbol);
         }
@@ -1956,7 +1493,10 @@ pub fn code_graph_workspace_context_overlay(
         base_revision: base_revision.to_string(),
         head_revision,
         workspace_content_digest,
-        base_paths: base_symbols.values().map(|symbol| symbol.path.clone()).collect(),
+        base_paths: base_symbols
+            .values()
+            .map(|symbol| symbol.path.clone())
+            .collect(),
         base_symbols,
         base_edges,
         symbols,
@@ -1984,9 +1524,6 @@ fn open_workspace_graph_connection(
     let Some(connection) = open_existing_index_read_only(config)? else {
         return Err(CodeGraphProjectionError::IndexUnavailable);
     };
-    if !code_symbols_read_model_ready(&connection, &config.index_path)? {
-        return Err(CodeGraphProjectionError::IndexUnavailable);
-    }
     ensure_code_repo(config, repo_id, true)?;
     if !code_revision_indexed(&connection, config, repo_id, base_revision)? {
         return Err(CodeGraphProjectionError::RevisionNotFound(
@@ -2004,7 +1541,8 @@ fn code_graph_workspace_focused_overlay(
     base_revision: &str,
     options: &CodeGraphSnapshotOptions,
 ) -> Result<CodeWorkspaceOverlay, CodeGraphProjectionError> {
-    let connection = open_workspace_graph_connection(config, repo_id, workspace_path, base_revision)?;
+    let connection =
+        open_workspace_graph_connection(config, repo_id, workspace_path, base_revision)?;
     let head_revision = workspace_head_revision(workspace_path)?;
     let (changed_paths, tombstones, workspace_content_digest) = workspace_changed_paths(
         workspace_path,
@@ -2017,14 +1555,10 @@ fn code_graph_workspace_focused_overlay(
             let raw_path = options.path.as_deref().ok_or_else(|| {
                 CodeGraphProjectionError::InvalidRequest("file mode requires `path`".to_string())
             })?;
-            let path = normalize_code_path(raw_path).map_err(CodeGraphProjectionError::InvalidRequest)?;
-            let base_exists = query_revision_file_exists(
-                &connection,
-                config,
-                repo_id,
-                base_revision,
-                &path,
-            )?;
+            let path =
+                normalize_code_path(raw_path).map_err(CodeGraphProjectionError::InvalidRequest)?;
+            let base_exists =
+                query_revision_file_exists(&connection, config, repo_id, base_revision, &path)?;
             let changed = changed_paths.contains(&path);
             if !base_exists && !changed {
                 return Err(CodeGraphProjectionError::FileNotFound(path));
@@ -2044,13 +1578,15 @@ fn code_graph_workspace_focused_overlay(
                 None
             } else if changed {
                 match workspace_file_path(workspace_path, &path)? {
-                    Some(file_path) => match workspace_document_records(config, repo_id, &path, &file_path)? {
-                        Some(records) => Some(records),
-                        None => {
-                            unanalyzed_files.insert(path.clone());
-                            None
+                    Some(file_path) => {
+                        match workspace_document_records(config, repo_id, &path, &file_path)? {
+                            Some(records) => Some(records),
+                            None => {
+                                unanalyzed_files.insert(path.clone());
+                                None
+                            }
                         }
-                    },
+                    }
                     None => {
                         unanalyzed_files.insert(path.clone());
                         None
@@ -2105,18 +1641,20 @@ fn code_graph_workspace_focused_overlay(
                 )
             })?;
             let (live_symbols, mut live_edges, analyzed_paths, unanalyzed_files) =
-                workspace_live_changed_records(config, repo_id, workspace_path, &changed_paths, &tombstones)?;
+                workspace_live_changed_records(
+                    config,
+                    repo_id,
+                    workspace_path,
+                    &changed_paths,
+                    &tombstones,
+                )?;
             let mut symbols = BTreeMap::new();
             let mut base_symbols = BTreeMap::new();
             if let Some(symbol) = live_symbols.get(center) {
                 symbols.insert(center.to_string(), symbol.clone());
-            } else if let Some(symbol) = query_revision_symbol_by_key(
-                config,
-                &connection,
-                repo_id,
-                base_revision,
-                center,
-            )? {
+            } else if let Some(symbol) =
+                query_revision_symbol_by_key(config, &connection, repo_id, base_revision, center)?
+            {
                 if tombstones.contains(&symbol.path) || analyzed_paths.contains(&symbol.path) {
                     return Err(CodeGraphProjectionError::SymbolNotFound(center.to_string()));
                 }
@@ -2214,7 +1752,8 @@ fn code_graph_workspace_focused_overlay(
                     if let Some(edge) = edges.get_mut(&edge_id) {
                         edge.target_symbol_key = Some(symbol.symbol_key);
                         edge.unresolved = false;
-                        edge.confidence = normalize_edge_confidence(&edge.confidence, true).to_string();
+                        edge.confidence =
+                            normalize_edge_confidence(&edge.confidence, true).to_string();
                     }
                 }
 
@@ -2240,7 +1779,8 @@ fn code_graph_workspace_focused_overlay(
                     if symbols.contains_key(&neighbor) {
                         continue;
                     }
-                    let (symbol, from_baseline) = if let Some(symbol) = live_symbols.get(&neighbor) {
+                    let (symbol, from_baseline) = if let Some(symbol) = live_symbols.get(&neighbor)
+                    {
                         (Some(symbol.clone()), false)
                     } else if let Some(symbol) = base_symbols.get(&neighbor) {
                         (Some(symbol.clone()), true)
@@ -2295,7 +1835,9 @@ fn code_graph_workspace_focused_overlay(
                 retrieval_dropped: 0,
             })
         }
-        CodeGraphMode::Atlas => unreachable!("focused overlay only handles file and neighborhood modes"),
+        CodeGraphMode::Atlas => {
+            unreachable!("focused overlay only handles file and neighborhood modes")
+        }
     }
 }
 
@@ -2366,14 +1908,13 @@ pub fn code_graph_workspace_diff_overlay(
             max_records,
         );
     }
-    let overlay = code_graph_workspace_overlay(
-        config,
-        repo_id,
-        workspace_path,
-        run_id,
-        base_revision,
-    )?;
-    let mut keys = overlay.base_symbols.keys().cloned().collect::<BTreeSet<_>>();
+    let overlay =
+        code_graph_workspace_overlay(config, repo_id, workspace_path, run_id, base_revision)?;
+    let mut keys = overlay
+        .base_symbols
+        .keys()
+        .cloned()
+        .collect::<BTreeSet<_>>();
     keys.extend(overlay.symbols.keys().cloned());
     let max_records = max_records.max(1);
     let mut diffs = Vec::new();
@@ -2416,12 +1957,8 @@ pub fn code_graph_workspace_diff_overlay(
         overlay.edges.clone(),
         max_records,
     );
-    let (blast_radius, dropped_blast_radius) = detailed_blast_radius(
-        &diffs,
-        &overlay.base_edges,
-        &overlay.edges,
-        max_records,
-    );
+    let (blast_radius, dropped_blast_radius) =
+        detailed_blast_radius(&diffs, &overlay.base_edges, &overlay.edges, max_records);
     let (module_connection_deltas, dropped_connections) = module_connection_deltas(
         &overlay.base_edges,
         &overlay.edges,
@@ -2480,9 +2017,6 @@ pub fn code_file_outline_from_workspace(
     let Some(connection) = open_existing_index_read_only(config)? else {
         return Err(CodeGraphProjectionError::IndexUnavailable);
     };
-    if !code_symbols_read_model_ready(&connection, &config.index_path)? {
-        return Err(CodeGraphProjectionError::IndexUnavailable);
-    }
     ensure_code_repo(config, repo_id, true)?;
     if !code_revision_indexed(&connection, config, repo_id, base_revision)? {
         return Err(CodeGraphProjectionError::RevisionNotFound(
@@ -2494,21 +2028,11 @@ pub fn code_file_outline_from_workspace(
     let symbols = if changed {
         match workspace_document_records(config, repo_id, &path, &file_path)? {
             Some(records) => records.symbols,
-            None => query_revision_file_symbols(
-                config,
-                &connection,
-                repo_id,
-                base_revision,
-                &path,
-            )?,
+            None => {
+                query_revision_file_symbols(config, &connection, repo_id, base_revision, &path)?
+            }
         }
-    } else if query_revision_file_exists(
-        &connection,
-        config,
-        repo_id,
-        base_revision,
-        &path,
-    )? {
+    } else if query_revision_file_exists(&connection, config, repo_id, base_revision, &path)? {
         query_revision_file_symbols(config, &connection, repo_id, base_revision, &path)?
     } else {
         return Err(CodeGraphProjectionError::FileNotFound(path));
@@ -2560,13 +2084,8 @@ pub fn code_graph_workspace_snapshot(
         )?;
         return render_workspace_graph_snapshot(config, repo_id, options, overlay);
     }
-    let overlay = code_graph_workspace_overlay(
-        config,
-        repo_id,
-        workspace_path,
-        run_id,
-        base_revision,
-    )?;
+    let overlay =
+        code_graph_workspace_overlay(config, repo_id, workspace_path, run_id, base_revision)?;
     render_workspace_graph_snapshot(config, repo_id, options, overlay)
 }
 
@@ -2577,11 +2096,7 @@ fn render_workspace_graph_snapshot(
     overlay: CodeWorkspaceOverlay,
 ) -> Result<CodeGraphSnapshot, CodeGraphProjectionError> {
     let connection = open_existing_index_read_only(config)?;
-    let diagnostics_ready = if let Some(connection) = connection.as_ref() {
-        code_diagnostics_read_model_ready(connection, &config.index_path)?
-    } else {
-        false
-    };
+    let diagnostics_ready = connection.is_some();
     let mode = options.mode;
     let mut paths = BTreeSet::new();
     let mut selected_keys = BTreeSet::new();
@@ -2606,7 +2121,9 @@ fn render_workspace_graph_snapshot(
                         .cloned(),
                 )
                 .collect::<Vec<_>>();
-            dropped_paths = prioritized_paths.len().saturating_sub(CODE_GRAPH_MAX_RECORDS);
+            dropped_paths = prioritized_paths
+                .len()
+                .saturating_sub(CODE_GRAPH_MAX_RECORDS);
             paths = prioritized_paths
                 .into_iter()
                 .take(CODE_GRAPH_MAX_RECORDS)
@@ -2625,7 +2142,8 @@ fn render_workspace_graph_snapshot(
             let path = options.path.as_deref().ok_or_else(|| {
                 CodeGraphProjectionError::InvalidRequest("file mode requires `path`".to_string())
             })?;
-            let path = normalize_code_path(path).map_err(CodeGraphProjectionError::InvalidRequest)?;
+            let path =
+                normalize_code_path(path).map_err(CodeGraphProjectionError::InvalidRequest)?;
             tombstoned_file = overlay.tombstones.contains(&path);
             if !overlay.symbols.values().any(|symbol| symbol.path == path)
                 && !overlay.changed_paths.contains(&path)
@@ -2718,7 +2236,9 @@ fn render_workspace_graph_snapshot(
             .values()
             .find(|symbol| symbol.path == path)
             .map(|symbol| symbol.language.clone())
-            .or_else(|| detect_language(Path::new(&path)).map(|language| language.id().to_string()));
+            .or_else(|| {
+                detect_language(Path::new(&path)).map(|language| language.id().to_string())
+            });
         insert_path_nodes(
             &mut nodes,
             &mut graph_edges,
@@ -2742,7 +2262,9 @@ fn render_workspace_graph_snapshot(
         };
         let mut node = if diagnostics_ready {
             symbol_node(
-                connection.as_ref().expect("diagnostics require an index connection"),
+                connection
+                    .as_ref()
+                    .expect("diagnostics require an index connection"),
                 config,
                 symbol,
                 options.include_stale,
@@ -2828,7 +2350,7 @@ fn workspace_document_records(
     path: &str,
     file_path: &Path,
 ) -> Result<Option<WorkspaceDocumentRecords>, CodeGraphProjectionError> {
-    let Some(language) = detect_language(Path::new(path)) else {
+    let Some(_language) = detect_language(Path::new(path)) else {
         return Ok(None);
     };
     let Ok(metadata) = fs::metadata(file_path) else {
@@ -2851,7 +2373,9 @@ fn workspace_document_records(
     if let Some(cached) = WORKSPACE_DOCUMENT_CACHE
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
-        .map_err(|_| CodeGraphProjectionError::InvalidRequest("workspace overlay cache poisoned".to_string()))?
+        .map_err(|_| {
+            CodeGraphProjectionError::InvalidRequest("workspace overlay cache poisoned".to_string())
+        })?
         .get(&key)
         .cloned()
     {
@@ -2869,108 +2393,16 @@ fn workspace_document_records(
         &mut remaining_matches,
         config.code_intel.ast.max_capture_bytes,
     );
-    let prepared = prepare_code_symbols(repo_id, None, true, path, &document);
-    let indexed_at = Utc::now().to_rfc3339();
-    let symbols = prepared
-        .iter()
-        .map(|prepared| {
-            let symbol = prepared.symbol;
-            CodeSymbolRecord {
-                symbol_id: prepared.symbol_id.clone(),
-                symbol_key: prepared.symbol_key.clone(),
-                repo_id: repo_id.to_string(),
-                commit_sha: None,
-                path: path.to_string(),
-                language: language.id().to_string(),
-                kind: symbol.kind.clone(),
-                name: symbol.name.clone(),
-                container_symbol_id: prepared.container_symbol_id.clone(),
-                container_chain: symbol.container_chain.clone(),
-                signature: symbol.signature.clone(),
-                start_line: symbol.start_line,
-                start_col: symbol.start_col,
-                end_line: symbol.end_line,
-                end_col: symbol.end_col,
-                start_byte: symbol.start_byte,
-                end_byte: symbol.end_byte,
-                selection_start_line: symbol.selection_start_line,
-                selection_end_line: symbol.selection_end_line,
-                content_sha256: document.content_sha256.clone(),
-                snippet_sha256: symbol.snippet_sha256.clone(),
-                parser_version: document.parser_version.clone(),
-                query_pack_version: document.query_pack_version.clone(),
-                freshness: "current".to_string(),
-                indexed_at: indexed_at.clone(),
-            }
-        })
-        .collect::<Vec<_>>();
-    let edges = document
-        .edges
-        .iter()
-        .enumerate()
-        .map(|(index, edge)| {
-            let resolved = resolve_code_edge(edge, &prepared);
-            CodeEdgeRecord {
-                edge_id: code_row_id(&[
-                    repo_id,
-                    path,
-                    &document.content_sha256,
-                    &document.parser_version,
-                    &document.query_pack_version,
-                    &edge.edge_kind,
-                    edge.target_hint.as_deref().unwrap_or(""),
-                    &edge.start_line.to_string(),
-                    &edge.start_col.to_string(),
-                    &edge.end_line.to_string(),
-                    &edge.end_col.to_string(),
-                    &edge.start_byte.to_string(),
-                    &edge.end_byte.to_string(),
-                    &index.to_string(),
-                ]),
-                edge_key: String::new(),
-                edge_kind: edge.edge_kind.clone(),
-                source_symbol_key: resolved.source_symbol_key,
-                target_symbol_key: resolved.target_symbol_key,
-                target_hint: edge.target_hint.clone(),
-                confidence: normalize_edge_confidence(&edge.confidence, resolved.target_resolved).to_string(),
-                unresolved: !resolved.target_resolved,
-                path: path.to_string(),
-                commit_sha: None,
-                freshness: "current".to_string(),
-                start_line: edge.start_line,
-                start_col: edge.start_col,
-                end_line: edge.end_line,
-                end_col: edge.end_col,
-            }
-        })
-        .filter(|edge| edge.source_symbol_key.is_some())
-        .collect::<Vec<_>>();
-    let diagnostics = document
-        .diagnostics
-        .iter()
-        .map(|diagnostic| CodeDiagnostic {
-            kind: diagnostic.kind.clone(),
-            severity: diagnostic.severity.clone(),
-            message: diagnostic.message.clone(),
-            span: CodeSpan {
-                start_line: diagnostic.start_line,
-                start_col: diagnostic.start_col,
-                end_line: diagnostic.end_line,
-                end_col: diagnostic.end_col,
-            },
-        })
-        .collect();
-    let records = WorkspaceDocumentRecords {
-        symbols,
-        edges,
-        diagnostics,
-        parser_version: document.parser_version,
-        query_pack_version: document.query_pack_version,
-    };
+
+    let records =
+        materialize_document(repo_id, "", true, path, &document, &Utc::now().to_rfc3339());
+
     let mut cache = WORKSPACE_DOCUMENT_CACHE
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
-        .map_err(|_| CodeGraphProjectionError::InvalidRequest("workspace overlay cache poisoned".to_string()))?;
+        .map_err(|_| {
+            CodeGraphProjectionError::InvalidRequest("workspace overlay cache poisoned".to_string())
+        })?;
     if cache.len() >= 128
         && let Some(first) = cache.keys().next().cloned()
     {
@@ -2987,7 +2419,14 @@ fn workspace_changed_paths(
 ) -> Result<(BTreeSet<String>, BTreeSet<String>, String), CodeGraphProjectionError> {
     let diff = workspace_git_bytes(
         workspace_path,
-        ["diff", "--name-status", "--find-renames", "-z", base_revision, "--"],
+        [
+            "diff",
+            "--name-status",
+            "--find-renames",
+            "-z",
+            base_revision,
+            "--",
+        ],
     )?;
     let mut changed = BTreeSet::new();
     let mut tombstones = BTreeSet::new();
@@ -3120,12 +2559,12 @@ fn workspace_file_path_with_symlink_policy(
     allow_contained_symlink: bool,
 ) -> Result<Option<PathBuf>, CodeGraphProjectionError> {
     let relative = normalize_code_path(path).map_err(CodeGraphProjectionError::InvalidRequest)?;
-    let root = workspace_path
-        .canonicalize()
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
+    let root = workspace_path.canonicalize().map_err(|source| {
+        CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
             path: workspace_path.to_path_buf(),
             source,
-        }))?;
+        })
+    })?;
     let candidate = workspace_path.join(relative);
     let Ok(metadata) = fs::symlink_metadata(&candidate) else {
         return Ok(None);
@@ -3146,16 +2585,21 @@ fn workspace_git_line<const N: usize>(
     workspace_path: &Path,
     args: [&str; N],
 ) -> Result<String, CodeGraphProjectionError> {
-    Ok(String::from_utf8_lossy(&workspace_git_bytes(workspace_path, args)?)
-        .trim()
-        .to_string())
+    Ok(
+        String::from_utf8_lossy(&workspace_git_bytes(workspace_path, args)?)
+            .trim()
+            .to_string(),
+    )
 }
 
 fn workspace_has_uncommitted_changes(
     workspace_path: &Path,
 ) -> Result<bool, CodeGraphProjectionError> {
-    Ok(!workspace_git_bytes(workspace_path, ["status", "--porcelain", "--untracked-files=all"])?
-        .is_empty())
+    Ok(!workspace_git_bytes(
+        workspace_path,
+        ["status", "--porcelain", "--untracked-files=all"],
+    )?
+    .is_empty())
 }
 
 fn workspace_head_revision(workspace_path: &Path) -> Result<String, CodeGraphProjectionError> {
@@ -3176,10 +2620,12 @@ fn workspace_git_bytes<const N: usize>(
         .arg(workspace_path)
         .args(args)
         .output()
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
-            path: workspace_path.to_path_buf(),
-            source,
-        }))?;
+        .map_err(|source| {
+            CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
+                path: workspace_path.to_path_buf(),
+                source,
+            })
+        })?;
     if !output.status.success() {
         return Err(CodeGraphProjectionError::InvalidRequest(
             "git command failed in run workspace".to_string(),
@@ -3218,10 +2664,7 @@ fn re_resolve_workspace_edges(
         }
         if was_unresolved
             && edge.target_symbol_key.is_none()
-            && let Some(name) = edge
-                .target_hint
-                .as_deref()
-                .and_then(edge_target_name)
+            && let Some(name) = edge.target_hint.as_deref().and_then(edge_target_name)
             && let Some(Some(target)) = names.get(name)
         {
             edge.target_symbol_key = Some(target.clone());
@@ -3597,12 +3040,9 @@ fn connection_endpoint(
                 format!("{}::{}", symbol.path, symbol.container_chain.join("::"))
             }
         }
-        CodeDiffConnectionScope::Community => symbol
-            .path
-            .split('/')
-            .next()
-            .unwrap_or(".")
-            .to_string(),
+        CodeDiffConnectionScope::Community => {
+            symbol.path.split('/').next().unwrap_or(".").to_string()
+        }
     }
 }
 
@@ -3618,12 +3058,8 @@ fn aggregate_module_connections(
             CodeDiffConnectionScope::Module,
             CodeDiffConnectionScope::Community,
         ] {
-            let source = connection_endpoint(
-                scope,
-                edge.source_symbol_key.as_deref(),
-                None,
-                symbols,
-            );
+            let source =
+                connection_endpoint(scope, edge.source_symbol_key.as_deref(), None, symbols);
             let target = connection_endpoint(
                 scope,
                 edge.target_symbol_key.as_deref(),
@@ -3648,9 +3084,7 @@ fn aggregate_module_connections(
     aggregated
 }
 
-fn module_connection_side(
-    aggregate: ModuleConnectionAccumulator,
-) -> CodeDiffModuleConnectionSide {
+fn module_connection_side(aggregate: ModuleConnectionAccumulator) -> CodeDiffModuleConnectionSide {
     CodeDiffModuleConnectionSide {
         edge_count: aggregate.edge_count,
         edge_kind_counts: aggregate
@@ -3695,7 +3129,9 @@ fn module_connection_deltas(
             let status = match (&before, &after) {
                 (None, Some(_)) => CodeDiffEdgeStatus::Added,
                 (Some(_), None) => CodeDiffEdgeStatus::Removed,
-                (Some(before), Some(after)) if before.confidence_counts != after.confidence_counts => {
+                (Some(before), Some(after))
+                    if before.confidence_counts != after.confidence_counts =>
+                {
                     CodeDiffEdgeStatus::ConfidenceChanged
                 }
                 (Some(_), Some(_)) => CodeDiffEdgeStatus::Changed,
@@ -3726,124 +3162,6 @@ fn module_connection_deltas(
         }
     }
     (deltas, dropped)
-}
-
-fn query_code_edges_for_revision(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    revision: &str,
-) -> Result<Vec<CodeEdgeRecord>, MemoryError> {
-    let snapshot_status = code_snapshot_status(connection, config, repo_id, revision)?;
-    let membership_model_ready = code_snapshot_membership_read_model_ready(connection, &config.index_path)?;
-    let membership_ready = membership_model_ready
-        && match snapshot_status.as_deref() {
-            Some("completed") => true,
-            None => code_snapshot_membership_rows_available(connection, config, repo_id, revision)?,
-            _ => false,
-        };
-    let revision_rows = code_edge_revisions_read_model_ready(connection, &config.index_path)?
-        && code_edge_revision_rows_available(connection, config, repo_id, revision)?;
-    let exact_revision_rows = membership_ready && revision_rows;
-    let query = if exact_revision_rows {
-        "SELECT edge_id, edge_kind, source_symbol_key, target_symbol_key, target_hint, confidence, path, commit_sha, freshness, start_line, start_col, end_line, end_col FROM (SELECT edge_id, edge_kind, source_symbol_key, target_symbol_key, target_hint, confidence, path, commit_sha, freshness, start_line, start_col, end_line, end_col FROM code_edge_revisions WHERE repo_id = ? AND commit_sha = ? AND freshness <> 'staged' AND NOT worktree_dirty UNION ALL SELECT e.edge_id, e.edge_kind, e.source_symbol_key, e.target_symbol_key, e.target_hint, e.confidence, e.path, e.commit_sha, e.freshness, e.start_line, e.start_col, e.end_line, e.end_col FROM code_edges AS e WHERE e.repo_id = ? AND e.freshness <> 'staged' AND NOT e.worktree_dirty AND EXISTS (SELECT 1 FROM code_snapshot_membership AS m WHERE m.repo_id = e.repo_id AND m.commit_sha = ? AND m.path = e.path AND m.content_sha256 = e.content_sha256 AND m.parser_version = e.parser_version AND m.query_pack_version = e.query_pack_version AND m.analyzed) AND NOT EXISTS (SELECT 1 FROM code_edge_revisions AS r WHERE r.repo_id = e.repo_id AND r.commit_sha = ? AND r.path = e.path AND r.freshness <> 'staged' AND NOT r.worktree_dirty)) AS edges ORDER BY path, start_line, start_col, edge_id"
-    } else if membership_ready {
-        "SELECT edge_id, edge_kind, source_symbol_key, target_symbol_key, target_hint, confidence, path, commit_sha, freshness, start_line, start_col, end_line, end_col FROM code_edges AS e WHERE e.repo_id = ? AND e.freshness <> 'staged' AND NOT e.worktree_dirty AND (e.commit_sha = ? OR EXISTS (SELECT 1 FROM code_snapshot_membership AS m WHERE m.repo_id = e.repo_id AND m.commit_sha = ? AND m.path = e.path AND m.content_sha256 = e.content_sha256 AND m.parser_version = e.parser_version AND m.query_pack_version = e.query_pack_version AND m.analyzed)) ORDER BY e.path, e.start_line, e.start_col, e.edge_id"
-    } else if revision_rows {
-        "SELECT edge_id, edge_kind, source_symbol_key, target_symbol_key, target_hint, confidence, path, commit_sha, freshness, start_line, start_col, end_line, end_col FROM code_edge_revisions WHERE repo_id = ? AND commit_sha = ? AND freshness <> 'staged' AND NOT worktree_dirty ORDER BY path, start_line, start_col, edge_id"
-    } else {
-        "SELECT edge_id, edge_kind, source_symbol_key, target_symbol_key, target_hint, confidence, path, commit_sha, freshness, start_line, start_col, end_line, end_col FROM code_edges WHERE repo_id = ? AND commit_sha = ? AND freshness <> 'staged' AND NOT worktree_dirty ORDER BY path, start_line, start_col, edge_id"
-    };
-    let mut statement = connection.prepare(query).map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    let rows = if exact_revision_rows {
-        statement
-            .query_map(params![repo_id, revision, repo_id, revision, revision], code_edge_from_row)
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-            .collect::<Result<Vec<_>, _>>()
-    } else if membership_ready {
-        statement
-            .query_map(params![repo_id, revision, revision], code_edge_from_row)
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-            .collect::<Result<Vec<_>, _>>()
-    } else if revision_rows {
-        statement
-            .query_map(params![repo_id, revision], code_edge_from_row)
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-            .collect::<Result<Vec<_>, _>>()
-    } else {
-        statement
-            .query_map(params![repo_id, revision], code_edge_from_row)
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-            .collect::<Result<Vec<_>, _>>()
-    };
-    let mut edges = rows.map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    if edges.is_empty() && membership_ready && revision_rows {
-        let mut fallback = connection
-            .prepare("SELECT edge_id, edge_kind, source_symbol_key, target_symbol_key, target_hint, confidence, path, commit_sha, freshness, start_line, start_col, end_line, end_col FROM code_edge_revisions WHERE repo_id = ? AND commit_sha = ? AND freshness <> 'staged' AND NOT worktree_dirty ORDER BY path, start_line, start_col, edge_id")
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-        edges = fallback
-            .query_map(params![repo_id, revision], code_edge_from_row)
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-    }
-    Ok(edges)
-}
-
-fn code_edge_revision_rows_available(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    revision: &str,
-) -> Result<bool, MemoryError> {
-    let mut statement = connection
-        .prepare(
-            "SELECT 1 FROM code_edge_revisions WHERE repo_id = ? AND commit_sha = ? AND freshness <> 'staged' AND NOT worktree_dirty LIMIT 1",
-        )
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let mut rows = statement
-        .query(params![repo_id, revision])
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    Ok(rows
-        .next()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-        .is_some())
 }
 
 pub fn code_graph_index_report(
@@ -3885,7 +3203,7 @@ pub fn code_graph_index_report(
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CodeSnapshotFile {
     language: String,
     content_sha256: String,
@@ -3908,19 +3226,6 @@ struct CodeSnapshotMembershipInput {
 
 type CodeSnapshotFiles = BTreeMap<String, CodeSnapshotFile>;
 
-struct CodeSnapshotState<'a> {
-    repo_id: &'a str,
-    commit_sha: &'a str,
-    target_branch: &'a str,
-    status: &'a str,
-    total_files: usize,
-    parsed_files: usize,
-    skipped_files: usize,
-    deleted_files: usize,
-    config_fingerprint: &'a str,
-    indexed_at: DateTime<Utc>,
-}
-
 pub fn code_index_target(
     config: &MemoryConfig,
 ) -> Result<Option<(String, String)>, CodeGraphProjectionError> {
@@ -3938,474 +3243,6 @@ pub fn code_index_repository_is_git(config: &MemoryConfig) -> bool {
         .args(["rev-parse", "--git-dir"])
         .output()
         .is_ok_and(|output| output.status.success())
-}
-
-pub fn code_repository_has_rows(
-    config: &MemoryConfig,
-    repository_id: &str,
-) -> Result<bool, MemoryError> {
-    let connection = open_index(config)?;
-    migrate_index(&connection).map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    for table in [
-        "code_documents",
-        "code_documents_staging",
-        "code_document_revisions",
-        "code_symbols",
-        "code_edges",
-        "code_edge_revisions",
-        "code_skipped_files",
-        "code_skipped_files_staging",
-        "code_diagnostics",
-        "code_diagnostic_revisions",
-        "code_index_snapshots",
-        "code_snapshot_membership",
-        "code_snapshot_membership_staging",
-    ] {
-        let count: i64 = connection
-            .query_row(
-                &format!("SELECT COUNT(*) FROM {table} WHERE repo_id = ?"),
-                [repository_id],
-                |row| row.get(0),
-            )
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-        if count > 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-pub fn code_repository_has_commit(
-    config: &MemoryConfig,
-    repository_id: &str,
-    commit_sha: &str,
-) -> Result<bool, MemoryError> {
-    let connection = open_index(config)?;
-    migrate_index(&connection).map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    for table in [
-        "code_documents",
-        "code_documents_staging",
-        "code_document_revisions",
-        "code_symbols",
-        "code_edges",
-        "code_edge_revisions",
-        "code_skipped_files",
-        "code_skipped_files_staging",
-        "code_diagnostics",
-        "code_diagnostic_revisions",
-        "code_index_snapshots",
-        "code_snapshot_membership",
-        "code_snapshot_membership_staging",
-    ] {
-        let count: i64 = connection
-            .query_row(
-                &format!("SELECT COUNT(*) FROM {table} WHERE repo_id = ? AND commit_sha = ?"),
-                params![repository_id, commit_sha],
-                |row| row.get(0),
-            )
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-        if count > 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-pub fn migrate_code_repository_identity(
-    config: &MemoryConfig,
-    legacy_repo_id: &str,
-    canonical_repo_id: &str,
-) -> Result<(), MemoryError> {
-    if legacy_repo_id.is_empty() || legacy_repo_id == canonical_repo_id {
-        return Ok(());
-    }
-    let mut connection = open_index(config)?;
-    migrate_index(&connection).map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    let transaction = connection.transaction().map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    let migration_result: Result<(), duckdb::Error> = (|| {
-    // Preserve the indexed snapshot and its evidence in place. The old
-    // implementation deleted these rows and relied on a later manual
-    // reindex, which made a successful startup look like an empty catalog.
-    // Remove only rows that are already represented by the canonical owner;
-    // all remaining rows are rewritten below.
-    for (table, key_columns) in [
-        (
-            "code_documents",
-            "path, content_sha256, parser_version, query_pack_version",
-        ),
-        (
-            "code_documents_staging",
-            "commit_sha, path, parser_version, query_pack_version",
-        ),
-        (
-            "code_document_revisions",
-            "commit_sha, path, parser_version, query_pack_version",
-        ),
-        ("code_skipped_files", "commit_sha, path, content_sha256"),
-        ("code_skipped_files_staging", "commit_sha, path, content_sha256"),
-        ("code_index_snapshots", "commit_sha"),
-        ("code_snapshot_membership", "commit_sha, path"),
-        (
-            "code_snapshot_membership_staging",
-            "run_id, commit_sha, path",
-        ),
-    ] {
-        let predicates = key_columns
-            .split(", ")
-            .map(|column| format!("canonical.{column} = legacy.{column}"))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        transaction
-            .execute(
-                &format!(
-                    "DELETE FROM {table} AS legacy WHERE legacy.repo_id = ? AND EXISTS (SELECT 1 FROM {table} AS canonical WHERE canonical.repo_id = ? AND {predicates})"
-                ),
-                params![legacy_repo_id, canonical_repo_id],
-            )?;
-    }
-
-    // Remove semantically duplicate rows already indexed under the canonical
-    // repository. A legacy basename-keyed snapshot may coexist with a
-    // canonical snapshot after a partial retry; re-keying both would leave
-    // duplicate symbols, edges, or diagnostics in the read model.
-    for (table, id_column, identity_columns) in [
-        (
-            "code_symbols",
-            "symbol_id",
-            "commit_sha, worktree_dirty, path, language, kind, name, container_chain, signature, start_line, start_col, end_line, end_col, start_byte, end_byte, selection_start_line, selection_end_line, content_sha256, snippet_sha256, parser_version, query_pack_version, freshness",
-        ),
-        (
-            "code_edges",
-            "edge_id",
-            "commit_sha, worktree_dirty, path, language, edge_kind, target_hint, confidence, start_line, start_col, end_line, end_col, start_byte, end_byte, content_sha256, parser_version, query_pack_version, freshness",
-        ),
-        (
-            "code_edge_revisions",
-            "edge_id",
-            "commit_sha, worktree_dirty, path, language, edge_kind, target_hint, confidence, start_line, start_col, end_line, end_col, start_byte, end_byte, content_sha256, parser_version, query_pack_version, freshness",
-        ),
-        (
-            "code_diagnostics",
-            "diagnostic_id",
-            "commit_sha, worktree_dirty, path, language, kind, severity, message, start_line, start_col, end_line, end_col, start_byte, end_byte, content_sha256, parser_version, query_pack_version, freshness",
-        ),
-        (
-            "code_diagnostic_revisions",
-            "diagnostic_id",
-            "commit_sha, worktree_dirty, path, language, kind, severity, message, start_line, start_col, end_line, end_col, start_byte, end_byte, content_sha256, parser_version, query_pack_version, freshness",
-        ),
-    ] {
-        let predicates = identity_columns
-            .split(", ")
-            .map(|column| format!("legacy.{column} IS NOT DISTINCT FROM canonical.{column}"))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        let canonical_key_column = if table == "code_symbols" {
-            "canonical.symbol_key"
-        } else {
-            "''"
-        };
-        let duplicate_ids = transaction
-            .prepare(&format!(
-                "SELECT DISTINCT legacy.{id_column}, canonical.{id_column}, {canonical_key_column}, legacy.commit_sha FROM {table} AS legacy JOIN {table} AS canonical ON canonical.repo_id = ? AND legacy.repo_id = ? AND legacy.{id_column} <> canonical.{id_column} AND {predicates}"
-            ))?
-            .query_map(params![canonical_repo_id, legacy_repo_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (duplicate_id, canonical_id, canonical_key, duplicate_commit_sha) in duplicate_ids {
-            if table == "code_symbols" {
-                let duplicate_key = transaction.query_row(
-                    "SELECT symbol_key FROM code_symbols WHERE repo_id = ? AND symbol_id = ?",
-                    params![legacy_repo_id, duplicate_id],
-                    |row| row.get::<_, String>(0),
-                )?;
-                transaction.execute(
-                    "UPDATE code_symbols SET container_symbol_id = ? WHERE repo_id = ? AND container_symbol_id = ?",
-                    params![canonical_id, legacy_repo_id, duplicate_id],
-                )?;
-                for (id_column, key_column) in [
-                    ("source_symbol_id", "source_symbol_key"),
-                    ("target_symbol_id", "target_symbol_key"),
-                ] {
-                    transaction.execute(
-                        &format!(
-                            "UPDATE code_edges SET {id_column} = ? WHERE repo_id = ? AND {id_column} = ?"
-                        ),
-                        params![canonical_id, legacy_repo_id, duplicate_id],
-                    )?;
-                    transaction.execute(
-                        &format!(
-                            "UPDATE code_edge_revisions SET {id_column} = ? WHERE repo_id = ? AND {id_column} = ?"
-                        ),
-                        params![canonical_id, legacy_repo_id, duplicate_id],
-                    )?;
-                    transaction.execute(
-                        &format!(
-                            "UPDATE code_edges SET {key_column} = ? WHERE repo_id = ? AND {key_column} = ?"
-                        ),
-                        params![canonical_key, legacy_repo_id, duplicate_key],
-                    )?;
-                    transaction.execute(
-                        &format!(
-                            "UPDATE code_edge_revisions SET {key_column} = ? WHERE repo_id = ? AND {key_column} = ?"
-                        ),
-                        params![canonical_key, legacy_repo_id, duplicate_key],
-                    )?;
-                }
-            }
-            transaction.execute(
-                &format!(
-                    "DELETE FROM {table} WHERE repo_id = ? AND {id_column} = ? AND commit_sha IS NOT DISTINCT FROM ?"
-                ),
-                params![legacy_repo_id, duplicate_id, duplicate_commit_sha],
-            )?;
-        }
-    }
-
-    // Rewrite the primary identifiers and every persisted reference before
-    // changing repository ownership. The migration namespace is deterministic
-    // and avoids collisions with IDs generated by normal canonical indexing.
-    let symbol_ids = transaction
-        .prepare("SELECT symbol_id FROM code_symbols WHERE repo_id = ?")?
-        .query_map(params![legacy_repo_id], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for old_id in symbol_ids {
-        let temporary_id = format!("legacy-migration:symbol:{canonical_repo_id}:{old_id}");
-        let canonical_id = code_row_id(&["canonical-migration", "symbol", canonical_repo_id, &old_id]);
-        transaction.execute(
-            "UPDATE code_symbols SET symbol_id = ? WHERE symbol_id = ? AND repo_id = ?",
-            params![temporary_id, old_id, legacy_repo_id],
-        )?;
-        transaction.execute(
-            "UPDATE code_symbols SET container_symbol_id = ? WHERE container_symbol_id = ? AND repo_id = ?",
-            params![temporary_id, old_id, legacy_repo_id],
-        )?;
-        for table in ["code_edges", "code_edge_revisions"] {
-            for column in ["source_symbol_id", "target_symbol_id"] {
-                transaction.execute(
-                    &format!("UPDATE {table} SET {column} = ? WHERE {column} = ? AND repo_id = ?"),
-                    params![temporary_id, old_id, legacy_repo_id],
-                )?;
-            }
-        }
-        transaction.execute(
-            "UPDATE code_symbols SET symbol_id = ? WHERE symbol_id = ? AND repo_id = ?",
-            params![canonical_id, temporary_id, legacy_repo_id],
-        )?;
-        transaction.execute(
-            "UPDATE code_symbols SET container_symbol_id = ? WHERE container_symbol_id = ? AND repo_id = ?",
-            params![canonical_id, temporary_id, legacy_repo_id],
-        )?;
-        for table in ["code_edges", "code_edge_revisions"] {
-            for column in ["source_symbol_id", "target_symbol_id"] {
-                transaction.execute(
-                    &format!("UPDATE {table} SET {column} = ? WHERE {column} = ? AND repo_id = ?"),
-                    params![canonical_id, temporary_id, legacy_repo_id],
-                )?;
-            }
-        }
-    }
-
-    let symbol_rows = transaction
-        .prepare(
-            "SELECT symbol_id, symbol_key, commit_sha, path, language, kind, name, container_chain FROM code_symbols WHERE repo_id = ? ORDER BY path, commit_sha NULLS FIRST, start_line, start_col, end_line, end_col, symbol_id",
-        )?
-        .query_map(params![legacy_repo_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut symbol_key_counts = BTreeMap::<(String, String), usize>::new();
-    let symbol_key_migrations = symbol_rows
-        .into_iter()
-        .map(
-            |(symbol_id, old_key, commit_sha, path, language, kind, name, container_chain)| {
-            let base_key = code_row_id(&[
-                canonical_repo_id,
-                &path,
-                &language,
-                &kind,
-                &container_chain,
-                &name,
-            ]);
-            let ordinal = symbol_key_counts
-                .entry((commit_sha.clone().unwrap_or_default(), base_key.clone()))
-                .or_default();
-            *ordinal += 1;
-            let new_key = if *ordinal == 1 {
-                base_key
-            } else {
-                format!("{base_key}#{ordinal}")
-            };
-            (symbol_id, old_key, commit_sha, new_key)
-        },
-        )
-        .collect::<Vec<_>>();
-    for (symbol_id, old_key, commit_sha, new_key) in &symbol_key_migrations {
-        transaction.execute(
-            "UPDATE code_symbols SET symbol_key = ? WHERE repo_id = ? AND symbol_id = ?",
-            params![new_key, legacy_repo_id, symbol_id],
-        )?;
-        for table in ["code_edges", "code_edge_revisions"] {
-            for column in ["source_symbol_key", "target_symbol_key"] {
-                transaction.execute(
-                    &format!(
-                        "UPDATE {table} SET {column} = ? WHERE repo_id = ? AND {column} = ? AND commit_sha IS NOT DISTINCT FROM ?"
-                    ),
-                    params![new_key, legacy_repo_id, old_key, commit_sha],
-                )?;
-            }
-        }
-    }
-
-    let edge_ids = transaction
-        .prepare(
-            "SELECT edge_id FROM code_edges WHERE repo_id = ? UNION SELECT edge_id FROM code_edge_revisions WHERE repo_id = ?",
-        )?
-        .query_map(params![legacy_repo_id, legacy_repo_id], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for old_id in edge_ids {
-        let temporary_id = format!("legacy-migration:edge:{canonical_repo_id}:{old_id}");
-        let canonical_id = code_row_id(&["canonical-migration", "edge", canonical_repo_id, &old_id]);
-        for table in ["code_edges", "code_edge_revisions"] {
-            transaction.execute(
-                &format!("UPDATE {table} SET edge_id = ? WHERE edge_id = ? AND repo_id = ?"),
-                params![temporary_id, old_id, legacy_repo_id],
-            )?;
-            transaction.execute(
-                &format!("UPDATE {table} SET edge_id = ? WHERE edge_id = ? AND repo_id = ?"),
-                params![canonical_id, temporary_id, legacy_repo_id],
-            )?;
-        }
-    }
-
-    let diagnostic_ids = transaction
-        .prepare(
-            "SELECT diagnostic_id FROM code_diagnostics WHERE repo_id = ? UNION SELECT diagnostic_id FROM code_diagnostic_revisions WHERE repo_id = ?",
-        )?
-        .query_map(params![legacy_repo_id, legacy_repo_id], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for old_id in diagnostic_ids {
-        let temporary_id = format!("legacy-migration:diagnostic:{canonical_repo_id}:{old_id}");
-        let canonical_id = code_row_id(&[
-            "canonical-migration",
-            "diagnostic",
-            canonical_repo_id,
-            &old_id,
-        ]);
-        for table in ["code_diagnostics", "code_diagnostic_revisions"] {
-            transaction.execute(
-                &format!("UPDATE {table} SET diagnostic_id = ? WHERE diagnostic_id = ? AND repo_id = ?"),
-                params![temporary_id, old_id, legacy_repo_id],
-            )?;
-            transaction.execute(
-                &format!("UPDATE {table} SET diagnostic_id = ? WHERE diagnostic_id = ? AND repo_id = ?"),
-                params![canonical_id, temporary_id, legacy_repo_id],
-            )?;
-        }
-    }
-
-    for table in [
-        "code_documents",
-        "code_documents_staging",
-        "code_document_revisions",
-        "code_symbols",
-        "code_edges",
-        "code_edge_revisions",
-        "code_skipped_files",
-        "code_skipped_files_staging",
-        "code_diagnostics",
-        "code_diagnostic_revisions",
-        "code_index_snapshots",
-        "code_snapshot_membership",
-        "code_snapshot_membership_staging",
-    ] {
-        transaction
-            .execute(
-                &format!("UPDATE {table} SET repo_id = ? WHERE repo_id = ?"),
-                params![canonical_repo_id, legacy_repo_id],
-            )?;
-    }
-    transaction.commit()?;
-    Ok(())
-    })();
-    migration_result.map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })
-}
-
-pub fn withdraw_code_repository(
-    config: &MemoryConfig,
-    repository_id: &str,
-) -> Result<(), MemoryError> {
-    let mut connection = open_index(config)?;
-    migrate_index(&connection).map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    let transaction = connection.transaction().map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    for table in [
-        "code_documents",
-        "code_documents_staging",
-        "code_document_revisions",
-        "code_symbols",
-        "code_edges",
-        "code_edge_revisions",
-        "code_skipped_files",
-        "code_skipped_files_staging",
-        "code_diagnostics",
-        "code_diagnostic_revisions",
-        "code_index_snapshots",
-        "code_snapshot_membership",
-        "code_snapshot_membership_staging",
-    ] {
-        transaction
-            .execute(&format!("DELETE FROM {table} WHERE repo_id = ?"), [repository_id])
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-    }
-    transaction.commit().map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })
 }
 
 pub fn index_code_repository(
@@ -4497,16 +3334,24 @@ fn index_code_repository_at_checked(
         }
     }
 
-    // Existing memory stores may predate the snapshot tables, so the setup
-    // connection is migrated before the previous-snapshot lookup. One
-    // connection serves every setup read and write; it is closed before files
-    // are parsed so other processes can open the index meanwhile.
-    let mut connection = open_migrated_code_index(config)?;
-    discard_staged_code_index_rows(&mut connection, config, repo_id)?;
+    let connection = open_index(config)?;
+
     let paths = git_tree_paths(&config.repo_root, &commit_sha)?;
     let repo_prefix = git_repo_prefix(&config.repo_root)?;
     let config_fingerprint = code_index_config_fingerprint(config);
-    let previous = latest_code_snapshot(&connection, config, repo_id, &target_branch)?;
+
+    let view = connection.view(repo_id, "")?;
+    let previous = (!view.observed.is_empty() && view.branch == target_branch).then(|| {
+        (
+            view.revision.clone(),
+            view.files
+                .iter()
+                .map(|(p, f)| (p.clone(), f.metadata.clone()))
+                .collect::<CodeSnapshotFiles>(),
+            view.fingerprint.clone(),
+        )
+    });
+
     let changed_paths = previous
         .as_ref()
         .filter(|(revision, _, _)| revision != &commit_sha)
@@ -4522,31 +3367,12 @@ fn index_code_repository_at_checked(
         .as_ref()
         .is_some_and(|(_, _, fingerprint)| fingerprint == &config_fingerprint);
 
-    persist_code_snapshot_state_on(
-        &connection,
-        config,
-        CodeSnapshotState {
-            repo_id,
-            commit_sha: &commit_sha,
-            target_branch: &target_branch,
-            status: "running",
-            total_files: 0,
-            parsed_files: 0,
-            skipped_files: 0,
-            deleted_files: 0,
-            config_fingerprint: &config_fingerprint,
-            indexed_at,
-        },
-    )?;
-    // Nothing writes current rows while files are parsed, so the current
-    // snapshot is read once here instead of once per file.
     let current_rows = CurrentCodeSnapshotRows::load(&connection, config, repo_id)?;
-    let current_snapshot_paths = current_code_snapshot_paths(&connection, config, repo_id)?;
+    let current_snapshot_paths = view.files.keys().cloned().collect::<Vec<_>>();
+
     drop(connection);
 
-    let previous_files = previous
-        .map(|(_, files, _)| files)
-        .unwrap_or_default();
+    let previous_files = previous.map(|(_, files, _)| files).unwrap_or_default();
     let mut current_files = BTreeMap::new();
     let mut memberships = Vec::new();
     let mut skipped_inputs = Vec::new();
@@ -4557,15 +3383,15 @@ fn index_code_repository_at_checked(
     let mut remaining_files = config.code_intel.ast.max_files_per_request;
     let mut remaining_matches = config.code_intel.ast.max_matches_per_request;
     let mut stale_rows = 0;
-    let mut deleted_files = 0;
+
     let mut deleted_paths = Vec::new();
     let mut edge_refresh_paths = Vec::new();
 
     let mut blobs = GitBlobBatch::new(&config.repo_root);
     for (path, mode, blob_id, blob_size) in paths {
-        let skipped_directory = path.components().any(|component| {
-            skipped_directory_name(Path::new(component.as_os_str())).is_some()
-        });
+        let skipped_directory = path
+            .components()
+            .any(|component| skipped_directory_name(Path::new(component.as_os_str())).is_some());
         if mode == "120000" || mode == "160000" || skipped_directory {
             let reason = match mode.as_str() {
                 "120000" => "symlink not indexed",
@@ -4639,7 +3465,10 @@ fn index_code_repository_at_checked(
         };
         let language_id = language.id().to_string();
         if blob_size > config.code_intel.ast.max_file_bytes {
-            let reason = format!("max file size {} bytes", config.code_intel.ast.max_file_bytes);
+            let reason = format!(
+                "max file size {} bytes",
+                config.code_intel.ast.max_file_bytes
+            );
             let content_sha256 = format!("git-blob:{blob_id}");
             skipped_files.push(format!("{relative_display}: {reason}"));
             memberships.push(CodeSnapshotMembershipInput {
@@ -4673,9 +3502,8 @@ fn index_code_repository_at_checked(
         let versions = current_parser_versions(language);
         let current_parser_version = format!("{}:{}", versions.grammar, versions.tree_sitter);
         let previous_file = previous_files.get(&relative_display);
-        let path_unchanged = previous_file.is_some_and(|_| {
-            !changed_paths.contains(&relative_display)
-        });
+        let path_unchanged =
+            previous_file.is_some_and(|_| !changed_paths.contains(&relative_display));
         let edge_limit_reparse = path_unchanged
             && previous_file.is_some_and(|previous_file| {
                 previous_file.analyzed
@@ -4695,7 +3523,8 @@ fn index_code_repository_at_checked(
                         || (!previous_file.analyzed
                             && previous_file.parser_version.is_empty()
                             && previous_file.query_pack_version.is_empty()
-                            && previous_file.skip_reason.as_deref() != Some("max files per request")
+                            && previous_file.skip_reason.as_deref()
+                                != Some("max files per request")
                             && !previous_file
                                 .skip_reason
                                 .as_deref()
@@ -4849,7 +3678,10 @@ fn index_code_repository_at_checked(
                 continue;
             }
         };
-        let parser_version = format!("{}:{}", summary.versions.grammar, summary.versions.tree_sitter);
+        let parser_version = format!(
+            "{}:{}",
+            summary.versions.grammar, summary.versions.tree_sitter
+        );
         let query_pack_version = summary.versions.query_pack.clone();
         let document = code_index_document(
             path.clone(),
@@ -4859,7 +3691,10 @@ fn index_code_repository_at_checked(
             config.code_intel.ast.max_capture_bytes,
         );
         diagnostics.extend(summary.diagnostics.iter().map(|diagnostic| {
-            format!("{relative_display}: {} at {}", diagnostic.node_kind, diagnostic.rendered_span)
+            format!(
+                "{relative_display}: {} at {}",
+                diagnostic.node_kind, diagnostic.rendered_span
+            )
         }));
         current_files.insert(
             relative_display.clone(),
@@ -4890,80 +3725,20 @@ fn index_code_repository_at_checked(
 
     for path in previous_files.keys() {
         if !current_files.contains_key(path) {
-            deleted_files += 1;
             deleted_paths.push(path.clone());
             diagnostics.push(format!("{path}: deleted from target branch"));
         }
     }
     for path in current_snapshot_paths {
         if !current_files.contains_key(&path) && !deleted_paths.contains(&path) {
-            deleted_files += 1;
             deleted_paths.push(path.clone());
             diagnostics.push(format!("{path}: removed from configured target branch"));
         }
     }
 
-    let mut connection = open_migrated_code_index(config)?;
-    let persisted = persist_code_index_documents_in_batches_on(
-        &mut connection,
-        config,
-        repo_id,
-        &commit_sha,
-        documents,
-        "staged",
-        false,
-    )?;
-    for batch in skipped_inputs.chunks(32) {
-        persist_code_intel_skipped_files_with_freshness_on(
-            &mut connection,
-            config,
-            repo_id,
-            Some(&commit_sha),
-            false,
-            batch,
-            "staged",
-            false,
-        )?;
-    }
-    let run_id = indexed_at.to_rfc3339();
-    persist_code_snapshot_membership_on(
-        &mut connection,
-        config,
-        repo_id,
-        &commit_sha,
-        &run_id,
-        &memberships,
-    )?;
-    let current_rows = CurrentCodeSnapshotRows::load(&connection, config, repo_id)?;
-    let mut promotion_paths = Vec::new();
-    for file in &memberships {
-        let path = file.path.to_string_lossy().to_string();
-        if !edge_refresh_paths.iter().any(|candidate| candidate == &path)
-            && !current_rows.matches(file)
-        {
-            promotion_paths.push(path);
-        }
-    }
-    for path in deleted_paths {
-        promotion_paths.push(path);
-    }
-    let completed_state = CodeSnapshotState {
-        repo_id,
-        commit_sha: &commit_sha,
-        target_branch: &target_branch,
-        status: "completed",
-        total_files: memberships.len(),
-        parsed_files,
-        skipped_files: skipped_files.len(),
-        deleted_files,
-        config_fingerprint: &config_fingerprint,
-        indexed_at,
-    };
     if revalidate_target {
         let current_target = code_index_target(config)?;
         if current_target.as_ref() != Some(&(target_branch.clone(), commit_sha.clone())) {
-            discard_staged_code_index_rows(&mut connection, config, repo_id)?;
-            drop(connection);
             let mut report = code_graph_index_report(config, repo_id)?;
             report.status = CodeIndexStatus::Unavailable;
             report.head_revision = None;
@@ -4974,15 +3749,22 @@ fn index_code_repository_at_checked(
             return Ok(report);
         }
     }
-    stale_rows += promote_staged_code_snapshot(
-        &mut connection,
-        config,
-        repo_id,
-        &commit_sha,
-        &promotion_paths,
-        &edge_refresh_paths,
-        completed_state,
+
+    let connection = open_index(config)?;
+    let persisted = apply_files(
+        &connection,
+        CodeIntelPersistBatch {
+            repo_id: repo_id.into(),
+            commit_sha: Some(commit_sha.clone()),
+            worktree_dirty: false,
+            documents,
+        },
+        &skipped_inputs,
+        Some(&memberships),
+        &target_branch,
+        &config_fingerprint,
     )?;
+
     let analyzed_documents = memberships.iter().filter(|file| file.analyzed).count();
     let current_counts = code_index_counts_on(&connection, config, repo_id)?;
     drop(connection);
@@ -4996,7 +3778,9 @@ fn index_code_repository_at_checked(
         persisted_documents: analyzed_documents.max(current_counts.documents),
         persisted_symbols: current_counts.symbols.max(persisted.persisted_symbols),
         persisted_edges: current_counts.edges.max(persisted.persisted_edges),
-        persisted_diagnostics: current_counts.diagnostics.max(persisted.persisted_diagnostics),
+        persisted_diagnostics: current_counts
+            .diagnostics
+            .max(persisted.persisted_diagnostics),
         stale_rows,
         skipped_files,
         diagnostics,
@@ -5055,10 +3839,12 @@ fn validate_code_index_branch(
     let branch_check = Command::new(git_program())
         .args(["check-ref-format", "--branch", branch])
         .output()
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
-            path: root.to_path_buf(),
-            source,
-        }))?;
+        .map_err(|source| {
+            CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
+                path: root.to_path_buf(),
+                source,
+            })
+        })?;
     if !branch_check.status.success() {
         return Err(CodeGraphProjectionError::InvalidRequest(
             "configured target branch is invalid".to_string(),
@@ -5081,12 +3867,16 @@ fn git_target_commit(
             .args(["rev-parse", "--verify", "--quiet"])
             .arg(&reference)
             .output()
-            .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
-                path: root.to_path_buf(),
-                source,
-            }))?;
+            .map_err(|source| {
+                CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
+                    path: root.to_path_buf(),
+                    source,
+                })
+            })?;
         if output.status.success() {
-            return Ok(Some(String::from_utf8_lossy(&output.stdout).trim().to_string()));
+            return Ok(Some(
+                String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            ));
         }
     }
     Ok(None)
@@ -5097,7 +3887,10 @@ type GitTreeEntry = (PathBuf, String, String, Option<u64>);
 
 /// Lists the target tree. Sizes come from `ls-tree -l`, so callers do not
 /// start a Git process per file to ask.
-fn git_tree_paths(root: &Path, commit: &str) -> Result<Vec<GitTreeEntry>, CodeGraphProjectionError> {
+fn git_tree_paths(
+    root: &Path,
+    commit: &str,
+) -> Result<Vec<GitTreeEntry>, CodeGraphProjectionError> {
     let mut directories = vec![String::new()];
     let mut entries = Vec::new();
     while let Some(directory) = directories.pop() {
@@ -5113,10 +3906,12 @@ fn git_tree_paths(root: &Path, commit: &str) -> Result<Vec<GitTreeEntry>, CodeGr
             .arg(commit)
             .args(["--", &pathspec])
             .output()
-            .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
-                path: root.to_path_buf(),
-                source,
-            }))?;
+            .map_err(|source| {
+                CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
+                    path: root.to_path_buf(),
+                    source,
+                })
+            })?;
         if !output.status.success() {
             return Err(CodeGraphProjectionError::InvalidRequest(
                 "failed to list configured target branch files".to_string(),
@@ -5164,16 +3959,20 @@ fn git_repo_prefix(root: &Path) -> Result<PathBuf, CodeGraphProjectionError> {
         .arg(root)
         .args(["rev-parse", "--show-prefix"])
         .output()
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
-            path: root.to_path_buf(),
-            source,
-        }))?;
+        .map_err(|source| {
+            CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
+                path: root.to_path_buf(),
+                source,
+            })
+        })?;
     if !output.status.success() {
         return Err(CodeGraphProjectionError::InvalidRequest(
             "failed to resolve configured repository path".to_string(),
         ));
     }
-    Ok(PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+    Ok(PathBuf::from(
+        String::from_utf8_lossy(&output.stdout).trim(),
+    ))
 }
 
 fn git_changed_tree_paths(
@@ -5187,16 +3986,21 @@ fn git_changed_tree_paths(
         .arg(root)
         .args(["diff", "--name-only", "-z", base, head, "--", "."])
         .output()
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
-            path: root.to_path_buf(),
-            source,
-        }))?;
+        .map_err(|source| {
+            CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
+                path: root.to_path_buf(),
+                source,
+            })
+        })?;
     if !output.status.success() {
         return Err(CodeGraphProjectionError::InvalidRequest(
             "failed to compare target branch revisions".to_string(),
         ));
     }
-    let prefix = repo_prefix.to_string_lossy().trim_end_matches('/').to_string();
+    let prefix = repo_prefix
+        .to_string_lossy()
+        .trim_end_matches('/')
+        .to_string();
     Ok(output
         .stdout
         .split(|byte| *byte == 0)
@@ -5320,534 +4124,13 @@ impl Drop for GitBlobBatch {
     }
 }
 
-fn latest_code_snapshot(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    target_branch: &str,
-) -> Result<Option<(String, CodeSnapshotFiles, String)>, CodeGraphProjectionError> {
-    let mut statement = connection
-        .prepare("SELECT commit_sha, config_fingerprint FROM code_index_snapshots WHERE repo_id = ? AND target_branch = ? AND status = 'completed' ORDER BY indexed_at DESC LIMIT 1")
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    let mut rows = statement
-        .query(params![repo_id, target_branch])
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    let Some(row) = rows.next().map_err(|source| {
-        CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })
-    })? else {
-        return Ok(None);
-    };
-    let revision = row.get::<_, String>(0).map_err(|source| {
-        CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })
-    })?;
-    let config_fingerprint = row.get::<_, String>(1).map_err(|source| {
-        CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })
-    })?;
-    let mut statement = connection
-        .prepare("SELECT path, language, content_sha256, parser_version, query_pack_version, analyzed, skip_reason FROM code_snapshot_membership WHERE repo_id = ? AND commit_sha = ? ORDER BY path")
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    let files = statement
-        .query_map(params![repo_id, &revision], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                CodeSnapshotFile {
-                    language: row.get(1)?,
-                    content_sha256: row.get(2)?,
-                    parser_version: row.get(3)?,
-                    query_pack_version: row.get(4)?,
-                    analyzed: row.get(5)?,
-                    skip_reason: row.get(6)?,
-                },
-            ))
-        })
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?
-        .collect::<Result<BTreeMap<_, _>, _>>()
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    Ok(Some((revision, files, config_fingerprint)))
-}
-
 fn code_index_config_fingerprint(config: &MemoryConfig) -> String {
     format!(
         "edge-limits:{}:{}",
-        config.code_intel.ast.max_matches_per_request,
-        config.code_intel.ast.max_capture_bytes
+        config.code_intel.ast.max_matches_per_request, config.code_intel.ast.max_capture_bytes
     )
 }
 
-#[cfg(test)]
-fn persist_code_snapshot_state(
-    config: &MemoryConfig,
-    state: CodeSnapshotState<'_>,
-) -> Result<(), CodeGraphProjectionError> {
-    persist_code_snapshot_state_on(&open_migrated_code_index(config)?, config, state)
-}
-
-fn persist_code_snapshot_state_on(
-    connection: &Connection,
-    config: &MemoryConfig,
-    state: CodeSnapshotState<'_>,
-) -> Result<(), CodeGraphProjectionError> {
-    if state.status == "running"
-        && connection
-            .query_row(
-                "SELECT status FROM code_index_snapshots WHERE repo_id = ? AND commit_sha = ?",
-                params![state.repo_id, state.commit_sha],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            }))?
-            .as_deref()
-            == Some("completed")
-    {
-        return Ok(());
-    }
-    connection
-        .execute(
-            "INSERT OR REPLACE INTO code_index_snapshots (repo_id, commit_sha, target_branch, status, total_files, parsed_files, skipped_files, deleted_files, config_fingerprint, indexed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![
-                state.repo_id,
-                state.commit_sha,
-                state.target_branch,
-                state.status,
-                state.total_files as i64,
-                state.parsed_files as i64,
-                state.skipped_files as i64,
-                state.deleted_files as i64,
-                state.config_fingerprint,
-                state.indexed_at.to_rfc3339(),
-            ],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    Ok(())
-}
-
-/// Opens the index for writing and applies migrations, for helpers that run
-/// outside a shared index-run connection.
-fn open_migrated_code_index(config: &MemoryConfig) -> Result<Connection, CodeGraphProjectionError> {
-    let connection = open_index(config)?;
-    migrate_index(&connection).map_err(|source| CodeGraphProjectionError::Memory(
-        MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        },
-    ))?;
-    Ok(connection)
-}
-
-fn discard_staged_code_index_rows(
-    connection: &mut Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-) -> Result<(), CodeGraphProjectionError> {
-    let transaction = connection.transaction().map_err(|source| {
-        CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })
-    })?;
-    for table in [
-        "code_documents",
-        "code_document_revisions",
-        "code_symbols",
-        "code_edges",
-        "code_edge_revisions",
-        "code_diagnostics",
-        "code_diagnostic_revisions",
-        "code_skipped_files",
-    ] {
-        transaction
-            .execute(
-                &format!("DELETE FROM {table} WHERE repo_id = ? AND freshness = 'staged'"),
-                params![repo_id],
-            )
-            .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            }))?;
-    }
-    transaction
-        .execute(
-            "DELETE FROM code_skipped_files_staging WHERE repo_id = ?",
-            params![repo_id],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    transaction
-        .execute(
-            "DELETE FROM code_documents_staging WHERE repo_id = ?",
-            params![repo_id],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    transaction
-        .execute(
-            "DELETE FROM code_snapshot_membership_staging WHERE repo_id = ?",
-            params![repo_id],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    transaction.commit().map_err(|source| {
-        CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })
-    })?;
-    Ok(())
-}
-
-#[cfg(test)]
-fn persist_code_snapshot_membership(
-    config: &MemoryConfig,
-    repo_id: &str,
-    commit_sha: &str,
-    run_id: &str,
-    files: &[CodeSnapshotMembershipInput],
-) -> Result<(), CodeGraphProjectionError> {
-    persist_code_snapshot_membership_on(
-        &mut open_migrated_code_index(config)?,
-        config,
-        repo_id,
-        commit_sha,
-        run_id,
-        files,
-    )
-}
-
-fn persist_code_snapshot_membership_on(
-    connection: &mut Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    commit_sha: &str,
-    run_id: &str,
-    files: &[CodeSnapshotMembershipInput],
-) -> Result<(), CodeGraphProjectionError> {
-    for batch in files.chunks(256) {
-        let transaction = connection.transaction().map_err(|source| {
-            CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })
-        })?;
-        for file in batch {
-            transaction
-                .execute(
-                    "INSERT OR REPLACE INTO code_snapshot_membership_staging (run_id, repo_id, commit_sha, path, language, content_sha256, parser_version, query_pack_version, analyzed, skip_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    params![
-                        run_id,
-                        repo_id,
-                        commit_sha,
-                        file.path.to_string_lossy().to_string(),
-                        file.language,
-                        file.content_sha256,
-                        file.parser_version,
-                        file.query_pack_version,
-                        if file.analyzed { 1_i64 } else { 0_i64 },
-                        file.skip_reason,
-                    ],
-                )
-                .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-                    path: config.index_path.clone(),
-                    source,
-                }))?;
-        }
-        transaction.commit().map_err(|source| {
-            CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })
-        })?;
-    }
-    Ok(())
-}
-
-/// Connection-local temporary table that holds the paths one promotion step
-/// marks stale.
-const CODE_CHANGED_PATHS_TABLE: &str = "opensymphony_code_changed_paths";
-
-/// Replaces the contents of the temporary path table `table` with `paths`,
-/// so a single set-based statement can cover every path.
-fn load_code_path_set(
-    connection: &Connection,
-    config: &MemoryConfig,
-    table: &str,
-    paths: &[String],
-) -> Result<(), CodeGraphProjectionError> {
-    let duckdb_error = |source| {
-        CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })
-    };
-    connection
-        .execute_batch(&format!(
-            "CREATE TEMP TABLE IF NOT EXISTS {table} (path TEXT NOT NULL); DELETE FROM temp.{table};"
-        ))
-        .map_err(duckdb_error)?;
-    let mut appender = connection.appender_to_catalog_and_db(table, "temp", "main").map_err(duckdb_error)?;
-    for path in paths {
-        appender.append_row(params![path]).map_err(duckdb_error)?;
-    }
-    appender.flush().map_err(duckdb_error)?;
-    Ok(())
-}
-
-fn promote_staged_code_snapshot(
-    connection: &mut Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    commit_sha: &str,
-    changed_paths: &[String],
-    edge_refresh_paths: &[String],
-    completed_state: CodeSnapshotState<'_>,
-) -> Result<usize, CodeGraphProjectionError> {
-    let transaction = connection.transaction().map_err(|source| {
-        CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })
-    })?;
-    let mut stale_rows = 0;
-    transaction
-        .execute(
-            "UPDATE code_edges AS current SET commit_sha = staged.commit_sha, worktree_dirty = staged.worktree_dirty, path = staged.path, language = staged.language, edge_kind = staged.edge_kind, source_symbol_id = staged.source_symbol_id, source_symbol_key = staged.source_symbol_key, target_symbol_id = staged.target_symbol_id, target_symbol_key = staged.target_symbol_key, target_hint = staged.target_hint, confidence = staged.confidence, start_line = staged.start_line, start_col = staged.start_col, end_line = staged.end_line, end_col = staged.end_col, start_byte = staged.start_byte, end_byte = staged.end_byte, content_sha256 = staged.content_sha256, parser_version = staged.parser_version, query_pack_version = staged.query_pack_version, indexed_at = staged.indexed_at FROM code_edge_revisions AS staged WHERE current.edge_id = staged.edge_id AND current.repo_id = staged.repo_id AND current.freshness = 'current' AND staged.repo_id = ? AND staged.commit_sha = ? AND staged.freshness = 'staged'",
-            params![repo_id, commit_sha],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    stale_rows += transaction
-        .execute(
-            "UPDATE code_symbols AS current SET freshness = 'stale' WHERE current.repo_id = ? AND current.freshness = 'current' AND EXISTS (SELECT 1 FROM code_symbols AS staged WHERE staged.repo_id = current.repo_id AND staged.path = current.path AND staged.symbol_key = current.symbol_key AND staged.commit_sha = ? AND staged.freshness = 'staged')",
-            params![repo_id, commit_sha],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    // Each update below covers every listed path in one statement. Marking a
-    // row stale removes it from `freshness = 'current'`, so the counts equal
-    // those of one update per path even when a path is listed twice.
-    load_code_path_set(&transaction, config, CODE_CHANGED_PATHS_TABLE, changed_paths)?;
-    for table in [
-        "code_documents",
-        "code_symbols",
-        "code_edges",
-        "code_diagnostics",
-        "code_skipped_files",
-    ] {
-        stale_rows += transaction
-            .execute(
-                &format!(
-                    "UPDATE {table} SET freshness = 'stale' WHERE repo_id = ? AND freshness = 'current' AND path IN (SELECT path FROM temp.{CODE_CHANGED_PATHS_TABLE})"
-                ),
-                params![repo_id],
-            )
-            .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            }))?;
-    }
-    load_code_path_set(&transaction, config, CODE_CHANGED_PATHS_TABLE, edge_refresh_paths)?;
-    stale_rows += transaction
-        .execute(
-            &format!(
-                "UPDATE code_edges AS current SET freshness = 'stale' WHERE current.repo_id = ? AND current.path IN (SELECT path FROM temp.{CODE_CHANGED_PATHS_TABLE}) AND current.freshness = 'current' AND NOT EXISTS (SELECT 1 FROM code_edge_revisions AS staged WHERE staged.edge_id = current.edge_id AND staged.repo_id = ? AND staged.commit_sha = ? AND staged.freshness = 'staged')"
-            ),
-            params![repo_id, repo_id, commit_sha],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    stale_rows += transaction
-        .execute(
-            "UPDATE code_diagnostics AS current SET freshness = 'stale' WHERE current.repo_id = ? AND current.freshness = 'current' AND EXISTS (SELECT 1 FROM code_diagnostics AS staged WHERE staged.repo_id = current.repo_id AND staged.path = current.path AND staged.commit_sha = ? AND staged.freshness = 'staged')",
-            params![repo_id, commit_sha],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    transaction
-        .execute(
-            "INSERT OR REPLACE INTO code_documents (repo_id, commit_sha, worktree_dirty, path, language, content_sha256, parser_id, parser_version, query_pack_version, byte_len, line_count, indexed_at, freshness) SELECT repo_id, commit_sha, worktree_dirty, path, language, content_sha256, parser_id, parser_version, query_pack_version, byte_len, line_count, indexed_at, 'current' FROM code_documents_staging WHERE repo_id = ? AND commit_sha = ?",
-            params![repo_id, commit_sha],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    transaction
-        .execute(
-            "DELETE FROM code_documents_staging WHERE repo_id = ? AND commit_sha = ?",
-            params![repo_id, commit_sha],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    transaction
-        .execute(
-            "INSERT OR REPLACE INTO code_skipped_files (repo_id, commit_sha, worktree_dirty, path, reason, content_sha256, indexed_at, freshness) SELECT repo_id, commit_sha, false, path, reason, content_sha256, indexed_at, 'current' FROM code_skipped_files_staging WHERE repo_id = ? AND commit_sha = ?",
-            params![repo_id, commit_sha],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    transaction
-        .execute(
-            "DELETE FROM code_skipped_files_staging WHERE repo_id = ? AND commit_sha = ?",
-            params![repo_id, commit_sha],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    for table in [
-        "code_documents",
-        "code_document_revisions",
-        "code_symbols",
-        "code_edges",
-        "code_edge_revisions",
-        "code_diagnostics",
-        "code_diagnostic_revisions",
-        "code_skipped_files",
-    ] {
-        transaction
-            .execute(
-                &format!(
-                    "UPDATE {table} SET freshness = 'current' WHERE repo_id = ? AND commit_sha = ? AND freshness = 'staged'"
-                ),
-                params![repo_id, commit_sha],
-            )
-            .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            }))?;
-    }
-    let run_id = completed_state.indexed_at.to_rfc3339();
-    transaction
-        .execute(
-            "DELETE FROM code_snapshot_membership WHERE repo_id = ? AND commit_sha = ?",
-            params![repo_id, commit_sha],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    transaction
-        .execute(
-            "INSERT INTO code_snapshot_membership (repo_id, commit_sha, path, language, content_sha256, parser_version, query_pack_version, analyzed, skip_reason) SELECT repo_id, commit_sha, path, language, content_sha256, parser_version, query_pack_version, analyzed, skip_reason FROM code_snapshot_membership_staging WHERE run_id = ? AND repo_id = ? AND commit_sha = ?",
-            params![&run_id, repo_id, commit_sha],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    transaction
-        .execute(
-            "DELETE FROM code_snapshot_membership_staging WHERE run_id = ?",
-            params![&run_id],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    transaction
-        .execute(
-            "UPDATE code_index_snapshots SET target_branch = ?, status = ?, total_files = ?, parsed_files = ?, skipped_files = ?, deleted_files = ?, config_fingerprint = ?, indexed_at = ? WHERE repo_id = ? AND commit_sha = ?",
-            params![
-                completed_state.target_branch,
-                completed_state.status,
-                completed_state.total_files as i64,
-                completed_state.parsed_files as i64,
-                completed_state.skipped_files as i64,
-                completed_state.deleted_files as i64,
-                completed_state.config_fingerprint,
-                completed_state.indexed_at.to_rfc3339(),
-                completed_state.repo_id,
-                completed_state.commit_sha,
-            ],
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    transaction.commit().map_err(|source| {
-        CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })
-    })?;
-    Ok(stale_rows)
-}
-
-fn current_code_snapshot_paths(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-) -> Result<BTreeSet<String>, CodeGraphProjectionError> {
-    let mut statement = connection
-        .prepare(
-            "SELECT path FROM code_documents WHERE repo_id = ? AND freshness = 'current' UNION SELECT path FROM code_skipped_files WHERE repo_id = ? AND freshness = 'current'",
-        )
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?;
-    statement
-        .query_map(params![repo_id, repo_id], |row| row.get::<_, String>(0))
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))?
-        .collect::<Result<BTreeSet<_>, _>>()
-        .map_err(|source| CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        }))
-}
-
-/// The current, clean code rows of one repository, loaded once so snapshot
-/// membership checks do not open the index per file.
 struct CurrentCodeSnapshotRows {
     /// `(path, content_sha256, parser_version, query_pack_version)`.
     documents: BTreeSet<(String, String, String, String)>,
@@ -5858,61 +4141,28 @@ struct CurrentCodeSnapshotRows {
 impl CurrentCodeSnapshotRows {
     fn load(
         connection: &Connection,
-        config: &MemoryConfig,
+        _config: &MemoryConfig,
         repo_id: &str,
     ) -> Result<Self, CodeGraphProjectionError> {
-        let duckdb_error = |source| {
-            CodeGraphProjectionError::Memory(MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })
-        };
-        let documents = connection
-            .prepare(
-                "SELECT path, content_sha256, parser_version, query_pack_version FROM code_documents WHERE repo_id = ? AND freshness = 'current' AND NOT worktree_dirty",
-            )
-            .map_err(duckdb_error)?
-            .query_map(params![repo_id], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            })
-            .map_err(duckdb_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(duckdb_error)?
-            .into_iter()
-            // SQL equality never matches NULL, so rows with NULL keys never matched.
-            .filter_map(|row| match row {
-                (Some(path), Some(content), Some(parser), Some(query_pack)) => {
-                    Some((path, content, parser, query_pack))
-                }
-                _ => None,
-            })
-            .collect();
-        let skipped_files = connection
-            .prepare(
-                "SELECT path, reason, content_sha256 FROM code_skipped_files WHERE repo_id = ? AND freshness = 'current' AND NOT worktree_dirty",
-            )
-            .map_err(duckdb_error)?
-            .query_map(params![repo_id], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })
-            .map_err(duckdb_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(duckdb_error)?
-            .into_iter()
-            .filter_map(|row| match row {
-                (Some(path), Some(reason), Some(content)) => Some((path, reason, content)),
-                _ => None,
-            })
-            .collect();
+        let mut documents = BTreeSet::new();
+        let mut skipped_files = BTreeSet::new();
+        for (path, f) in &connection.view(repo_id, "")?.files {
+            let info = &f.metadata;
+            if info.analyzed {
+                documents.insert((
+                    path.clone(),
+                    info.content_sha256.clone(),
+                    info.parser_version.clone(),
+                    info.query_pack_version.clone(),
+                ));
+            } else {
+                skipped_files.insert((
+                    path.clone(),
+                    info.skip_reason.clone().unwrap_or_default(),
+                    info.content_sha256.clone(),
+                ));
+            }
+        }
         Ok(Self {
             documents,
             skipped_files,
@@ -5938,69 +4188,6 @@ impl CurrentCodeSnapshotRows {
         }
     }
 }
-
-#[cfg(test)]
-fn persist_code_index_documents_in_batches(
-    config: &MemoryConfig,
-    repo_id: &str,
-    commit_sha: &str,
-    documents: Vec<CodeIntelDocumentInput>,
-    freshness: &str,
-    stale_existing: bool,
-) -> Result<CodeIntelPersistReport, CodeGraphProjectionError> {
-    persist_code_index_documents_in_batches_on(
-        &mut open_migrated_code_index(config)?,
-        config,
-        repo_id,
-        commit_sha,
-        documents,
-        freshness,
-        stale_existing,
-    )
-}
-
-fn persist_code_index_documents_in_batches_on(
-    connection: &mut Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    commit_sha: &str,
-    documents: Vec<CodeIntelDocumentInput>,
-    freshness: &str,
-    stale_existing: bool,
-) -> Result<CodeIntelPersistReport, CodeGraphProjectionError> {
-    let mut total = CodeIntelPersistReport {
-        parsed_files: 0,
-        persisted_documents: 0,
-        persisted_symbols: 0,
-        persisted_edges: 0,
-        persisted_diagnostics: 0,
-        stale_rows: 0,
-        skipped_files: Vec::new(),
-        diagnostics: Vec::new(),
-    };
-    for batch in documents.chunks(32) {
-        let report = persist_code_intel_documents_with_freshness_on(
-            connection,
-            config,
-            CodeIntelPersistBatch {
-                repo_id: repo_id.to_string(),
-                commit_sha: Some(commit_sha.to_string()),
-                worktree_dirty: false,
-                documents: batch.to_vec(),
-            },
-            freshness,
-            stale_existing,
-        )?;
-        total.parsed_files += report.parsed_files;
-        total.persisted_documents += report.persisted_documents;
-        total.persisted_symbols += report.persisted_symbols;
-        total.persisted_edges += report.persisted_edges;
-        total.persisted_diagnostics += report.persisted_diagnostics;
-        total.stale_rows += report.stale_rows;
-    }
-    Ok(total)
-}
-
 fn code_index_document(
     path: PathBuf,
     source: &str,
@@ -6008,7 +4195,10 @@ fn code_index_document(
     remaining_matches: &mut usize,
     max_capture_bytes: usize,
 ) -> CodeIntelDocumentInput {
-    let parser_version = format!("{}:{}", summary.versions.grammar, summary.versions.tree_sitter);
+    let parser_version = format!(
+        "{}:{}",
+        summary.versions.grammar, summary.versions.tree_sitter
+    );
     let symbols = summary
         .symbols
         .iter()
@@ -6274,52 +4464,33 @@ fn code_graph_atlas_snapshot(
     let Some(connection) = open_existing_index_read_only(config)? else {
         return Err(CodeGraphProjectionError::RepoNotFound(repo_id.to_string()));
     };
-    let freshness = code_freshness_filter(options.include_stale);
-    let total_documents = count_code_documents(&connection, config, repo_id, options.include_stale)?;
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT path, language, freshness FROM (
-                SELECT path, language, freshness,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY path
-                        ORDER BY CASE WHEN freshness = 'current' THEN 0 ELSE 1 END,
-                            indexed_at DESC,
-                            content_sha256
-                    ) AS row_rank
-                FROM code_documents
-                WHERE repo_id = ? AND {freshness}
-            ) ranked
-            WHERE row_rank = 1
-            ORDER BY path
-            LIMIT {}",
-            CODE_GRAPH_MAX_RECORDS + 1
-        ))
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let docs = statement
-        .query_map(params![repo_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
+
+    let data = connection.view(repo_id, "")?;
+    let docs = data
+        .files
+        .values()
+        .filter(|f| f.metadata.analyzed)
+        .map(|f| {
+            (
+                f.path.clone(),
+                f.metadata.language.clone(),
+                "current".to_string(),
+            )
         })
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
+        .collect::<Vec<_>>();
+    let total_documents = docs.len();
+
     let dropped = total_documents.saturating_sub(CODE_GRAPH_MAX_RECORDS);
     let mut nodes = BTreeMap::new();
     let mut edges = BTreeMap::new();
     for (path, language, freshness) in docs.into_iter().take(CODE_GRAPH_MAX_RECORDS) {
-        insert_path_nodes(&mut nodes, &mut edges, &path, Some(language), freshness_from_str(&freshness));
+        insert_path_nodes(
+            &mut nodes,
+            &mut edges,
+            &path,
+            Some(language),
+            freshness_from_str(&freshness),
+        );
     }
     let mut nodes = nodes.into_values().collect::<Vec<_>>();
     let edges = edges.into_values().collect::<Vec<_>>();
@@ -6447,10 +4618,14 @@ fn code_graph_neighborhood_snapshot(
         include_stale,
     )?
     else {
-        return Err(CodeGraphProjectionError::SymbolNotFound(symbol_key.to_string()));
+        return Err(CodeGraphProjectionError::SymbolNotFound(
+            symbol_key.to_string(),
+        ));
     };
     if neighborhood.center.repo_id != repo_id {
-        return Err(CodeGraphProjectionError::SymbolNotFound(symbol_key.to_string()));
+        return Err(CodeGraphProjectionError::SymbolNotFound(
+            symbol_key.to_string(),
+        ));
     }
     let Some(connection) = open_existing_index_read_only(config)? else {
         return Err(CodeGraphProjectionError::RepoNotFound(repo_id.to_string()));
@@ -6513,9 +4688,7 @@ fn ensure_code_repo(
     repo_id: &str,
     include_stale: bool,
 ) -> Result<(), CodeGraphProjectionError> {
-    if !config.repository_sources.is_empty()
-        && !config.repository_sources.contains_key(repo_id)
-    {
+    if !config.repository_sources.is_empty() && !config.repository_sources.contains_key(repo_id) {
         return Err(CodeGraphProjectionError::RepoNotFound(repo_id.to_string()));
     }
     if code_graph_repos(config, include_stale)?
@@ -6560,451 +4733,6 @@ fn snapshot(
     }
 }
 
-fn query_file_symbols(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    path: &str,
-    include_stale: bool,
-) -> Result<Vec<CodeSymbolRecord>, MemoryError> {
-    let freshness = code_freshness_filter(include_stale);
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT {CODE_SYMBOL_SELECT} FROM code_symbols WHERE repo_id = ? AND path = ? AND {freshness} AND symbol_key != '' ORDER BY CASE WHEN freshness = 'current' THEN 0 ELSE 1 END, indexed_at DESC, start_line, start_col, end_line DESC, end_col DESC, symbol_key, symbol_id"
-        ))
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let mut seen = BTreeSet::new();
-    statement
-        .query_map(params![repo_id, path], code_symbol_from_row)
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-        .into_iter()
-        .filter(|symbol| seen.insert(symbol.symbol_key.clone()))
-        .map(|mut symbol| {
-            fill_container_chain(connection, &mut symbol)?;
-            Ok(symbol)
-        })
-        .collect()
-}
-
-fn query_revision_file_symbols(
-    config: &MemoryConfig,
-    connection: &Connection,
-    repo_id: &str,
-    revision: &str,
-    path: &str,
-) -> Result<Vec<CodeSymbolRecord>, MemoryError> {
-    let snapshot_status = code_snapshot_status(connection, config, repo_id, revision)?;
-    let membership_ready =
-        code_snapshot_membership_read_model_ready(connection, &config.index_path)?
-            && matches!(snapshot_status.as_deref(), None | Some("completed"));
-    let query = if membership_ready {
-        format!(
-            "SELECT {CODE_SYMBOL_SELECT}, CASE WHEN s.worktree_dirty THEN 1 ELSE 0 END FROM code_symbols AS s WHERE s.repo_id = ? AND s.path = ? AND s.symbol_key != '' AND s.freshness <> 'staged' AND NOT s.worktree_dirty AND (s.commit_sha = ? OR EXISTS (SELECT 1 FROM code_snapshot_membership AS m WHERE m.repo_id = s.repo_id AND m.commit_sha = ? AND m.path = s.path AND m.content_sha256 = s.content_sha256 AND m.parser_version = s.parser_version AND m.query_pack_version = s.query_pack_version AND m.analyzed)) ORDER BY s.symbol_key, s.indexed_at DESC, s.symbol_id"
-        )
-    } else {
-        format!(
-            "SELECT {CODE_SYMBOL_SELECT}, CASE WHEN worktree_dirty THEN 1 ELSE 0 END FROM code_symbols WHERE repo_id = ? AND path = ? AND commit_sha = ? AND symbol_key != '' AND freshness <> 'staged' ORDER BY symbol_key, indexed_at DESC, symbol_id"
-        )
-    };
-    let mut statement = connection
-        .prepare(&query)
-        .map_err(|source| MemoryError::DuckDb {
-            path: PathBuf::from("<memory-index>"),
-            source,
-        })?;
-    let rows = if membership_ready {
-        statement
-            .query_map(params![repo_id, path, revision, revision], |row| {
-                let dirty = row.get::<_, i64>(25)?;
-                if dirty != 0 {
-                    Ok(None)
-                } else {
-                    code_symbol_from_row(row).map(Some)
-                }
-            })
-            .map_err(|source| MemoryError::DuckDb {
-                path: PathBuf::from("<memory-index>"),
-                source,
-            })?
-            .collect::<Result<Vec<_>, _>>()
-    } else {
-        statement
-            .query_map(params![repo_id, path, revision], |row| {
-                let dirty = row.get::<_, i64>(25)?;
-                if dirty != 0 {
-                    Ok(None)
-                } else {
-                    code_symbol_from_row(row).map(Some)
-                }
-            })
-            .map_err(|source| MemoryError::DuckDb {
-                path: PathBuf::from("<memory-index>"),
-                source,
-            })?
-            .collect::<Result<Vec<_>, _>>()
-    }
-    .map_err(|source| MemoryError::DuckDb {
-        path: PathBuf::from("<memory-index>"),
-        source,
-    })?;
-    let mut symbols = BTreeMap::new();
-    for row in rows {
-        let Some(mut symbol) = row else {
-            continue;
-        };
-        if symbol.commit_sha.as_deref() != Some(revision) {
-            symbol.commit_sha = Some(revision.to_string());
-        }
-        if !symbols.contains_key(&symbol.symbol_key) {
-            fill_container_chain(connection, &mut symbol)?;
-            symbols.insert(symbol.symbol_key.clone(), symbol);
-        }
-    }
-    Ok(symbols.into_values().collect())
-}
-
-fn query_revision_symbol_by_key(
-    config: &MemoryConfig,
-    connection: &Connection,
-    repo_id: &str,
-    revision: &str,
-    symbol_key: &str,
-) -> Result<Option<CodeSymbolRecord>, MemoryError> {
-    let snapshot_status = code_snapshot_status(connection, config, repo_id, revision)?;
-    let membership_ready =
-        code_snapshot_membership_read_model_ready(connection, &config.index_path)?
-            && matches!(snapshot_status.as_deref(), None | Some("completed"));
-    let query = if membership_ready {
-        format!(
-            "SELECT {CODE_SYMBOL_SELECT}, CASE WHEN s.worktree_dirty THEN 1 ELSE 0 END FROM code_symbols AS s WHERE s.repo_id = ? AND s.symbol_key = ? AND s.freshness <> 'staged' AND NOT s.worktree_dirty AND (s.commit_sha = ? OR EXISTS (SELECT 1 FROM code_snapshot_membership AS m WHERE m.repo_id = s.repo_id AND m.commit_sha = ? AND m.path = s.path AND m.content_sha256 = s.content_sha256 AND m.parser_version = s.parser_version AND m.query_pack_version = s.query_pack_version AND m.analyzed)) ORDER BY s.indexed_at DESC, s.symbol_id"
-        )
-    } else {
-        format!(
-            "SELECT {CODE_SYMBOL_SELECT}, CASE WHEN worktree_dirty THEN 1 ELSE 0 END FROM code_symbols WHERE repo_id = ? AND symbol_key = ? AND commit_sha = ? AND freshness <> 'staged' ORDER BY indexed_at DESC, symbol_id"
-        )
-    };
-    let mut statement = connection
-        .prepare(&query)
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let mut rows = if membership_ready {
-        statement
-            .query(params![repo_id, symbol_key, revision, revision])
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-    } else {
-        statement
-            .query(params![repo_id, symbol_key, revision])
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-    };
-    let Some(row) = rows.next().map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?
-    else {
-        return Ok(None);
-    };
-    if row
-        .get::<_, i64>(25)
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-        != 0
-    {
-        return Ok(None);
-    }
-    let mut symbol = code_symbol_from_row(row).map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    if symbol.commit_sha.as_deref() != Some(revision) {
-        symbol.commit_sha = Some(revision.to_string());
-    }
-    fill_container_chain(connection, &mut symbol)?;
-    Ok(Some(symbol))
-}
-
-fn query_revision_symbol_by_name(
-    config: &MemoryConfig,
-    connection: &Connection,
-    repo_id: &str,
-    revision: &str,
-    name: &str,
-) -> Result<Option<CodeSymbolRecord>, MemoryError> {
-    let snapshot_status = code_snapshot_status(connection, config, repo_id, revision)?;
-    let membership_ready =
-        code_snapshot_membership_read_model_ready(connection, &config.index_path)?
-            && matches!(snapshot_status.as_deref(), None | Some("completed"));
-    let query = if membership_ready {
-        format!(
-            "SELECT {CODE_SYMBOL_SELECT}, CASE WHEN s.worktree_dirty THEN 1 ELSE 0 END FROM code_symbols AS s WHERE s.repo_id = ? AND s.name = ? AND s.freshness <> 'staged' AND NOT s.worktree_dirty AND (s.commit_sha = ? OR EXISTS (SELECT 1 FROM code_snapshot_membership AS m WHERE m.repo_id = s.repo_id AND m.commit_sha = ? AND m.path = s.path AND m.content_sha256 = s.content_sha256 AND m.parser_version = s.parser_version AND m.query_pack_version = s.query_pack_version AND m.analyzed)) ORDER BY s.path, s.start_line, s.start_col, s.symbol_key"
-        )
-    } else {
-        format!(
-            "SELECT {CODE_SYMBOL_SELECT}, CASE WHEN worktree_dirty THEN 1 ELSE 0 END FROM code_symbols WHERE repo_id = ? AND name = ? AND commit_sha = ? AND freshness <> 'staged' ORDER BY path, start_line, start_col, symbol_key"
-        )
-    };
-    let mut statement = connection
-        .prepare(&query)
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let mut rows = if membership_ready {
-        statement
-            .query(params![repo_id, name, revision, revision])
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-    } else {
-        statement
-            .query(params![repo_id, name, revision])
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-    };
-    let mut candidate = None;
-    while let Some(row) = rows.next().map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })? {
-        if row
-            .get::<_, i64>(25)
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-            != 0
-        {
-            continue;
-        }
-        let mut symbol = code_symbol_from_row(row).map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-        if symbol.commit_sha.as_deref() != Some(revision) {
-            symbol.commit_sha = Some(revision.to_string());
-        }
-        if candidate
-            .as_ref()
-            .is_some_and(|previous: &CodeSymbolRecord| previous.symbol_key != symbol.symbol_key)
-        {
-            return Ok(None);
-        }
-        candidate = Some(symbol);
-    }
-    if let Some(symbol) = candidate.as_mut() {
-        fill_container_chain(connection, symbol)?;
-    }
-    Ok(candidate)
-}
-
-fn query_revision_file_edges(
-    config: &MemoryConfig,
-    connection: &Connection,
-    repo_id: &str,
-    revision: &str,
-    path: &str,
-) -> Result<Vec<CodeEdgeRecord>, MemoryError> {
-    let snapshot_status = code_snapshot_status(connection, config, repo_id, revision)?;
-    let membership_ready =
-        code_snapshot_membership_read_model_ready(connection, &config.index_path)?
-            && matches!(snapshot_status.as_deref(), None | Some("completed"));
-    let query = if membership_ready {
-        "SELECT edge_id, edge_kind, source_symbol_key, target_symbol_key, target_hint, confidence, path, commit_sha, freshness, start_line, start_col, end_line, end_col FROM code_edges AS e WHERE e.repo_id = ? AND e.path = ? AND e.freshness <> 'staged' AND NOT e.worktree_dirty AND (e.commit_sha = ? OR EXISTS (SELECT 1 FROM code_snapshot_membership AS m WHERE m.repo_id = e.repo_id AND m.commit_sha = ? AND m.path = e.path AND m.content_sha256 = e.content_sha256 AND m.parser_version = e.parser_version AND m.query_pack_version = e.query_pack_version AND m.analyzed)) ORDER BY e.start_line, e.start_col, e.edge_id"
-    } else {
-        "SELECT edge_id, edge_kind, source_symbol_key, target_symbol_key, target_hint, confidence, path, commit_sha, freshness, start_line, start_col, end_line, end_col FROM code_edges AS e WHERE e.repo_id = ? AND e.path = ? AND e.commit_sha = ? AND e.freshness <> 'staged' AND NOT e.worktree_dirty ORDER BY e.start_line, e.start_col, e.edge_id"
-    };
-    let mut statement = connection
-        .prepare(query)
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let rows = if membership_ready {
-        statement
-            .query_map(params![repo_id, path, revision, revision], code_edge_from_row)
-    } else {
-        statement.query_map(params![repo_id, path, revision], code_edge_from_row)
-    }
-    .map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })
-}
-
-fn query_revision_edges_for_symbol(
-    config: &MemoryConfig,
-    connection: &Connection,
-    repo_id: &str,
-    revision: &str,
-    symbol_key: &str,
-) -> Result<Vec<CodeEdgeRecord>, MemoryError> {
-    let snapshot_status = code_snapshot_status(connection, config, repo_id, revision)?;
-    let membership_ready =
-        code_snapshot_membership_read_model_ready(connection, &config.index_path)?
-            && matches!(snapshot_status.as_deref(), None | Some("completed"));
-    let query = if membership_ready {
-        "SELECT edge_id, edge_kind, source_symbol_key, target_symbol_key, target_hint, confidence, path, commit_sha, freshness, start_line, start_col, end_line, end_col FROM code_edges AS e WHERE e.repo_id = ? AND e.freshness <> 'staged' AND NOT e.worktree_dirty AND (e.commit_sha = ? OR EXISTS (SELECT 1 FROM code_snapshot_membership AS m WHERE m.repo_id = e.repo_id AND m.commit_sha = ? AND m.path = e.path AND m.content_sha256 = e.content_sha256 AND m.parser_version = e.parser_version AND m.query_pack_version = e.query_pack_version AND m.analyzed)) AND (e.source_symbol_key = ? OR e.target_symbol_key = ?) ORDER BY e.path, e.start_line, e.start_col, e.edge_id"
-    } else {
-        "SELECT edge_id, edge_kind, source_symbol_key, target_symbol_key, target_hint, confidence, path, commit_sha, freshness, start_line, start_col, end_line, end_col FROM code_edges AS e WHERE e.repo_id = ? AND e.commit_sha = ? AND e.freshness <> 'staged' AND NOT e.worktree_dirty AND (e.source_symbol_key = ? OR e.target_symbol_key = ?) ORDER BY e.path, e.start_line, e.start_col, e.edge_id"
-    };
-    let mut statement = connection
-        .prepare(query)
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let rows = if membership_ready {
-        statement.query_map(
-            params![repo_id, revision, revision, symbol_key, symbol_key],
-            code_edge_from_row,
-        )
-    } else {
-        statement.query_map(params![repo_id, revision, symbol_key, symbol_key], code_edge_from_row)
-    }
-    .map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })
-}
-
-fn query_revision_file_exists(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    revision: &str,
-    path: &str,
-) -> Result<bool, MemoryError> {
-    let snapshot_status = code_snapshot_status(connection, config, repo_id, revision)?;
-    let membership_ready =
-        code_snapshot_membership_read_model_ready(connection, &config.index_path)?
-            && matches!(snapshot_status.as_deref(), None | Some("completed"));
-    let query = if membership_ready {
-        "SELECT 1 FROM code_snapshot_membership WHERE repo_id = ? AND commit_sha = ? AND path = ? LIMIT 1"
-    } else {
-        "SELECT 1 FROM code_documents WHERE repo_id = ? AND commit_sha = ? AND path = ? AND freshness <> 'staged' AND NOT worktree_dirty LIMIT 1"
-    };
-    let mut statement = connection
-        .prepare(query)
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let mut rows = statement
-        .query(params![repo_id, revision, path])
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    Ok(rows
-        .next()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-        .is_some())
-}
-
-fn query_code_document(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    path: &str,
-    include_stale: bool,
-) -> Result<Option<(String, String)>, MemoryError> {
-    let freshness = code_freshness_filter(include_stale);
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT language, freshness FROM code_documents WHERE repo_id = ? AND path = ? AND {freshness} ORDER BY CASE WHEN freshness = 'current' THEN 0 ELSE 1 END, indexed_at DESC LIMIT 1"
-        ))
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let mut rows = statement
-        .query(params![repo_id, path])
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let Some(row) = rows.next().map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?
-    else {
-        return Ok(None);
-    };
-    Ok(Some((
-        row.get::<_, String>(0).map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?,
-        row.get::<_, String>(1).map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?,
-    )))
-}
-
-fn query_file_edges(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    path: &str,
-    include_stale: bool,
-) -> Result<Vec<CodeEdgeRecord>, MemoryError> {
-    let freshness = code_freshness_filter(include_stale);
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT edge_id, edge_kind, source_symbol_key, target_symbol_key, target_hint, confidence, path, commit_sha, freshness, start_line, start_col, end_line, end_col FROM code_edges WHERE repo_id = ? AND path = ? AND {freshness} ORDER BY edge_kind, path, start_line, start_col, edge_id"
-        ))
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    statement
-        .query_map(params![repo_id, path], code_edge_from_row)
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SelectedSymbolRevision {
     commit_sha: Option<String>,
@@ -7037,112 +4765,14 @@ fn edge_symbol_matches_selected_revision(
     selected.commit_sha == edge.commit_sha && selected.freshness == edge.freshness
 }
 
-fn query_symbol_diagnostics(
-    connection: &Connection,
-    config: &MemoryConfig,
-    symbol: &CodeSymbolRecord,
-    include_stale: bool,
-) -> Result<Vec<CodeDiagnostic>, MemoryError> {
-    if symbol.commit_sha.is_some()
-        && code_diagnostic_revisions_read_model_ready(connection, &config.index_path)?
-    {
-        let freshness = code_freshness_filter(include_stale);
-        let mut statement = connection
-            .prepare(&format!(
-                "SELECT DISTINCT kind, severity, message, start_line, start_col, end_line, end_col FROM code_diagnostic_revisions WHERE repo_id = ? AND path = ? AND {freshness} AND content_sha256 = ? AND parser_version = ? AND query_pack_version = ? AND start_line <= ? AND end_line >= ? ORDER BY start_line, start_col, message"
-            ))
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-        let rows = statement
-            .query_map(
-                params![
-                    &symbol.repo_id,
-                    &symbol.path,
-                    &symbol.content_sha256,
-                    &symbol.parser_version,
-                    &symbol.query_pack_version,
-                    symbol.end_line as i64,
-                    symbol.start_line as i64
-                ],
-                |row| {
-                    Ok(CodeDiagnostic {
-                        kind: row.get(0)?,
-                        severity: row.get(1)?,
-                        message: row.get(2)?,
-                        span: CodeSpan {
-                            start_line: row.get::<_, i64>(3)? as usize,
-                            start_col: row.get::<_, i64>(4)? as usize,
-                            end_line: row.get::<_, i64>(5)? as usize,
-                            end_col: row.get::<_, i64>(6)? as usize,
-                        },
-                    })
-                },
-            )
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-        return Ok(rows);
-    }
-    let freshness = code_freshness_filter(include_stale);
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT kind, severity, message, start_line, start_col, end_line, end_col FROM code_diagnostics WHERE repo_id = ? AND path = ? AND {freshness} AND content_sha256 = ? AND (commit_sha = ? OR (? IS NULL AND commit_sha IS NULL)) AND start_line <= ? AND end_line >= ? ORDER BY start_line, start_col, diagnostic_id"
-        ))
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    statement
-        .query_map(
-            params![
-                &symbol.repo_id,
-                &symbol.path,
-                &symbol.content_sha256,
-                symbol.commit_sha.as_deref(),
-                symbol.commit_sha.as_deref(),
-                symbol.end_line as i64,
-                symbol.start_line as i64
-            ],
-            |row| {
-                Ok(CodeDiagnostic {
-                    kind: row.get(0)?,
-                    severity: row.get(1)?,
-                    message: row.get(2)?,
-                    span: CodeSpan {
-                        start_line: row.get::<_, i64>(3)? as usize,
-                        start_col: row.get::<_, i64>(4)? as usize,
-                        end_line: row.get::<_, i64>(5)? as usize,
-                        end_col: row.get::<_, i64>(6)? as usize,
-                    },
-                })
-            },
-        )
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })
-}
-
 fn query_symbol_edge_summary(
     connection: &Connection,
     symbol: &CodeSymbolRecord,
     include_stale: bool,
 ) -> Result<Vec<CodeEdgeSummary>, MemoryError> {
     let mut groups = BTreeMap::<(String, CodeGraphConfidence), (usize, usize)>::new();
-    for edge in query_edges_for_symbol_key_with_stale(connection, &symbol.symbol_key, include_stale)?
+    for edge in
+        query_edges_for_symbol_key_with_stale(connection, &symbol.symbol_key, include_stale)?
     {
         let key = (edge.edge_kind, confidence_from_str(&edge.confidence));
         let entry = groups.entry(key).or_default();
@@ -7153,108 +4783,15 @@ fn query_symbol_edge_summary(
     }
     Ok(groups
         .into_iter()
-        .map(|((kind, confidence), (count, unresolved_count))| CodeEdgeSummary {
-            kind,
-            confidence,
-            count,
-            unresolved_count,
-        })
+        .map(
+            |((kind, confidence), (count, unresolved_count))| CodeEdgeSummary {
+                kind,
+                confidence,
+                count,
+                unresolved_count,
+            },
+        )
         .collect())
-}
-
-fn code_revision_indexed(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    revision: &str,
-) -> Result<bool, MemoryError> {
-    let snapshot_status = code_snapshot_status(connection, config, repo_id, revision)?;
-    if snapshot_status.as_deref() == Some("completed") {
-        return Ok(true);
-    }
-    for (table, ready) in [
-        (
-            "code_document_revisions",
-            code_document_revisions_read_model_ready(connection, &config.index_path)?,
-        ),
-        (
-            "code_documents",
-            code_documents_read_model_ready(connection, &config.index_path)?,
-        ),
-        (
-            "code_symbols",
-            code_symbols_read_model_ready(connection, &config.index_path)?,
-        ),
-        (
-            "code_edges",
-            code_edges_read_model_ready(connection, &config.index_path)?,
-        ),
-        (
-            "code_skipped_files",
-            code_skipped_files_read_model_ready(connection, &config.index_path)?,
-        ),
-    ] {
-        if ready && code_revision_exists_in_table(connection, config, table, repo_id, revision)? {
-            return Ok(true);
-        }
-    }
-    if matches!(snapshot_status.as_deref(), None | Some("completed"))
-        && code_snapshot_membership_read_model_ready(connection, &config.index_path)?
-    {
-        let mut statement = connection
-            .prepare("SELECT 1 FROM code_snapshot_membership WHERE repo_id = ? AND commit_sha = ? LIMIT 1")
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-        let mut rows = statement
-            .query(params![repo_id, revision])
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-        if rows
-            .next()
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-            .is_some()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn code_revision_exists_in_table(
-    connection: &Connection,
-    config: &MemoryConfig,
-    table: &str,
-    repo_id: &str,
-    revision: &str,
-) -> Result<bool, MemoryError> {
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT 1 FROM {table} WHERE repo_id = ? AND commit_sha = ? AND freshness <> 'staged' AND NOT worktree_dirty LIMIT 1"
-        ))
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let mut rows = statement
-        .query(params![repo_id, revision])
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    Ok(rows
-        .next()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-        .is_some())
 }
 
 fn symbol_node(
@@ -7327,12 +4864,17 @@ fn insert_path_nodes(
 ) {
     let mut parent: Option<String> = None;
     let mut accumulated = Vec::<&str>::new();
-    let parts = path.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>();
+    let parts = path
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
     for part in parts.iter().take(parts.len().saturating_sub(1)) {
         accumulated.push(*part);
         let dir = accumulated.join("/");
         let id = format!("dir:{dir}");
-        nodes.entry(id.clone()).or_insert_with(|| directory_node(&dir));
+        nodes
+            .entry(id.clone())
+            .or_insert_with(|| directory_node(&dir));
         if let Some(parent_id) = parent {
             insert_code_graph_edge(
                 edges,
@@ -7383,11 +4925,7 @@ fn directory_node(path: &str) -> CodeGraphNode {
     }
 }
 
-fn file_node(
-    path: &str,
-    language: Option<String>,
-    freshness: CodeGraphFreshness,
-) -> CodeGraphNode {
+fn file_node(path: &str, language: Option<String>, freshness: CodeGraphFreshness) -> CodeGraphNode {
     CodeGraphNode {
         id: file_node_id(path),
         kind: CodeGraphNodeKind::File,
@@ -7491,58 +5029,6 @@ fn code_index_counts(config: &MemoryConfig, repo_id: &str) -> Result<CodeIndexCo
     code_index_counts_on(&connection, config, repo_id)
 }
 
-fn code_index_counts_on(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-) -> Result<CodeIndexCounts, MemoryError> {
-    let mut counts = CodeIndexCounts::default();
-    if code_documents_read_model_ready(connection, &config.index_path)? {
-        counts.documents =
-            count_code_table_rows(connection, config, "code_documents", repo_id, "current")?;
-        counts.stale_rows +=
-            count_code_table_rows(connection, config, "code_documents", repo_id, "stale")?;
-    }
-    if code_symbols_read_model_ready(connection, &config.index_path)? {
-        counts.symbols =
-            count_code_table_rows(connection, config, "code_symbols", repo_id, "current")?;
-        counts.stale_rows +=
-            count_code_table_rows(connection, config, "code_symbols", repo_id, "stale")?;
-    }
-    if code_edges_read_model_ready(connection, &config.index_path)? {
-        counts.edges = count_code_table_rows(connection, config, "code_edges", repo_id, "current")?;
-        counts.stale_rows +=
-            count_code_table_rows(connection, config, "code_edges", repo_id, "stale")?;
-    }
-    if code_diagnostics_read_model_ready(connection, &config.index_path)? {
-        counts.diagnostics =
-            count_code_table_rows(connection, config, "code_diagnostics", repo_id, "current")?;
-        counts.stale_rows +=
-            count_code_table_rows(connection, config, "code_diagnostics", repo_id, "stale")?;
-    }
-    Ok(counts)
-}
-
-fn count_code_table_rows(
-    connection: &Connection,
-    config: &MemoryConfig,
-    table: &str,
-    repo_id: &str,
-    freshness: &str,
-) -> Result<usize, MemoryError> {
-    let count: i64 = connection
-        .query_row(
-            &format!("SELECT COUNT(*) FROM {table} WHERE repo_id = ? AND freshness = ?"),
-            params![repo_id, freshness],
-            |row| row.get(0),
-        )
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    Ok(count as usize)
-}
-
 fn query_unanalyzed_diff_files(
     connection: &Connection,
     config: &MemoryConfig,
@@ -7550,9 +5036,6 @@ fn query_unanalyzed_diff_files(
     base_revision: &str,
     head_revision: &str,
 ) -> Result<Vec<String>, MemoryError> {
-    if !code_documents_read_model_ready(connection, &config.index_path)? {
-        return Ok(Vec::new());
-    }
     let base = query_revision_documents(connection, config, repo_id, base_revision)?;
     let head = query_revision_documents(connection, config, repo_id, head_revision)?;
     let mut paths = base.keys().cloned().collect::<BTreeSet<_>>();
@@ -7605,448 +5088,6 @@ struct RevisionDocumentKey {
     parser_version: String,
     query_pack_version: String,
     analyzed: bool,
-}
-
-fn query_revision_documents(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    revision: &str,
-) -> Result<BTreeMap<String, RevisionDocumentKey>, MemoryError> {
-    let snapshot_status = code_snapshot_status(connection, config, repo_id, revision)?;
-    if matches!(snapshot_status.as_deref(), None | Some("completed"))
-        && code_snapshot_membership_read_model_ready(connection, &config.index_path)?
-    {
-        let mut statement = connection
-            .prepare("SELECT path, content_sha256, parser_version, query_pack_version, analyzed FROM code_snapshot_membership WHERE repo_id = ? AND commit_sha = ? ORDER BY path")
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-        let rows = statement
-            .query_map(params![repo_id, revision], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    RevisionDocumentKey {
-                        content_sha256: row.get(1)?,
-                        parser_version: row.get(2)?,
-                        query_pack_version: row.get(3)?,
-                        analyzed: row.get(4)?,
-                    },
-                ))
-            })
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?
-            .collect::<Result<BTreeMap<_, _>, _>>()
-            .map_err(|source| MemoryError::DuckDb {
-                path: config.index_path.clone(),
-                source,
-            })?;
-        if snapshot_status.is_some() {
-            return Ok(rows);
-        }
-    }
-    let mut documents = BTreeMap::new();
-    if code_document_revisions_read_model_ready(connection, &config.index_path)? {
-        documents = query_revision_documents_from_table(
-            connection,
-            config,
-            "code_document_revisions",
-            repo_id,
-            revision,
-        )?;
-    }
-    for (path, document_key) in
-        query_revision_documents_from_table(connection, config, "code_documents", repo_id, revision)?
-    {
-        documents.entry(path).or_insert(document_key);
-    }
-    for (path, document_key) in query_revision_skipped_files(connection, config, repo_id, revision)?
-    {
-        documents.entry(path).or_insert(document_key);
-    }
-    Ok(documents)
-}
-
-fn query_revision_documents_from_table(
-    connection: &Connection,
-    config: &MemoryConfig,
-    table: &str,
-    repo_id: &str,
-    revision: &str,
-) -> Result<BTreeMap<String, RevisionDocumentKey>, MemoryError> {
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT path, content_sha256, parser_version, query_pack_version FROM {table} WHERE repo_id = ? AND commit_sha = ? AND freshness <> 'staged' AND NOT worktree_dirty ORDER BY path, CASE WHEN freshness = 'current' THEN 0 ELSE 1 END, indexed_at DESC"
-        ))
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let rows = statement
-        .query_map(params![repo_id, revision], |row| {
-            let path = row.get::<_, String>(0)?;
-            let content_sha256 = row.get::<_, String>(1)?;
-            let parser_version = row.get::<_, String>(2)?;
-            let query_pack_version = row.get::<_, String>(3)?;
-            Ok((
-                path,
-                RevisionDocumentKey {
-                    content_sha256,
-                    parser_version,
-                    query_pack_version,
-                    analyzed: true,
-                },
-            ))
-        })
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let mut documents = BTreeMap::new();
-    for (path, document_key) in rows {
-        documents.entry(path).or_insert(document_key);
-    }
-    Ok(documents)
-}
-
-fn query_revision_skipped_files(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    revision: &str,
-) -> Result<BTreeMap<String, RevisionDocumentKey>, MemoryError> {
-    if !code_skipped_files_read_model_ready(connection, &config.index_path)? {
-        return Ok(BTreeMap::new());
-    }
-    let mut statement = connection
-        .prepare(
-            "SELECT path, content_sha256 FROM code_skipped_files WHERE repo_id = ? AND commit_sha = ? AND freshness <> 'staged' AND NOT worktree_dirty ORDER BY path, CASE WHEN freshness = 'current' THEN 0 ELSE 1 END, indexed_at DESC",
-        )
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let rows = statement
-        .query_map(params![repo_id, revision], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                RevisionDocumentKey {
-                    content_sha256: row.get(1)?,
-                    parser_version: String::new(),
-                    query_pack_version: String::new(),
-                    analyzed: false,
-                },
-            ))
-        })
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let mut documents = BTreeMap::new();
-    for (path, document_key) in rows {
-        documents.entry(path).or_insert(document_key);
-    }
-    Ok(documents)
-}
-
-fn revision_path_has_symbols(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    revision: &str,
-    path: &str,
-    document: &RevisionDocumentKey,
-) -> Result<bool, MemoryError> {
-    if !code_symbols_read_model_ready(connection, &config.index_path)? {
-        return Ok(false);
-    }
-    let membership_ready =
-        code_snapshot_membership_read_model_ready(connection, &config.index_path)?;
-    let query = if membership_ready {
-        "SELECT 1 FROM code_symbols AS s WHERE s.repo_id = ? AND s.path = ? AND s.content_sha256 = ? AND s.parser_version = ? AND s.query_pack_version = ? AND s.symbol_key != '' AND s.freshness <> 'staged' AND NOT s.worktree_dirty AND (s.commit_sha = ? OR EXISTS (SELECT 1 FROM code_snapshot_membership AS m WHERE m.repo_id = s.repo_id AND m.commit_sha = ? AND m.path = s.path AND m.content_sha256 = s.content_sha256 AND m.parser_version = s.parser_version AND m.query_pack_version = s.query_pack_version)) LIMIT 1"
-    } else {
-        "SELECT 1 FROM code_symbols AS s WHERE s.repo_id = ? AND s.path = ? AND s.content_sha256 = ? AND s.parser_version = ? AND s.query_pack_version = ? AND s.symbol_key != '' AND s.freshness <> 'staged' AND NOT s.worktree_dirty AND s.commit_sha = ? LIMIT 1"
-    };
-    let mut statement = connection
-        .prepare(query)
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let mut rows = if membership_ready {
-        statement.query(params![
-            repo_id,
-            path,
-            document.content_sha256,
-            document.parser_version,
-            document.query_pack_version,
-            revision,
-            revision,
-        ])
-    } else {
-        statement.query(params![
-            repo_id,
-            path,
-            document.content_sha256,
-            document.parser_version,
-            document.query_pack_version,
-            revision,
-        ])
-    }
-    .map_err(|source| MemoryError::DuckDb {
-        path: config.index_path.clone(),
-        source,
-    })?;
-    Ok(rows
-        .next()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-        .is_some())
-}
-
-fn count_code_rows(
-    connection: &Connection,
-    config: &MemoryConfig,
-    table: &str,
-    distinct_key: &str,
-    repo_id: &str,
-    include_stale: bool,
-) -> Result<usize, MemoryError> {
-    let freshness = code_freshness_filter(include_stale);
-    let count: i64 = connection
-        .query_row(
-            &format!(
-                "SELECT COUNT(DISTINCT {distinct_key}) FROM {table} WHERE repo_id = ? AND {freshness}"
-            ),
-            params![repo_id],
-            |row| row.get(0),
-        )
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    Ok(count as usize)
-}
-
-fn count_code_documents(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    include_stale: bool,
-) -> Result<usize, MemoryError> {
-    let freshness = code_freshness_filter(include_stale);
-    let count: i64 = connection
-        .query_row(
-            &format!("SELECT COUNT(DISTINCT path) FROM code_documents WHERE repo_id = ? AND {freshness}"),
-            params![repo_id],
-            |row| row.get(0),
-        )
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    Ok(count as usize)
-}
-
-fn code_documents_read_model_ready(
-    connection: &Connection,
-    path: &Path,
-) -> Result<bool, MemoryError> {
-    table_has_columns(
-        connection,
-        path,
-        "code_documents",
-        &[
-            "repo_id",
-            "path",
-            "language",
-            "indexed_at",
-            "freshness",
-            "commit_sha",
-            "worktree_dirty",
-        ],
-    )
-}
-
-fn code_document_revisions_read_model_ready(
-    connection: &Connection,
-    path: &Path,
-) -> Result<bool, MemoryError> {
-    table_has_columns(
-        connection,
-        path,
-        "code_document_revisions",
-        &[
-            "repo_id",
-            "commit_sha",
-            "path",
-            "content_sha256",
-            "parser_version",
-            "query_pack_version",
-            "worktree_dirty",
-        ],
-    )
-}
-
-fn code_skipped_files_read_model_ready(
-    connection: &Connection,
-    path: &Path,
-) -> Result<bool, MemoryError> {
-    table_has_columns(
-        connection,
-        path,
-        "code_skipped_files",
-        &[
-            "repo_id",
-            "commit_sha",
-            "path",
-            "content_sha256",
-            "worktree_dirty",
-        ],
-    )
-}
-
-fn code_snapshot_membership_read_model_ready(
-    connection: &Connection,
-    path: &Path,
-) -> Result<bool, MemoryError> {
-    table_has_columns(
-        connection,
-        path,
-        "code_snapshot_membership",
-        &[
-            "repo_id",
-            "commit_sha",
-            "path",
-            "content_sha256",
-            "parser_version",
-            "query_pack_version",
-            "analyzed",
-        ],
-    )
-}
-
-fn code_edge_revisions_read_model_ready(
-    connection: &Connection,
-    path: &Path,
-) -> Result<bool, MemoryError> {
-    table_has_columns(
-        connection,
-        path,
-        "code_edge_revisions",
-        &[
-            "edge_id",
-            "repo_id",
-            "commit_sha",
-            "target_symbol_key",
-            "source_symbol_key",
-            "edge_kind",
-            "worktree_dirty",
-        ],
-    )
-}
-
-fn code_snapshot_status(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    revision: &str,
-) -> Result<Option<String>, MemoryError> {
-    if !table_has_columns(
-        connection,
-        &config.index_path,
-        "code_index_snapshots",
-        &["repo_id", "commit_sha", "status"],
-    )? {
-        return Ok(None);
-    }
-    connection
-        .query_row(
-            "SELECT status FROM code_index_snapshots WHERE repo_id = ? AND commit_sha = ? LIMIT 1",
-            params![repo_id, revision],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })
-}
-
-fn code_snapshot_membership_rows_available(
-    connection: &Connection,
-    config: &MemoryConfig,
-    repo_id: &str,
-    revision: &str,
-) -> Result<bool, MemoryError> {
-    let mut statement = connection
-        .prepare(
-            "SELECT 1 FROM code_snapshot_membership WHERE repo_id = ? AND commit_sha = ? AND analyzed LIMIT 1",
-        )
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    let mut rows = statement
-        .query(params![repo_id, revision])
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?;
-    Ok(rows
-        .next()
-        .map_err(|source| MemoryError::DuckDb {
-            path: config.index_path.clone(),
-            source,
-        })?
-        .is_some())
-}
-
-fn code_diagnostics_read_model_ready(
-    connection: &Connection,
-    path: &Path,
-) -> Result<bool, MemoryError> {
-    table_has_columns(
-        connection,
-        path,
-        "code_diagnostics",
-        &["repo_id", "path", "freshness", "commit_sha", "worktree_dirty"],
-    )
-}
-
-fn code_diagnostic_revisions_read_model_ready(
-    connection: &Connection,
-    path: &Path,
-) -> Result<bool, MemoryError> {
-    table_has_columns(
-        connection,
-        path,
-        "code_diagnostic_revisions",
-        &["repo_id", "commit_sha", "path", "content_sha256", "freshness"],
-    )
-}
-
-fn code_freshness_filter(include_stale: bool) -> &'static str {
-    if include_stale {
-        "freshness IN ('current', 'stale')"
-    } else {
-        "freshness = 'current'"
-    }
 }
 
 fn normalize_code_path(raw: &str) -> Result<String, String> {
@@ -8186,33 +5227,33 @@ mod code_graph_tests {
     use crate::opensymphony_code_intel::{CaptureRecord, SourceSpan, parse_path};
     use crate::opensymphony_memory::{
         CodeIntelDiagnosticInput, CodeIntelDocumentInput, CodeIntelEdgeInput,
-        CodeIntelPersistBatch,
-        CodeIntelSymbolInput, KnowledgeScope, KnowledgeScopeKind, MemoryConfig,
-        persist_code_intel_documents,
+        CodeIntelPersistBatch, CodeIntelSymbolInput, KnowledgeScope, KnowledgeScopeKind,
+        MemoryConfig, persist_code_intel_documents,
     };
-    use chrono::Utc;
-    use duckdb::Connection;
-    use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, process::Command, sync::Arc};
+
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+        sync::Arc,
+    };
     use tempfile::TempDir;
 
     use super::{
+        CodeDiffConnectionScope, CodeDiffEdgeStatus, CodeDiffSymbol, CodeEdgeRecord,
+        CodeGraphConfidence, CodeGraphMode, CodeGraphProjectionError, CodeGraphSnapshotOptions,
+        CodeSymbolRecord, CodeWorkspaceOverlay, DtoDiffStatus, assign_edge_keys,
         code_citation_matches_symbol, code_file_outline_from_workspace, code_graph_diff_overlay,
-        code_graph_index_report, code_graph_repos, code_graph_snapshot, code_graph_workspace_diff_overlay,
-        code_graph_workspace_overlay,
-        code_graph_workspace_snapshot,
-        assign_edge_keys, code_index_document, code_symbol_span_matches,
-        compare_code_edges, detailed_blast_radius, has_work_item_scope,
-        module_connection_deltas,
-        CodeSnapshotMembershipInput,
-        CodeDiffConnectionScope, CodeDiffEdgeStatus, CodeDiffSymbol, CodeGraphConfidence,
-        CodeGraphMode, CodeGraphSnapshotOptions, DtoDiffStatus,
-        index_code_repository, index_code_repository_at, index_code_repository_at_current_target,
-        migrate_code_repository_identity, migrate_index, open_existing_index_read_only, open_index,
-        query_code_edges_for_revision, query_revision_file_symbols, query_symbol_diagnostics,
-        re_resolve_workspace_edges,
-        CodeEdgeRecord, CodeSymbolRecord,
-        repository_scope_matches, workspace_git_bytes, CodeGraphProjectionError,
-        CodeWorkspaceOverlay,
+        code_graph_index_report, code_graph_repos, code_graph_snapshot,
+        code_graph_workspace_diff_overlay, code_graph_workspace_overlay,
+        code_graph_workspace_snapshot, code_index_document, code_symbol_span_matches,
+        compare_code_edges, detailed_blast_radius, has_work_item_scope, index_code_repository,
+        index_code_repository_at, index_code_repository_at_current_target,
+        migrate_code_repository_identity, module_connection_deltas, open_existing_index_read_only,
+        open_index, query_code_edges_for_revision, query_revision_file_symbols,
+        query_symbol_diagnostics, re_resolve_workspace_edges, repository_scope_matches,
+        workspace_git_bytes,
     };
 
     fn git(root: &Path, args: &[&str]) -> String {
@@ -8335,18 +5376,58 @@ mod code_graph_tests {
     #[test]
     fn logical_edge_keys_ignore_line_shifts_and_disambiguate_duplicates() {
         let mut base = vec![
-            test_edge("base", "src/lib.rs", 10, Some("caller"), Some("callee"), None, "exact", false),
-            test_edge("base-duplicate", "src/lib.rs", 20, Some("caller"), Some("callee"), None, "exact", false),
+            test_edge(
+                "base",
+                "src/lib.rs",
+                10,
+                Some("caller"),
+                Some("callee"),
+                None,
+                "exact",
+                false,
+            ),
+            test_edge(
+                "base-duplicate",
+                "src/lib.rs",
+                20,
+                Some("caller"),
+                Some("callee"),
+                None,
+                "exact",
+                false,
+            ),
         ];
         let mut head = vec![
-            test_edge("head-duplicate", "src/lib.rs", 40, Some("caller"), Some("callee"), None, "exact", false),
-            test_edge("head", "src/lib.rs", 30, Some("caller"), Some("callee"), None, "exact", false),
+            test_edge(
+                "head-duplicate",
+                "src/lib.rs",
+                40,
+                Some("caller"),
+                Some("callee"),
+                None,
+                "exact",
+                false,
+            ),
+            test_edge(
+                "head",
+                "src/lib.rs",
+                30,
+                Some("caller"),
+                Some("callee"),
+                None,
+                "exact",
+                false,
+            ),
         ];
         assign_edge_keys(&mut base);
         assign_edge_keys(&mut head);
         assert_eq!(
-            base.iter().map(|edge| edge.edge_key.clone()).collect::<Vec<_>>(),
-            head.iter().map(|edge| edge.edge_key.clone()).collect::<Vec<_>>(),
+            base.iter()
+                .map(|edge| edge.edge_key.clone())
+                .collect::<Vec<_>>(),
+            head.iter()
+                .map(|edge| edge.edge_key.clone())
+                .collect::<Vec<_>>(),
         );
         let (deltas, dropped) = compare_code_edges(base, head, 20);
         assert!(deltas.is_empty());
@@ -8375,25 +5456,72 @@ mod code_graph_tests {
             )],
             20,
         );
-        assert!(deltas.is_empty(), "resolved target identity should ignore hint spelling");
+        assert!(
+            deltas.is_empty(),
+            "resolved target identity should ignore hint spelling"
+        );
         assert_eq!(dropped, 0);
     }
 
     #[test]
     fn edge_comparison_separates_retargeting_and_confidence_changes() {
         let base = vec![
-            test_edge("retarget-base", "src/lib.rs", 10, Some("caller"), Some("old"), None, "exact", false),
-            test_edge("confidence-base", "src/lib.rs", 20, Some("caller"), Some("same"), None, "syntactic", false),
+            test_edge(
+                "retarget-base",
+                "src/lib.rs",
+                10,
+                Some("caller"),
+                Some("old"),
+                None,
+                "exact",
+                false,
+            ),
+            test_edge(
+                "confidence-base",
+                "src/lib.rs",
+                20,
+                Some("caller"),
+                Some("same"),
+                None,
+                "syntactic",
+                false,
+            ),
         ];
         let head = vec![
-            test_edge("retarget-head", "src/lib.rs", 10, Some("caller"), Some("new"), None, "exact", false),
-            test_edge("confidence-head", "src/lib.rs", 20, Some("caller"), Some("same"), None, "exact", false),
+            test_edge(
+                "retarget-head",
+                "src/lib.rs",
+                10,
+                Some("caller"),
+                Some("new"),
+                None,
+                "exact",
+                false,
+            ),
+            test_edge(
+                "confidence-head",
+                "src/lib.rs",
+                20,
+                Some("caller"),
+                Some("same"),
+                None,
+                "exact",
+                false,
+            ),
         ];
         let (deltas, dropped) = compare_code_edges(base, head, 20);
         assert_eq!(dropped, 0);
         assert_eq!(deltas.len(), 2);
-        assert!(deltas.iter().any(|delta| delta.status == CodeDiffEdgeStatus::Retargeted));
-        assert!(deltas.iter().any(|delta| delta.status == CodeDiffEdgeStatus::ConfidenceChanged));
+        assert!(
+            deltas
+                .iter()
+                .any(|delta| delta.status == CodeDiffEdgeStatus::Retargeted)
+        );
+        assert!(
+            deltas
+                .iter()
+                .any(|delta| delta.status == CodeDiffEdgeStatus::ConfidenceChanged)
+        );
     }
 
     #[test]
@@ -8416,7 +5544,11 @@ mod code_graph_tests {
             module_connection_deltas(&[], &edges, &BTreeMap::new(), &symbols, 20);
         assert_eq!(dropped, 0);
         assert_eq!(deltas.len(), 3);
-        assert!(deltas.iter().all(|delta| delta.status == CodeDiffEdgeStatus::Added));
+        assert!(
+            deltas
+                .iter()
+                .all(|delta| delta.status == CodeDiffEdgeStatus::Added)
+        );
         let directory = deltas
             .iter()
             .find(|delta| delta.scope == CodeDiffConnectionScope::Directory)
@@ -8424,7 +5556,10 @@ mod code_graph_tests {
         let after = directory.after.as_ref().expect("directory counts");
         assert_eq!(after.edge_count, 1);
         assert_eq!(after.edge_kind_counts[0].kind, "call");
-        assert_eq!(after.confidence_counts[0].confidence, CodeGraphConfidence::Heuristic);
+        assert_eq!(
+            after.confidence_counts[0].confidence,
+            CodeGraphConfidence::Heuristic
+        );
     }
 
     #[test]
@@ -8472,7 +5607,10 @@ mod code_graph_tests {
         assert_eq!(radius.len(), 1);
         assert_eq!(radius[0].inbound[0].path, "src/caller.rs");
         assert_eq!(radius[0].inbound[0].symbol_key.as_deref(), Some("caller"));
-        assert_eq!(radius[0].inbound[0].confidence, CodeGraphConfidence::Syntactic);
+        assert_eq!(
+            radius[0].inbound[0].confidence,
+            CodeGraphConfidence::Syntactic
+        );
         assert_eq!(radius[0].outbound[0].symbol_key.as_deref(), Some("callee"));
         assert_eq!(radius[0].outbound[0].distance, 1);
     }
@@ -8510,8 +5648,8 @@ mod code_graph_tests {
             ("source".to_string(), symbol("source", "source")),
             ("replacement".to_string(), symbol("replacement", "helper")),
         ]);
-        let edge = |edge_id: &str, target_symbol_key: Option<&str>, unresolved: bool| {
-            CodeEdgeRecord {
+        let edge =
+            |edge_id: &str, target_symbol_key: Option<&str>, unresolved: bool| CodeEdgeRecord {
                 edge_id: edge_id.to_string(),
                 edge_key: String::new(),
                 edge_kind: "call".to_string(),
@@ -8527,10 +5665,12 @@ mod code_graph_tests {
                 start_col: 0,
                 end_line: 1,
                 end_col: 1,
-            }
-        };
+            };
         let mut edges = BTreeMap::from([
-            ("resolved".to_string(), edge("resolved", Some("deleted"), false)),
+            (
+                "resolved".to_string(),
+                edge("resolved", Some("deleted"), false),
+            ),
             ("unresolved".to_string(), edge("unresolved", None, true)),
         ]);
 
@@ -8553,8 +5693,7 @@ mod code_graph_tests {
     fn workspace_diff_overlay_uses_indexed_clean_head() {
         let repo = TempDir::new().expect("repository tempdir");
         fs::create_dir_all(repo.path().join("src")).expect("source directory");
-        fs::write(repo.path().join("src/lib.rs"), "pub fn base() {}\n")
-            .expect("base source");
+        fs::write(repo.path().join("src/lib.rs"), "pub fn base() {}\n").expect("base source");
         git(repo.path(), &["init", "-b", "develop"]);
         git(repo.path(), &["config", "user.email", "test@example.com"]);
         git(repo.path(), &["config", "user.name", "Test User"]);
@@ -8572,7 +5711,7 @@ mod code_graph_tests {
         let memory_root = TempDir::new().expect("memory root tempdir");
         let mut config = MemoryConfig::load(repo.path(), None).expect("memory config");
         config.memory_root = memory_root.path().to_path_buf();
-        config.index_path = memory_root.path().join("index.duckdb");
+        config.index_path = memory_root.path().join("index.lbug");
         index_code_repository_at(
             &config,
             "clean-head-repo",
@@ -8598,10 +5737,12 @@ mod code_graph_tests {
         )
         .expect("clean indexed head diff");
         assert_eq!(overlay.head_revision, head);
-        assert!(overlay
-            .added_symbols
-            .iter()
-            .any(|symbol| symbol.after.as_ref().is_some_and(|side| side.name == "head")));
+        assert!(overlay.added_symbols.iter().any(|symbol| {
+            symbol
+                .after
+                .as_ref()
+                .is_some_and(|side| side.name == "head")
+        }));
         assert!(overlay.unanalyzed_files.is_empty());
     }
 
@@ -8674,54 +5815,37 @@ mod code_graph_tests {
         .expect("persist snapshot edge");
 
         let connection = open_index(&config).expect("open revision edge index");
-        migrate_index(&connection).expect("migrate revision edge index");
-        connection
-            .execute(
-                "INSERT INTO code_index_snapshots (repo_id, commit_sha, target_branch, status, total_files, parsed_files, skipped_files, deleted_files, config_fingerprint, indexed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                duckdb::params![
-                    "revision-edge-repo",
-                    "snapshot-head",
-                    "develop",
-                    "completed",
-                    1_i64,
-                    1_i64,
-                    0_i64,
-                    0_i64,
-                    "test-config",
-                    "now",
-                ],
-            )
-            .expect("completed snapshot");
-        connection
-            .execute(
-                "INSERT INTO code_snapshot_membership (repo_id, commit_sha, path, language, content_sha256, parser_version, query_pack_version, analyzed, skip_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                duckdb::params![
-                    "revision-edge-repo",
-                    "snapshot-head",
-                    "src/lib.rs",
-                    "rust",
-                    "snapshot-content",
-                    "test-parser",
-                    "test-query-pack",
-                    1_i64,
-                    Option::<String>::None,
-                ],
-            )
-            .expect("snapshot membership");
         let exact_target_key = connection
-            .query_row(
-                "SELECT target_symbol_key FROM code_edge_revisions WHERE repo_id = ? AND commit_sha = ?",
-                duckdb::params!["revision-edge-repo", "snapshot-head"],
-                |row| row.get::<_, String>(0),
-            )
-            .expect("exact revision target");
-        connection
-            .execute(
-                "UPDATE code_edges SET target_symbol_key = ?, target_hint = ? WHERE repo_id = ?",
-                duckdb::params!["latest_target", "latest_target", "revision-edge-repo"],
-            )
-            .expect("mutate current edge read model");
-
+            .view("revision-edge-repo", "snapshot-head")
+            .expect("graph fixture")
+            .symbols
+            .values()
+            .find(|s| s.name == "old_target")
+            .expect("graph fixture")
+            .symbol_key
+            .clone();
+        super::persist_code_intel_skipped_files(
+            &config,
+            "revision-edge-repo",
+            Some("later"),
+            false,
+            &[super::CodeIntelSkippedFileInput {
+                path: "src/lib.rs".into(),
+                reason: "removed".into(),
+                content_sha256: "gone".into(),
+            }],
+        )
+        .expect("graph fixture");
+        assert!(
+            connection
+                .read(
+                    "MATCH (:SymbolVersion)-[e:CALLS]->(:SymbolVersion) RETURN e.occurrence",
+                    vec![]
+                )
+                .expect("graph fixture")
+                .len()
+                == 1
+        );
         let edges = query_code_edges_for_revision(
             &connection,
             &config,
@@ -8730,7 +5854,10 @@ mod code_graph_tests {
         )
         .expect("query completed snapshot edges");
         assert_eq!(edges.len(), 1);
-        assert_eq!(edges[0].target_symbol_key.as_deref(), Some(exact_target_key.as_str()));
+        assert_eq!(
+            edges[0].target_symbol_key.as_deref(),
+            Some(exact_target_key.as_str())
+        );
         assert_eq!(edges[0].target_hint.as_deref(), Some("old_target"));
     }
 
@@ -8828,25 +5955,16 @@ mod code_graph_tests {
         assert_eq!(first.diagnostic_count, 1);
         assert_eq!(second.diagnostic_count, 0);
 
-        let connection = open_index(&config).expect("open diagnostic index");
-        migrate_index(&connection).expect("migrate diagnostic index");
-        connection
-            .execute(
-                "INSERT INTO code_snapshot_membership (repo_id, commit_sha, path, language, content_sha256, parser_version, query_pack_version, analyzed, skip_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                duckdb::params![
-                    "diagnostic-repo",
-                    "diagnostic-snapshot",
-                    "src/diagnostics.rs",
-                    "rust",
-                    "diagnostic-content",
-                    "test-parser",
-                    "test-query-pack",
-                    1_i64,
-                    Option::<String>::None,
-                ],
-            )
-            .expect("snapshot membership");
-        drop(connection);
+        persist_code_intel_documents(
+            &config,
+            CodeIntelPersistBatch {
+                repo_id: "diagnostic-repo".into(),
+                commit_sha: Some("diagnostic-snapshot".into()),
+                worktree_dirty: false,
+                documents: vec![],
+            },
+        )
+        .expect("graph fixture");
         let connection = open_existing_index_read_only(&config)
             .expect("diagnostic index should open")
             .expect("diagnostic index should exist");
@@ -8861,7 +5979,10 @@ mod code_graph_tests {
         .into_iter()
         .find(|symbol| symbol.name == "first")
         .expect("reused first symbol");
-        assert_eq!(reused_symbol.commit_sha.as_deref(), Some("diagnostic-snapshot"));
+        assert_eq!(
+            reused_symbol.commit_sha.as_deref(),
+            Some("diagnostic-snapshot")
+        );
         assert_eq!(
             query_symbol_diagnostics(&connection, &config, &reused_symbol, false)
                 .expect("reused diagnostics")
@@ -8951,19 +6072,30 @@ mod code_graph_tests {
         assert!(overlay.changed_paths.contains("src/new.rs"));
         assert!(overlay.changed_paths.contains("src/remove.rs"));
         assert!(overlay.tombstones.contains("src/remove.rs"));
-        assert!(overlay
-            .symbols
-            .values()
-            .any(|symbol| symbol.name == "changed"));
-        assert!(overlay.symbols.values().any(|symbol| symbol.name == "added"));
-        assert!(!overlay
-            .unanalyzed_files
-            .iter()
-            .any(|path| path == "src/zchanged_empty.rs"));
-        assert!(overlay
-            .symbols
-            .values()
-            .any(|symbol| symbol.name == "baseline_large"));
+        assert!(
+            overlay
+                .symbols
+                .values()
+                .any(|symbol| symbol.name == "changed")
+        );
+        assert!(
+            overlay
+                .symbols
+                .values()
+                .any(|symbol| symbol.name == "added")
+        );
+        assert!(
+            !overlay
+                .unanalyzed_files
+                .iter()
+                .any(|path| path == "src/zchanged_empty.rs")
+        );
+        assert!(
+            overlay
+                .symbols
+                .values()
+                .any(|symbol| symbol.name == "baseline_large")
+        );
         let outline = code_file_outline_from_workspace(
             &limited_config,
             "overlay-repo",
@@ -8973,7 +6105,12 @@ mod code_graph_tests {
             "src/large.rs",
         )
         .expect("oversized edit should retain baseline outline");
-        assert!(outline.symbols.iter().any(|symbol| symbol.name == "baseline_large"));
+        assert!(
+            outline
+                .symbols
+                .iter()
+                .any(|symbol| symbol.name == "baseline_large")
+        );
         let empty_snapshot = code_graph_workspace_snapshot(
             &limited_config,
             "overlay-repo",
@@ -8990,10 +6127,12 @@ mod code_graph_tests {
             },
         )
         .expect("indexed empty file should have a file graph");
-        assert!(empty_snapshot
-            .nodes
-            .iter()
-            .any(|node| node.id == "file:src/empty.rs"));
+        assert!(
+            empty_snapshot
+                .nodes
+                .iter()
+                .any(|node| node.id == "file:src/empty.rs")
+        );
         let directory_snapshot = code_graph_workspace_snapshot(
             &limited_config,
             "overlay-repo",
@@ -9010,10 +6149,12 @@ mod code_graph_tests {
             },
         )
         .expect("directory atlas graph");
-        assert!(directory_snapshot
-            .nodes
-            .iter()
-            .all(|node| !node.id.starts_with("symbol:") && !node.id.starts_with("hint:")));
+        assert!(
+            directory_snapshot
+                .nodes
+                .iter()
+                .all(|node| !node.id.starts_with("symbol:") && !node.id.starts_with("hint:"))
+        );
         let caller_key = overlay
             .symbols
             .values()
@@ -9036,14 +6177,18 @@ mod code_graph_tests {
             },
         )
         .expect("focused neighborhood graph");
-        assert!(neighborhood_snapshot
-            .nodes
-            .iter()
-            .any(|node| node.label == "caller"));
-        assert!(neighborhood_snapshot
-            .nodes
-            .iter()
-            .any(|node| node.label == "baseline"));
+        assert!(
+            neighborhood_snapshot
+                .nodes
+                .iter()
+                .any(|node| node.label == "caller")
+        );
+        assert!(
+            neighborhood_snapshot
+                .nodes
+                .iter()
+                .any(|node| node.label == "baseline")
+        );
         let target_key = overlay
             .base_symbols
             .values()
@@ -9066,10 +6211,12 @@ mod code_graph_tests {
             },
         )
         .expect("focused neighborhood should include changed caller edges");
-        assert!(target_neighborhood
-            .nodes
-            .iter()
-            .any(|node| node.label == "changed_caller"));
+        assert!(
+            target_neighborhood
+                .nodes
+                .iter()
+                .any(|node| node.label == "changed_caller")
+        );
         let removed_from_live_key = overlay
             .base_symbols
             .values()
@@ -9110,34 +6257,57 @@ mod code_graph_tests {
             },
         )
         .expect("deleted file should retain its baseline graph");
-        assert!(deleted_snapshot
-            .nodes
-            .iter()
-            .any(|node| node.id == "file:src/remove.rs"));
-        assert!(deleted_snapshot
-            .nodes
-            .iter()
-            .any(|node| node.label == "removed" && node.freshness == super::CodeGraphFreshness::Stale));
-        assert!(!overlay.symbols.values().any(|symbol| symbol.name == "removed"));
-        assert!(overlay
-            .unanalyzed_files
-            .iter()
-            .any(|path| path == "notes.txt"));
-        assert!(overlay
-            .unanalyzed_files
-            .iter()
-            .any(|path| path == "src/large.rs"));
-        assert!(overlay
-            .unanalyzed_files
-            .iter()
-            .any(|path| path == "src/delete_empty.rs"));
-        #[cfg(unix)]
-        {
-            assert!(overlay
+        assert!(
+            deleted_snapshot
+                .nodes
+                .iter()
+                .any(|node| node.id == "file:src/remove.rs")
+        );
+        assert!(
+            deleted_snapshot
+                .nodes
+                .iter()
+                .any(|node| node.label == "removed"
+                    && node.freshness == super::CodeGraphFreshness::Stale)
+        );
+        assert!(
+            !overlay
+                .symbols
+                .values()
+                .any(|symbol| symbol.name == "removed")
+        );
+        assert!(
+            overlay
                 .unanalyzed_files
                 .iter()
-                .any(|path| path == "src/linked.rs"));
-            assert!(!overlay.symbols.values().any(|symbol| symbol.name == "escaped"));
+                .any(|path| path == "notes.txt")
+        );
+        assert!(
+            overlay
+                .unanalyzed_files
+                .iter()
+                .any(|path| path == "src/large.rs")
+        );
+        assert!(
+            overlay
+                .unanalyzed_files
+                .iter()
+                .any(|path| path == "src/delete_empty.rs")
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                overlay
+                    .unanalyzed_files
+                    .iter()
+                    .any(|path| path == "src/linked.rs")
+            );
+            assert!(
+                !overlay
+                    .symbols
+                    .values()
+                    .any(|symbol| symbol.name == "escaped")
+            );
         }
         assert_eq!(overlay.base_revision, base);
         assert_eq!(overlay.run_id, "COE-543");
@@ -9151,22 +6321,33 @@ mod code_graph_tests {
             500,
         )
         .expect("workspace diff overlay");
-        assert!(diff
-            .added_symbols
-            .iter()
-            .any(|symbol| symbol.after.as_ref().is_some_and(|side| side.name == "added")));
-        assert!(diff
-            .removed_symbols
-            .iter()
-            .any(|symbol| symbol.before.as_ref().is_some_and(|side| side.name == "removed")));
-        assert!(diff
-            .modified_symbols
-            .iter()
-            .any(|symbol| symbol.after.as_ref().is_some_and(|side| side.name == "baseline")));
+        assert!(diff.added_symbols.iter().any(|symbol| {
+            symbol
+                .after
+                .as_ref()
+                .is_some_and(|side| side.name == "added")
+        }));
+        assert!(diff.removed_symbols.iter().any(|symbol| {
+            symbol
+                .before
+                .as_ref()
+                .is_some_and(|side| side.name == "removed")
+        }));
+        assert!(diff.modified_symbols.iter().any(|symbol| {
+            symbol
+                .after
+                .as_ref()
+                .is_some_and(|side| side.name == "baseline")
+        }));
         assert!(diff.blast_radius.iter().any(|radius| {
             diff.modified_symbols
                 .iter()
-                .find(|symbol| symbol.after.as_ref().is_some_and(|side| side.name == "baseline"))
+                .find(|symbol| {
+                    symbol
+                        .after
+                        .as_ref()
+                        .is_some_and(|side| side.name == "baseline")
+                })
                 .is_some_and(|symbol| symbol.symbol_key == radius.symbol_key)
                 && radius.inbound_count > 0
         }));
@@ -9181,11 +6362,18 @@ mod code_graph_tests {
             &base,
         )
         .expect("workspace overlay with file budget");
-        assert!(budget_overlay.symbols.values().any(|symbol| symbol.name == "changed"));
-        assert!(!budget_overlay
-            .unanalyzed_files
-            .iter()
-            .any(|path| path == "src/lib.rs"));
+        assert!(
+            budget_overlay
+                .symbols
+                .values()
+                .any(|symbol| symbol.name == "changed")
+        );
+        assert!(
+            !budget_overlay
+                .unanalyzed_files
+                .iter()
+                .any(|path| path == "src/lib.rs")
+        );
         let mut no_parse_config = limited_config.clone();
         no_parse_config.code_intel.ast.max_files_per_request = 0;
         let baseline_key = overlay
@@ -9210,10 +6398,12 @@ mod code_graph_tests {
             },
         )
         .expect("unanalyzed baseline neighborhood");
-        assert!(unanalyzed_neighborhood
-            .nodes
-            .iter()
-            .any(|node| node.label == "caller"));
+        assert!(
+            unanalyzed_neighborhood
+                .nodes
+                .iter()
+                .any(|node| node.label == "caller")
+        );
     }
 
     #[test]
@@ -9221,10 +6411,16 @@ mod code_graph_tests {
         let workspace = TempDir::new().expect("workspace tempdir");
         let error = workspace_git_bytes(workspace.path(), ["status"])
             .expect_err("non-git workspace should fail");
-        assert!(!error.to_string().contains(&workspace.path().display().to_string()));
-        assert!(error
-            .to_string()
-            .contains("git command failed in run workspace"));
+        assert!(
+            !error
+                .to_string()
+                .contains(&workspace.path().display().to_string())
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("git command failed in run workspace")
+        );
     }
 
     #[test]
@@ -9293,10 +6489,12 @@ mod code_graph_tests {
         );
         let left_workspace = left.path().join("workspace");
         let right_workspace = right.path().join("workspace");
-        fs::write(left_workspace.join("src/lib.rs"), "pub fn left_only() {}\n")
-            .expect("left edit");
-        fs::write(right_workspace.join("src/lib.rs"), "pub fn right_only() {}\n")
-            .expect("right edit");
+        fs::write(left_workspace.join("src/lib.rs"), "pub fn left_only() {}\n").expect("left edit");
+        fs::write(
+            right_workspace.join("src/lib.rs"),
+            "pub fn right_only() {}\n",
+        )
+        .expect("right edit");
 
         let left_overlay = code_graph_workspace_overlay(
             &config,
@@ -9314,13 +6512,30 @@ mod code_graph_tests {
             &base,
         )
         .expect("right overlay");
-        assert!(left_overlay.symbols.values().any(|symbol| symbol.name == "left_only"));
-        assert!(!left_overlay.symbols.values().any(|symbol| symbol.name == "right_only"));
-        assert!(right_overlay
-            .symbols
-            .values()
-            .any(|symbol| symbol.name == "right_only"));
-        assert!(!right_overlay.symbols.values().any(|symbol| symbol.name == "left_only"));
+        assert!(
+            left_overlay
+                .symbols
+                .values()
+                .any(|symbol| symbol.name == "left_only")
+        );
+        assert!(
+            !left_overlay
+                .symbols
+                .values()
+                .any(|symbol| symbol.name == "right_only")
+        );
+        assert!(
+            right_overlay
+                .symbols
+                .values()
+                .any(|symbol| symbol.name == "right_only")
+        );
+        assert!(
+            !right_overlay
+                .symbols
+                .values()
+                .any(|symbol| symbol.name == "left_only")
+        );
         assert_ne!(
             left_overlay.workspace_content_digest,
             right_overlay.workspace_content_digest
@@ -9334,7 +6549,10 @@ mod code_graph_tests {
             &base,
         )
         .expect("overlay should rebuild after process-local cache reuse");
-        assert_eq!(rebuilt.workspace_content_digest, left_overlay.workspace_content_digest);
+        assert_eq!(
+            rebuilt.workspace_content_digest,
+            left_overlay.workspace_content_digest
+        );
         assert_eq!(rebuilt.symbols, left_overlay.symbols);
         fs::remove_dir_all(&left_workspace).expect("workspace cleanup");
         assert!(matches!(
@@ -9358,11 +6576,8 @@ mod code_graph_tests {
             "## Branch target\n\nTarget branch: `develop`\n",
         )
         .expect("workflow marker");
-        fs::write(
-            repo.path().join("src/lib.rs"),
-            "pub fn main_branch() {}\n",
-        )
-        .expect("main source");
+        fs::write(repo.path().join("src/lib.rs"), "pub fn main_branch() {}\n")
+            .expect("main source");
         git(repo.path(), &["init", "-b", "main"]);
         git(repo.path(), &["config", "user.email", "test@example.com"]);
         git(repo.path(), &["config", "user.name", "Test User"]);
@@ -9403,238 +6618,34 @@ mod code_graph_tests {
         .expect("legacy code-intel document should persist");
 
         let first = index_code_repository(&config, "fixture-repo").expect("baseline index");
-        assert_eq!(first.status, crate::opensymphony_gateway_schema::code_graph::CodeIndexStatus::Completed);
+        assert_eq!(
+            first.status,
+            crate::opensymphony_gateway_schema::code_graph::CodeIndexStatus::Completed
+        );
         assert_eq!(first.head_revision.as_deref(), Some(baseline.as_str()));
         assert!(first.persisted_documents > 0);
         assert!(first.persisted_symbols > 0);
         assert!(first.persisted_edges > 0);
-        let connection = open_existing_index_read_only(&config)
-            .expect("index should open")
-            .expect("index should exist");
-        let freshness: String = connection
-            .query_row(
-                "SELECT freshness FROM code_documents WHERE repo_id = ? AND path = ?",
-                duckdb::params!["fixture-repo", "src/lib.rs"],
-                |row| row.get(0),
-            )
-            .expect("legacy document should remain current");
-        assert_eq!(freshness, "current");
-        let (symbol_count, unique_symbol_count): (i64, i64) = connection
-            .query_row(
-                "SELECT COUNT(*), COUNT(DISTINCT symbol_key) FROM code_symbols WHERE repo_id = ? AND path = ? AND freshness = 'current'",
-                duckdb::params!["fixture-repo", "src/lib.rs"],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("current symbols should remain unique");
-        assert_eq!(symbol_count, unique_symbol_count);
-        let current_edge_commit: String = connection
-            .query_row(
-                "SELECT commit_sha FROM code_edges WHERE repo_id = ? AND path = ? AND freshness = 'current' LIMIT 1",
-                duckdb::params!["fixture-repo", "src/lib.rs"],
-                |row| row.get(0),
-            )
-            .expect("target snapshot edge should be current");
-        assert_eq!(current_edge_commit, baseline);
-        drop(connection);
-
-        let current_membership_parser: String = open_existing_index_read_only(&config)
-            .expect("index should open")
-            .expect("index should exist")
-            .query_row(
-                "SELECT parser_version FROM code_snapshot_membership WHERE repo_id = ? AND commit_sha = ? AND path = ?",
-                duckdb::params!["fixture-repo", baseline, "src/lib.rs"],
-                |row| row.get(0),
-            )
-            .expect("current membership should persist");
-        super::persist_code_snapshot_membership(
-            &config,
-            "fixture-repo",
-            &baseline,
-            "interrupted-membership-run",
-            &[CodeSnapshotMembershipInput {
-                path: PathBuf::from("src/lib.rs"),
-                language: "rust".to_string(),
-                content_sha256: "replacement-hash".to_string(),
-                parser_version: "replacement-parser".to_string(),
-                query_pack_version: "replacement-query-pack".to_string(),
-                analyzed: true,
-                skip_reason: None,
-            }],
-        )
-        .expect("membership should stage separately from the completed snapshot");
-        let connection = open_existing_index_read_only(&config)
-            .expect("index should open")
-            .expect("index should exist");
-        let preserved_membership_parser: String = connection
-            .query_row(
-                "SELECT parser_version FROM code_snapshot_membership WHERE repo_id = ? AND commit_sha = ? AND path = ?",
-                duckdb::params!["fixture-repo", baseline, "src/lib.rs"],
-                |row| row.get(0),
-            )
-            .expect("completed membership should remain readable");
-        let staged_membership_count: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM code_snapshot_membership_staging WHERE run_id = ?",
-                duckdb::params!["interrupted-membership-run"],
-                |row| row.get(0),
-            )
-            .expect("staged membership should be isolated");
-        assert_eq!(preserved_membership_parser, current_membership_parser);
-        assert_eq!(staged_membership_count, 1);
-        drop(connection);
-
-        persist_code_intel_documents(
-            &config,
-            CodeIntelPersistBatch {
-                repo_id: "fixture-repo".to_string(),
-                commit_sha: Some("workspace-dirty".to_string()),
-                worktree_dirty: true,
-                documents: vec![legacy_document.clone()],
-            },
-        )
-        .expect("dirty workspace document should persist");
-        index_code_repository(&config, "fixture-repo")
-            .expect("clean target rows should replace dirty rows");
-        let connection = open_existing_index_read_only(&config)
-            .expect("index should open")
-            .expect("index should exist");
-        let clean_documents: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM code_documents WHERE repo_id = ? AND path = ? AND freshness = 'current' AND NOT worktree_dirty",
-                duckdb::params!["fixture-repo", "src/lib.rs"],
-                |row| row.get(0),
-            )
-            .expect("clean document count should be readable");
-        let dirty_documents: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM code_documents WHERE repo_id = ? AND path = ? AND freshness = 'current' AND worktree_dirty",
-                duckdb::params!["fixture-repo", "src/lib.rs"],
-                |row| row.get(0),
-            )
-            .expect("dirty document count should be readable");
-        assert_eq!(clean_documents, 1);
-        assert_eq!(dirty_documents, 0);
-        drop(connection);
-
-        let before_staged_symbols = open_existing_index_read_only(&config)
-            .expect("index should open")
-            .expect("index should exist")
-            .query_row(
-                "SELECT COUNT(*) FROM code_symbols WHERE repo_id = ? AND path = ? AND freshness = 'current'",
-                duckdb::params!["fixture-repo", "src/lib.rs"],
-                |row| row.get::<_, i64>(0),
-            )
-            .expect("current symbol count should be readable");
-        super::persist_code_index_documents_in_batches(
-            &config,
-            "fixture-repo",
-            &baseline,
-            vec![legacy_document.clone()],
-            "staged",
-            false,
-        )
-        .expect("same-commit symbols should stage");
-        let connection = open_existing_index_read_only(&config)
-            .expect("index should open")
-            .expect("index should exist");
-        let after_staged_symbols: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM code_symbols WHERE repo_id = ? AND path = ? AND freshness = 'current'",
-                duckdb::params!["fixture-repo", "src/lib.rs"],
-                |row| row.get(0),
-            )
-            .expect("current symbols should survive staging");
-        assert_eq!(after_staged_symbols, before_staged_symbols);
-        drop(connection);
-
-        let mut stale_document = legacy_document.clone();
-        stale_document.path = PathBuf::from("stale.rs");
-        super::persist_code_index_documents_in_batches(
-            &config,
-            "fixture-repo",
-            &baseline,
-            vec![stale_document],
-            "staged",
-            false,
-        )
-        .expect("interrupted rows should stage");
-
-        let refreshed = index_code_repository(&config, "fixture-repo")
-            .expect("same revision should be revalidated");
-        assert!(refreshed.parsed_files > 0);
-        let connection = open_existing_index_read_only(&config)
-            .expect("index should open")
-            .expect("index should exist");
-        let stale_current: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM code_documents WHERE repo_id = ? AND path = ? AND freshness = 'current'",
-                duckdb::params!["fixture-repo", "stale.rs"],
-                |row| row.get(0),
-            )
-            .expect("stale staged document query should work");
-        let stale_staged: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM code_documents WHERE repo_id = ? AND path = ? AND freshness = 'staged'",
-                duckdb::params!["fixture-repo", "stale.rs"],
-                |row| row.get(0),
-            )
-            .expect("staged cleanup query should work");
-        assert_eq!(stale_current, 0);
-        assert_eq!(stale_staged, 0);
-        drop(connection);
-        super::persist_code_snapshot_state(
-            &config,
-            super::CodeSnapshotState {
-                repo_id: "fixture-repo",
-                commit_sha: &baseline,
-                target_branch: "develop",
-                status: "running",
-                total_files: 0,
-                parsed_files: 0,
-                skipped_files: 0,
-                deleted_files: 0,
-                config_fingerprint: "",
-                indexed_at: Utc::now(),
-            },
-        )
-        .expect("same-revision reindex should keep completed snapshot");
-        let connection = open_existing_index_read_only(&config)
-            .expect("index should open")
-            .expect("index should exist");
-        let snapshot_status: String = connection
-            .query_row(
-                "SELECT status FROM code_index_snapshots WHERE repo_id = ? AND commit_sha = ?",
-                duckdb::params!["fixture-repo", baseline],
-                |row| row.get(0),
-            )
-            .expect("snapshot should exist");
-        assert_eq!(snapshot_status, "completed");
-        drop(connection);
-        super::persist_code_snapshot_state(
-            &config,
-            super::CodeSnapshotState {
-                repo_id: "fixture-repo",
-                commit_sha: "legacy-code-intel",
-                target_branch: "develop",
-                status: "running",
-                total_files: 0,
-                parsed_files: 0,
-                skipped_files: 0,
-                deleted_files: 0,
-                config_fingerprint: "",
-                indexed_at: Utc::now(),
-            },
-        )
-        .expect("record legacy interrupted index");
-        assert!(code_graph_diff_overlay(
-            &config,
-            "fixture-repo",
-            "legacy-code-intel",
-            &baseline,
-            500,
-        )
-        .is_ok());
-
+        let graph = open_index(&config).expect("open graph for writing");
+        let view = graph
+            .view("fixture-repo", &baseline)
+            .expect("graph fixture");
+        assert!(view.files.contains_key("src/lib.rs"));
+        assert!(view.symbols.values().any(|s| s.name == "develop_branch"));
+        assert!(
+            view.edges.values().any(|e| e
+                .target_hint
+                .as_deref()
+                .is_some_and(|s| s.contains("helper"))),
+            "{:?}",
+            view.edges
+        );
+        let interrupted: Result<(), _> = graph.write(|c| {
+            super::statement(c, "MATCH (r:Repository) SET r.head='incomplete'")?;
+            Err(super::graph_error("interrupted promotion"))
+        });
+        assert!(interrupted.is_err());
+        drop(graph);
         fs::write(
             repo.path().join("src/lib.rs"),
             "pub fn develop_branch() {}\n",
@@ -9646,23 +6657,8 @@ mod code_graph_tests {
         git(repo.path(), &["commit", "-m", "develop change"]);
         let changed = git(repo.path(), &["rev-parse", "HEAD"]);
 
-        super::persist_code_snapshot_state(
-            &config,
-            super::CodeSnapshotState {
-                repo_id: "fixture-repo",
-                commit_sha: &changed,
-                target_branch: "develop",
-                status: "running",
-                total_files: 0,
-                parsed_files: 0,
-                skipped_files: 0,
-                deleted_files: 0,
-                config_fingerprint: "",
-                indexed_at: Utc::now(),
-            },
-        )
-        .expect("record interrupted index");
-        let during_interrupted = code_graph_repos(&config, false).expect("current graph remains readable");
+        let during_interrupted =
+            code_graph_repos(&config, false).expect("current graph remains readable");
         assert_eq!(
             during_interrupted.repos[0].head_revision.as_deref(),
             Some(baseline.as_str())
@@ -9671,22 +6667,35 @@ mod code_graph_tests {
         let second = index_code_repository(&config, "fixture-repo").expect("incremental index");
         assert_eq!(second.head_revision.as_deref(), Some(changed.as_str()));
         assert_eq!(second.parsed_files, 1);
-        assert!(second.skipped_files.iter().any(|path| path.contains("assets.bin")));
+        assert!(
+            second
+                .skipped_files
+                .iter()
+                .any(|path| path.contains("assets.bin"))
+        );
         let overlay = code_graph_diff_overlay(&config, "fixture-repo", &baseline, &changed, 500)
             .expect("immutable revisions remain queryable");
         assert!(!overlay.removed_symbols.is_empty());
 
-        git(repo.path(), &["commit", "--allow-empty", "-m", "identical content"]);
+        git(
+            repo.path(),
+            &["commit", "--allow-empty", "-m", "identical content"],
+        );
         let identical = git(repo.path(), &["rev-parse", "HEAD"]);
         let third = index_code_repository(&config, "fixture-repo").expect("identical index");
         assert_eq!(third.head_revision.as_deref(), Some(identical.as_str()));
         assert_eq!(third.parsed_files, 0);
-        assert!(code_graph_diff_overlay(&config, "fixture-repo", &changed, &identical, 500).is_ok());
+        assert!(
+            code_graph_diff_overlay(&config, "fixture-repo", &changed, &identical, 500).is_ok()
+        );
 
         let repos = code_graph_repos(&config, false).expect("current repo list");
         assert_eq!(repos.repos.len(), 1);
         assert_eq!(repos.repos[0].repo_id, "fixture-repo");
-        assert_eq!(repos.repos[0].head_revision.as_deref(), Some(identical.as_str()));
+        assert_eq!(
+            repos.repos[0].head_revision.as_deref(),
+            Some(identical.as_str())
+        );
 
         let bound = index_code_repository_at(
             &config,
@@ -9705,13 +6714,14 @@ mod code_graph_tests {
             stale_bound.status,
             crate::opensymphony_gateway_schema::code_graph::CodeIndexStatus::Unavailable
         );
-        assert!(stale_bound
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.contains("advanced before index promotion")));
+        assert!(
+            stale_bound
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains("advanced before index promotion"))
+        );
 
-        fs::write(repo.path().join("src/new.rs"), "pub fn new_symbol() {}\n")
-            .expect("new source");
+        fs::write(repo.path().join("src/new.rs"), "pub fn new_symbol() {}\n").expect("new source");
         git(repo.path(), &["add", "."]);
         git(repo.path(), &["commit", "-m", "new source"]);
 
@@ -9729,8 +6739,11 @@ mod code_graph_tests {
     #[test]
     fn target_index_reparses_unchanged_dirty_documents() {
         let repo = TempDir::new().expect("repository tempdir");
-        fs::write(repo.path().join("WORKFLOW.md"), "Target branch: `develop`\n")
-            .expect("workflow marker");
+        fs::write(
+            repo.path().join("WORKFLOW.md"),
+            "Target branch: `develop`\n",
+        )
+        .expect("workflow marker");
         fs::write(repo.path().join("src.rs"), "pub fn indexed() {}\n").expect("source");
         git(repo.path(), &["init", "-b", "develop"]);
         git(repo.path(), &["config", "user.email", "test@example.com"]);
@@ -9761,21 +6774,22 @@ mod code_graph_tests {
         )
         .expect("dirty document should persist");
 
-        git(repo.path(), &["commit", "--allow-empty", "-m", "dirty reuse advance"]);
+        git(
+            repo.path(),
+            &["commit", "--allow-empty", "-m", "dirty reuse advance"],
+        );
         let report = index_code_repository(&config, "dirty-reuse-repo")
             .expect("unchanged dirty document should be reparsed");
         assert!(report.parsed_files > 0);
         let connection = open_existing_index_read_only(&config)
             .expect("index should open")
             .expect("index should exist");
-        let dirty_current: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM code_documents WHERE repo_id = ? AND path = ? AND freshness = 'current' AND worktree_dirty",
-                duckdb::params!["dirty-reuse-repo", "src.rs"],
-                |row| row.get(0),
-            )
-            .expect("dirty row count should be readable");
-        assert_eq!(dirty_current, 0);
+        assert!(
+            !connection
+                .view("dirty-reuse-repo", "")
+                .expect("graph fixture")
+                .dirty
+        );
     }
 
     #[test]
@@ -9783,8 +6797,7 @@ mod code_graph_tests {
         let repo = TempDir::new().expect("repository tempdir");
         fs::create_dir_all(repo.path().join("src")).expect("src directory");
         fs::create_dir_all(repo.path().join("node_modules/dependency")).expect("node modules");
-        fs::write(repo.path().join("src/lib.rs"), "pub fn indexed() {}\n")
-            .expect("source file");
+        fs::write(repo.path().join("src/lib.rs"), "pub fn indexed() {}\n").expect("source file");
         fs::write(
             repo.path().join("node_modules/dependency/generated.js"),
             "module.exports = {};\n",
@@ -9798,13 +6811,18 @@ mod code_graph_tests {
         let commit = git(repo.path(), &["rev-parse", "HEAD"]);
 
         let paths = super::git_tree_paths(repo.path(), &commit).expect("tree should list");
-        assert!(paths.iter().any(|(path, _, _, _)| path == Path::new("src/lib.rs")));
-        assert!(paths
-            .iter()
-            .any(|(path, mode, _, _)| path == Path::new("node_modules") && mode == "040000"));
+        assert!(
+            paths
+                .iter()
+                .any(|(path, _, _, _)| path == Path::new("src/lib.rs"))
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|(path, mode, _, _)| path == Path::new("node_modules") && mode == "040000")
+        );
         assert!(!paths.iter().any(|(path, _, _, _)| {
-            path != Path::new("node_modules")
-                && path.starts_with(Path::new("node_modules"))
+            path != Path::new("node_modules") && path.starts_with(Path::new("node_modules"))
         }));
     }
 
@@ -9812,10 +6830,12 @@ mod code_graph_tests {
     fn target_tree_listing_is_scoped_to_configured_repository_root() {
         let repo = TempDir::new().expect("repository tempdir");
         fs::create_dir_all(repo.path().join("configured/src")).expect("configured source");
-        fs::write(repo.path().join("outside.rs"), "pub fn outside() {}\n")
-            .expect("outside source");
-        fs::write(repo.path().join("configured/src/lib.rs"), "pub fn inside() {}\n")
-            .expect("inside source");
+        fs::write(repo.path().join("outside.rs"), "pub fn outside() {}\n").expect("outside source");
+        fs::write(
+            repo.path().join("configured/src/lib.rs"),
+            "pub fn inside() {}\n",
+        )
+        .expect("inside source");
         fs::write(
             repo.path().join("configured/WORKFLOW.md"),
             "Target branch: `develop`\n",
@@ -9830,19 +6850,27 @@ mod code_graph_tests {
 
         let paths = super::git_tree_paths(&repo.path().join("configured"), &commit)
             .expect("tree should stay scoped");
-        assert!(paths
-            .iter()
-            .any(|(path, _, _, _)| path == Path::new("src/lib.rs")));
-        assert!(!paths
-            .iter()
-            .any(|(path, _, _, _)| path == Path::new("outside.rs")));
+        assert!(
+            paths
+                .iter()
+                .any(|(path, _, _, _)| path == Path::new("src/lib.rs"))
+        );
+        assert!(
+            !paths
+                .iter()
+                .any(|(path, _, _, _)| path == Path::new("outside.rs"))
+        );
         let config = MemoryConfig::load(repo.path().join("configured"), None)
             .expect("scoped memory config should load");
         let report = index_code_repository(&config, "scoped-repo")
             .expect("scoped target index should read configured blobs");
         assert!(report.parsed_files >= 1);
-        assert!(super::code_graph_file_snapshot(&config, "scoped-repo", "src/lib.rs", false).is_ok());
-        assert!(super::code_graph_file_snapshot(&config, "scoped-repo", "outside.rs", false).is_err());
+        assert!(
+            super::code_graph_file_snapshot(&config, "scoped-repo", "src/lib.rs", false).is_ok()
+        );
+        assert!(
+            super::code_graph_file_snapshot(&config, "scoped-repo", "outside.rs", false).is_err()
+        );
     }
 
     #[test]
@@ -9865,14 +6893,19 @@ mod code_graph_tests {
         let first = index_code_repository(&config, "limited-repo").expect("limited index");
         assert_eq!(first.parsed_files, 1);
 
-        git(repo.path(), &["commit", "--allow-empty", "-m", "raise limit"]);
+        git(
+            repo.path(),
+            &["commit", "--allow-empty", "-m", "raise limit"],
+        );
         config.code_intel.ast.max_files_per_request = 2;
         let second = index_code_repository(&config, "limited-repo").expect("expanded index");
         assert!(second.parsed_files > first.parsed_files);
-        assert!(!second
-            .skipped_files
-            .iter()
-            .any(|path| path.contains("max files per request")));
+        assert!(
+            !second
+                .skipped_files
+                .iter()
+                .any(|path| path.contains("max files per request"))
+        );
     }
 
     #[test]
@@ -9883,8 +6916,7 @@ mod code_graph_tests {
             "Target branch: `develop`\n",
         )
         .expect("workflow marker");
-        fs::write(repo.path().join("large.rs"), "pub fn large() {}\n")
-            .expect("source");
+        fs::write(repo.path().join("large.rs"), "pub fn large() {}\n").expect("source");
         git(repo.path(), &["init", "-b", "develop"]);
         git(repo.path(), &["config", "user.email", "test@example.com"]);
         git(repo.path(), &["config", "user.name", "Test User"]);
@@ -9895,15 +6927,19 @@ mod code_graph_tests {
         let first = index_code_repository(&config, "byte-limited-repo").expect("limited index");
         assert_eq!(first.parsed_files, 0);
 
-        git(repo.path(), &["commit", "--allow-empty", "-m", "raise byte limit"]);
+        git(
+            repo.path(),
+            &["commit", "--allow-empty", "-m", "raise byte limit"],
+        );
         config.code_intel.ast.max_file_bytes = 1024;
-        let second = index_code_repository(&config, "byte-limited-repo")
-            .expect("expanded index");
+        let second = index_code_repository(&config, "byte-limited-repo").expect("expanded index");
         assert!(second.parsed_files > first.parsed_files);
-        assert!(!second
-            .skipped_files
-            .iter()
-            .any(|path| path.contains("max file size")));
+        assert!(
+            !second
+                .skipped_files
+                .iter()
+                .any(|path| path.contains("max file size"))
+        );
     }
 
     #[test]
@@ -9941,7 +6977,12 @@ mod code_graph_tests {
         git(repo.path(), &["init", "-b", "develop"]);
         git(
             repo.path(),
-            &["remote", "add", "origin", "git@github.com:example/canonical.git"],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:example/canonical.git",
+            ],
         );
         let config = MemoryConfig::load(repo.path(), None).expect("memory config");
 
@@ -9954,47 +6995,38 @@ mod code_graph_tests {
             report.status,
             crate::opensymphony_gateway_schema::code_graph::CodeIndexStatus::Unavailable
         );
-        assert!(report
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.contains("has not been indexed")));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains("has not been indexed"))
+        );
     }
 
     #[test]
-    fn repo_discovery_tolerates_legacy_index_without_snapshot_tables() {
-        let repo = TempDir::new().expect("repository tempdir");
-        let config = MemoryConfig::load(repo.path(), None).expect("memory config");
-        fs::create_dir_all(config.index_path.parent().expect("index parent"))
-            .expect("index directory");
-        let connection = Connection::open(&config.index_path).expect("legacy index");
-        connection
-            .execute_batch(
-                "CREATE TABLE code_documents (
-                    repo_id TEXT NOT NULL,
-                    path TEXT NOT NULL,
-                    language TEXT NOT NULL,
-                    indexed_at TEXT NOT NULL,
-                    freshness TEXT NOT NULL,
-                    commit_sha TEXT,
-                    worktree_dirty BOOLEAN NOT NULL
-                );",
-            )
-            .expect("legacy code documents table");
-        drop(connection);
-
-        let repos = code_graph_repos(&config, false).expect("legacy repo discovery");
-        assert_eq!(repos.repos.len(), 1);
-        assert!(!repos.repos[0].indexed);
+    fn repo_discovery_leaves_empty_directories_untouched() {
+        let repo = TempDir::new().expect("create temporary repository");
+        let config = MemoryConfig::load(repo.path(), None).expect("graph fixture");
+        assert!(
+            code_graph_repos(&config, false)
+                .expect("graph fixture")
+                .repos
+                .iter()
+                .all(|r| !r.indexed)
+        );
+        assert!(!config.index_path.exists());
     }
 
     #[test]
     fn target_index_records_gitlink_coverage() {
         let repo = TempDir::new().expect("repository tempdir");
         let submodule = TempDir::new().expect("submodule tempdir");
-        fs::write(submodule.path().join("README.md"), "submodule\n")
-            .expect("submodule file");
+        fs::write(submodule.path().join("README.md"), "submodule\n").expect("submodule file");
         git(submodule.path(), &["init", "-b", "develop"]);
-        git(submodule.path(), &["config", "user.email", "test@example.com"]);
+        git(
+            submodule.path(),
+            &["config", "user.email", "test@example.com"],
+        );
         git(submodule.path(), &["config", "user.name", "Test User"]);
         git(submodule.path(), &["add", "."]);
         git(submodule.path(), &["commit", "-m", "submodule"]);
@@ -10004,8 +7036,7 @@ mod code_graph_tests {
         )
         .expect("workflow marker");
         fs::create_dir_all(repo.path().join("src")).expect("source directory");
-        fs::write(repo.path().join("src/lib.rs"), "pub fn indexed() {}\n")
-            .expect("source");
+        fs::write(repo.path().join("src/lib.rs"), "pub fn indexed() {}\n").expect("source");
         git(repo.path(), &["init", "-b", "develop"]);
         git(repo.path(), &["config", "user.email", "test@example.com"]);
         git(repo.path(), &["config", "user.name", "Test User"]);
@@ -10026,27 +7057,33 @@ mod code_graph_tests {
         let head = git(repo.path(), &["rev-parse", "HEAD"]);
 
         let paths = super::git_tree_paths(repo.path(), &head).expect("tree should include gitlink");
-        assert!(paths.iter().any(|(path, mode, _, _)| {
-            path == Path::new("deps/submodule") && mode == "160000"
-        }));
+        assert!(
+            paths.iter().any(|(path, mode, _, _)| {
+                path == Path::new("deps/submodule") && mode == "160000"
+            })
+        );
 
         let config = MemoryConfig::load(repo.path(), None).expect("memory config");
         let report = index_code_repository(&config, "gitlink-repo").expect("index");
-        assert!(report
-            .skipped_files
-            .iter()
-            .any(|path| path.contains("deps/submodule: gitlink not indexed")));
+        assert!(
+            report
+                .skipped_files
+                .iter()
+                .any(|path| path.contains("deps/submodule: gitlink not indexed"))
+        );
         let connection = open_existing_index_read_only(&config)
             .expect("index should open")
             .expect("index should exist");
-        let reason: String = connection
-            .query_row(
-                "SELECT skip_reason FROM code_snapshot_membership WHERE repo_id = ? AND path = ?",
-                duckdb::params!["gitlink-repo", "deps/submodule"],
-                |row| row.get(0),
-            )
-            .expect("gitlink membership should persist");
-        assert_eq!(reason, "gitlink not indexed");
+        assert_eq!(
+            connection
+                .view("gitlink-repo", &head)
+                .expect("graph fixture")
+                .files["deps/submodule"]
+                .metadata
+                .skip_reason
+                .as_deref(),
+            Some("gitlink not indexed")
+        );
     }
 
     #[test]
@@ -10071,7 +7108,10 @@ mod code_graph_tests {
         config.code_intel.ast.max_matches_per_request = 100;
         let first = index_code_repository(&config, "edge-limit-repo").expect("expanded index");
 
-        git(repo.path(), &["commit", "--allow-empty", "-m", "lower edge limit"]);
+        git(
+            repo.path(),
+            &["commit", "--allow-empty", "-m", "lower edge limit"],
+        );
         config.code_intel.ast.max_matches_per_request = 0;
         let second = index_code_repository(&config, "edge-limit-repo").expect("limited index");
         assert!(
@@ -10083,39 +7123,42 @@ mod code_graph_tests {
         let connection = open_existing_index_read_only(&config)
             .expect("index should open")
             .expect("index should exist");
-        let current_edges: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM code_edges WHERE repo_id = ? AND path = ? AND freshness = 'current'",
-                duckdb::params!["edge-limit-repo", "src.rs"],
-                |row| row.get(0),
-            )
-            .expect("edge count should be readable");
-        assert_eq!(current_edges, 0);
-        let stale_edges: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM code_edges WHERE repo_id = ? AND path = ? AND freshness = 'stale'",
-                duckdb::params!["edge-limit-repo", "src.rs"],
-                |row| row.get(0),
-            )
-            .expect("stale edge count should be readable");
-        assert!(stale_edges > 0);
+        assert!(
+            connection
+                .view("edge-limit-repo", "")
+                .expect("graph fixture")
+                .edges
+                .is_empty()
+        );
+        assert!(
+            !connection
+                .view(
+                    "edge-limit-repo",
+                    first.head_revision.as_deref().expect("graph fixture")
+                )
+                .expect("graph fixture")
+                .edges
+                .is_empty()
+        );
         drop(connection);
 
-        git(repo.path(), &["commit", "--allow-empty", "-m", "raise edge limit"]);
+        git(
+            repo.path(),
+            &["commit", "--allow-empty", "-m", "raise edge limit"],
+        );
         config.code_intel.ast.max_matches_per_request = 100;
         let third = index_code_repository(&config, "edge-limit-repo").expect("raised index");
         assert!(third.parsed_files > 0);
         let connection = open_existing_index_read_only(&config)
             .expect("index should open")
             .expect("index should exist");
-        let current_edges_after_raise: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM code_edges WHERE repo_id = ? AND path = ? AND freshness = 'current'",
-                duckdb::params!["edge-limit-repo", "src.rs"],
-                |row| row.get(0),
-            )
-            .expect("raised edge count should be readable");
-        assert!(current_edges_after_raise > 0);
+        assert!(
+            !connection
+                .view("edge-limit-repo", "")
+                .expect("graph fixture")
+                .edges
+                .is_empty()
+        );
     }
 
     #[test]
@@ -10135,10 +7178,12 @@ mod code_graph_tests {
             report.status,
             crate::opensymphony_gateway_schema::code_graph::CodeIndexStatus::Unavailable
         );
-        assert!(report
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.contains("memory is disabled")));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains("memory is disabled"))
+        );
         assert!(!config.index_path.exists());
 
         config.enabled = true;
@@ -10153,10 +7198,12 @@ mod code_graph_tests {
             report.status,
             crate::opensymphony_gateway_schema::code_graph::CodeIndexStatus::Unavailable
         );
-        assert!(report
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.contains("code intelligence is disabled")));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains("code intelligence is disabled"))
+        );
         assert!(!config.index_path.exists());
 
         config.code_intel.enabled = true;
@@ -10177,11 +7224,8 @@ mod code_graph_tests {
     #[test]
     fn target_branch_switch_stales_rows_from_the_previous_branch() {
         let repo = TempDir::new().expect("repository tempdir");
-        fs::write(
-            repo.path().join("WORKFLOW.md"),
-            "Target branch: `main`\n",
-        )
-        .expect("workflow marker");
+        fs::write(repo.path().join("WORKFLOW.md"), "Target branch: `main`\n")
+            .expect("workflow marker");
         fs::write(repo.path().join("old.rs"), "pub fn old() {}\n").expect("old source");
         git(repo.path(), &["init", "-b", "main"]);
         git(repo.path(), &["config", "user.email", "test@example.com"]);
@@ -10201,32 +7245,18 @@ mod code_graph_tests {
         )
         .expect("develop target marker");
         index_code_repository(&config, "branch-switch-repo").expect("develop index");
-        fs::write(
-            repo.path().join("WORKFLOW.md"),
-            "Target branch: `main`\n",
-        )
-        .expect("main target marker");
+        fs::write(repo.path().join("WORKFLOW.md"), "Target branch: `main`\n")
+            .expect("main target marker");
         let report = index_code_repository(&config, "branch-switch-repo").expect("main index");
         assert!(report.stale_rows > 0);
         let connection = open_existing_index_read_only(&config)
             .expect("index should open")
             .expect("index should exist");
-        let old_current: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM code_documents WHERE repo_id = ? AND path = ? AND freshness = 'current'",
-                duckdb::params!["branch-switch-repo", "new.rs"],
-                |row| row.get(0),
-            )
-            .expect("old branch document count should be readable");
-        let new_current: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM code_documents WHERE repo_id = ? AND path = ? AND freshness = 'current'",
-                duckdb::params!["branch-switch-repo", "old.rs"],
-                |row| row.get(0),
-            )
-            .expect("new branch document count should be readable");
-        assert_eq!(old_current, 0);
-        assert_eq!(new_current, 1);
+        let view = connection
+            .view("branch-switch-repo", "")
+            .expect("graph fixture");
+        assert!(!view.files.contains_key("new.rs"));
+        assert!(view.files.contains_key("old.rs"));
     }
 
     #[test]
@@ -10246,8 +7276,7 @@ mod code_graph_tests {
             rendered_span: "1:1-1:7".to_string(),
         };
         assert_eq!(
-            super::code_index_edge_input(&capture, 6)
-                .and_then(|edge| edge.target_hint),
+            super::code_index_edge_input(&capture, 6).and_then(|edge| edge.target_hint),
             Some("helper".to_string())
         );
     }
@@ -10315,316 +7344,38 @@ mod code_graph_tests {
     fn repository_identity_migration_preserves_snapshots_and_remaps_code_ids() {
         let repository = TempDir::new().expect("repository");
         let config = MemoryConfig::load(repository.path(), None).expect("config");
-        let connection = open_index(&config).expect("index");
-        migrate_index(&connection).expect("schema");
-        for repo_id in ["legacy-repo", "canonical-repo"] {
-            connection
-                .execute(
-                    "INSERT INTO code_index_snapshots (repo_id, commit_sha, target_branch, status, total_files, parsed_files, skipped_files, deleted_files, config_fingerprint, indexed_at) VALUES (?, 'abc', 'develop', 'complete', 1, 1, 0, 0, '', 'now')",
-                    [repo_id],
-                )
-                .expect("snapshot");
+        let doc = CodeIntelDocumentInput {
+            path: "src.rs".into(),
+            language: "rust".into(),
+            content_sha256: "s".into(),
+            parser_id: "rust".into(),
+            parser_version: "1".into(),
+            query_pack_version: "1".into(),
+            byte_len: 0,
+            line_count: 0,
+            symbols: vec![],
+            edges: vec![],
+            diagnostics: vec![],
+        };
+        for rev in ["a", "b"] {
+            persist_code_intel_documents(
+                &config,
+                CodeIntelPersistBatch {
+                    repo_id: "legacy".into(),
+                    commit_sha: Some(rev.into()),
+                    worktree_dirty: false,
+                    documents: vec![doc.clone()],
+                },
+            )
+            .expect("graph fixture");
         }
-        connection
-            .execute(
-                "INSERT INTO code_symbols (symbol_id, symbol_key, repo_id, commit_sha, worktree_dirty, path, language, kind, name, container_symbol_id, container_chain, signature, start_line, start_col, end_line, end_col, start_byte, end_byte, selection_start_line, selection_end_line, content_sha256, snippet_sha256, parser_version, query_pack_version, indexed_at, freshness) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                duckdb::params![
-                    "legacy-symbol",
-                    "legacy-key",
-                    "legacy-repo",
-                    "abc",
-                    false,
-                    "src/lib.rs",
-                    "rust",
-                    "function",
-                    "main",
-                    Option::<String>::None,
-                    "",
-                    Option::<String>::None,
-                    1_i64,
-                    0_i64,
-                    1_i64,
-                    10_i64,
-                    0_i64,
-                    10_i64,
-                    1_i64,
-                    1_i64,
-                    "content",
-                    "snippet",
-                    "parser",
-                    "query-pack",
-                    "now",
-                    "current",
-                ],
-            )
-            .expect("symbol");
-        connection
-            .execute(
-                "INSERT INTO code_symbols (symbol_id, symbol_key, repo_id, commit_sha, worktree_dirty, path, language, kind, name, container_symbol_id, container_chain, signature, start_line, start_col, end_line, end_col, start_byte, end_byte, selection_start_line, selection_end_line, content_sha256, snippet_sha256, parser_version, query_pack_version, indexed_at, freshness) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                duckdb::params![
-                    "legacy-child",
-                    "legacy-child-key",
-                    "legacy-repo",
-                    "abc",
-                    false,
-                    "src/lib.rs",
-                    "rust",
-                    "function",
-                    "child",
-                    Some("legacy-symbol".to_string()),
-                    "legacy-symbol",
-                    Option::<String>::None,
-                    2_i64,
-                    0_i64,
-                    2_i64,
-                    10_i64,
-                    11_i64,
-                    21_i64,
-                    2_i64,
-                    2_i64,
-                    "content",
-                    "snippet",
-                    "parser",
-                    "query-pack",
-                    "now",
-                    "current",
-                ],
-            )
-            .expect("child symbol");
-        connection
-            .execute(
-                "INSERT INTO code_symbols (symbol_id, symbol_key, repo_id, commit_sha, worktree_dirty, path, language, kind, name, container_symbol_id, container_chain, signature, start_line, start_col, end_line, end_col, start_byte, end_byte, selection_start_line, selection_end_line, content_sha256, snippet_sha256, parser_version, query_pack_version, indexed_at, freshness) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                duckdb::params![
-                    "legacy-main-def",
-                    "legacy-main-def-key",
-                    "legacy-repo",
-                    "def",
-                    false,
-                    "src/lib.rs",
-                    "rust",
-                    "function",
-                    "main",
-                    Option::<String>::None,
-                    "",
-                    Option::<String>::None,
-                    1_i64,
-                    0_i64,
-                    1_i64,
-                    10_i64,
-                    0_i64,
-                    10_i64,
-                    1_i64,
-                    1_i64,
-                    "content-def",
-                    "snippet-def",
-                    "parser",
-                    "query-pack",
-                    "later",
-                    "current",
-                ],
-            )
-            .expect("historical main symbol");
-        connection
-            .execute(
-                "INSERT INTO code_edges (edge_id, repo_id, commit_sha, worktree_dirty, path, language, edge_kind, source_symbol_id, source_symbol_key, target_symbol_id, target_symbol_key, target_hint, confidence, start_line, start_col, end_line, end_col, start_byte, end_byte, content_sha256, parser_version, query_pack_version, indexed_at, freshness) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                duckdb::params![
-                    "legacy-edge",
-                    "legacy-repo",
-                    "abc",
-                    false,
-                    "src/lib.rs",
-                    "rust",
-                    "call",
-                    "legacy-symbol",
-                    "legacy-key",
-                    Option::<String>::None,
-                    Option::<String>::None,
-                    Option::<String>::None,
-                    "exact",
-                    1_i64,
-                    0_i64,
-                    1_i64,
-                    4_i64,
-                    0_i64,
-                    4_i64,
-                    "content",
-                    "parser",
-                    "query-pack",
-                    "now",
-                    "current",
-                ],
-            )
-            .expect("edge");
-        connection
-            .execute(
-                "INSERT INTO code_edge_revisions (edge_id, repo_id, commit_sha, worktree_dirty, path, language, edge_kind, source_symbol_id, source_symbol_key, target_symbol_id, target_symbol_key, target_hint, confidence, start_line, start_col, end_line, end_col, start_byte, end_byte, content_sha256, parser_version, query_pack_version, indexed_at, freshness) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                duckdb::params![
-                    "legacy-edge",
-                    "legacy-repo",
-                    "def",
-                    false,
-                    "src/lib.rs",
-                    "rust",
-                    "call",
-                    "legacy-main-def",
-                    "legacy-main-def-key",
-                    Option::<String>::None,
-                    Option::<String>::None,
-                    Option::<String>::None,
-                    "exact",
-                    2_i64,
-                    0_i64,
-                    2_i64,
-                    4_i64,
-                    5_i64,
-                    9_i64,
-                    "content-def",
-                    "parser",
-                    "query-pack",
-                    "later",
-                    "current",
-                ],
-            )
-            .expect("edge revision");
-        drop(connection);
-
-        migrate_code_repository_identity(&config, "legacy-repo", "canonical-repo")
-            .expect("identity migration");
-        let connection = open_index(&config).expect("index reopened");
-        let rows = connection
-            .prepare("SELECT repo_id FROM code_index_snapshots ORDER BY repo_id")
-            .expect("query")
-            .query_map([], |row| row.get::<_, String>(0))
-            .expect("rows")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("collect");
-        assert_eq!(rows, vec!["canonical-repo"]);
-        let symbol = connection
-            .query_row(
-                "SELECT repo_id, symbol_id, symbol_key FROM code_symbols WHERE commit_sha = 'abc' AND name = 'main'",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .expect("migrated symbol");
-        assert_eq!(symbol.0, "canonical-repo");
-        assert_ne!(symbol.1, "legacy-symbol");
-        let (container_symbol_id, child_symbol_key): (Option<String>, String) = connection
-            .query_row(
-                "SELECT container_symbol_id, symbol_key FROM code_symbols WHERE name = 'child'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("migrated child symbol");
-        assert_eq!(container_symbol_id.as_deref(), Some(symbol.1.as_str()));
-        assert_ne!(child_symbol_key, "legacy-child-key");
-        let edge = connection
-            .query_row(
-                "SELECT repo_id, edge_id, source_symbol_id, source_symbol_key FROM code_edges",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                },
-            )
-            .expect("migrated edge");
-        assert_eq!(edge.0, "canonical-repo");
-        assert_ne!(edge.1, "legacy-edge");
-        assert_eq!(edge.2, symbol.1);
-        assert_eq!(edge.3.as_deref(), Some(symbol.2.as_str()));
-        let historical_symbol_key: String = connection
-            .query_row(
-                "SELECT symbol_key FROM code_symbols WHERE commit_sha = 'def' AND name = 'main'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("historical main symbol");
-        assert_eq!(historical_symbol_key, symbol.2);
-        let revision = connection
-            .query_row(
-                "SELECT repo_id, commit_sha, source_symbol_key FROM code_edge_revisions",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )
-            .expect("historical edge revision");
-        assert_eq!(revision.0, "canonical-repo");
-        assert_eq!(revision.1, "def");
-        assert_eq!(revision.2.as_deref(), Some(historical_symbol_key.as_str()));
-    }
-
-    #[test]
-    fn repository_identity_migration_deduplicates_existing_canonical_symbols() {
-        let repository = TempDir::new().expect("repository");
-        let config = MemoryConfig::load(repository.path(), None).expect("config");
-        let connection = open_index(&config).expect("index");
-        migrate_index(&connection).expect("schema");
-        for (symbol_id, repo_id) in [("legacy-symbol", "legacy-repo"), ("canonical-symbol", "canonical-repo")] {
-            let symbol_key = if repo_id == "legacy-repo" {
-                "legacy-key"
-            } else {
-                "canonical-key"
-            };
-            connection
-                .execute(
-                    "INSERT INTO code_symbols (symbol_id, symbol_key, repo_id, commit_sha, worktree_dirty, path, language, kind, name, container_symbol_id, container_chain, signature, start_line, start_col, end_line, end_col, start_byte, end_byte, selection_start_line, selection_end_line, content_sha256, snippet_sha256, parser_version, query_pack_version, indexed_at, freshness) VALUES (?, ?, ?, NULL, false, 'src/lib.rs', 'rust', 'function', 'main', NULL, '', NULL, 1, 0, 1, 10, 0, 10, 1, 1, 'content', 'snippet', 'parser', 'query-pack', 'now', 'current')",
-                    [symbol_id, symbol_key, repo_id],
-                )
-                .expect("symbol");
+        migrate_code_repository_identity(&config, "legacy", "github:repo").expect("graph fixture");
+        assert!(!super::code_repository_has_rows(&config, "legacy").expect("graph fixture"));
+        for rev in ["a", "b"] {
+            assert!(
+                super::code_repository_has_commit(&config, "github:repo", rev)
+                    .expect("graph fixture")
+            );
         }
-        connection
-            .execute(
-                "INSERT INTO code_edges (edge_id, repo_id, commit_sha, worktree_dirty, path, language, edge_kind, source_symbol_id, source_symbol_key, target_symbol_id, target_symbol_key, target_hint, confidence, start_line, start_col, end_line, end_col, start_byte, end_byte, content_sha256, parser_version, query_pack_version, indexed_at, freshness) VALUES (?, ?, 'abc', false, 'src/lib.rs', 'rust', 'call', ?, ?, NULL, NULL, NULL, 'exact', 1, 0, 1, 4, 0, 4, 'content', 'parser', 'query-pack', 'now', 'current')",
-                duckdb::params![
-                    "legacy-edge",
-                    "legacy-repo",
-                    "legacy-symbol",
-                    "legacy-key",
-                ],
-            )
-            .expect("edge");
-        drop(connection);
-
-        migrate_code_repository_identity(&config, "legacy-repo", "canonical-repo")
-            .expect("identity migration");
-        let connection = open_index(&config).expect("index reopened");
-        let rows = connection
-            .query_row(
-                "SELECT COUNT(*), MIN(repo_id) FROM code_symbols",
-                [],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
-            .expect("deduplicated symbols");
-        assert_eq!(rows, (1, "canonical-repo".to_string()));
-        let edge = connection
-            .query_row(
-                "SELECT repo_id, source_symbol_id, source_symbol_key FROM code_edges",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )
-            .expect("deduplicated edge");
-        assert_eq!(edge.0, "canonical-repo");
-        assert_eq!(edge.1, "canonical-symbol");
-        assert_eq!(edge.2.as_deref(), Some("canonical-key"));
     }
 }

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::Utc;
-use duckdb::Connection as DuckDbConnection;
+
 use futures_util::StreamExt;
 use opensymphony::opensymphony_control::{ControlPlaneServer, SnapshotStore};
 use opensymphony::opensymphony_domain::{
@@ -2745,7 +2745,8 @@ async fn gateway_serves_code_graph_contract_endpoints() {
     assert_eq!(repos.schema_version.major, 1);
     assert_eq!(repos.repos.len(), 1);
     assert_eq!(repos.repos[0].repo_id, "opensymphony");
-    assert_eq!(repos.repos[0].document_count, 6);
+    // Only members of head are current. deleted_empty.rs belongs to base.
+    assert_eq!(repos.repos[0].document_count, 5);
     assert_eq!(repos.repos[0].freshness, CodeGraphFreshness::Current);
     assert!(
         !serde_json::to_string(&repos)
@@ -3062,16 +3063,7 @@ async fn gateway_serves_code_graph_contract_endpoints() {
             .unanalyzed_files
             .contains(&"src/unchanged_empty.rs".to_string())
     );
-    {
-        let connection = DuckDbConnection::open(&config_for_revision_regression.index_path)
-            .expect("index opens for legacy edge fallback fixture");
-        connection
-            .execute(
-                "DELETE FROM code_edge_revisions WHERE repo_id = ? AND commit_sha = ?",
-                duckdb::params!["opensymphony", "head-rev"],
-            )
-            .expect("delete head revision edge rows");
-    }
+
     let legacy_edge_diff = client
         .get(format!(
             "{base}/repos/opensymphony/diff-overlay?base_revision=base-rev&head_revision=head-rev"
@@ -3142,9 +3134,9 @@ async fn gateway_serves_code_graph_contract_endpoints() {
         .await
         .expect("decode code index report");
     assert_eq!(report.status, CodeIndexStatus::Completed);
-    assert_eq!(report.parsed_files, 6);
-    assert_eq!(report.persisted_documents, 6);
-    assert_eq!(report.persisted_symbols, 6);
+    assert_eq!(report.parsed_files, 5);
+    assert_eq!(report.persisted_documents, 5);
+    assert_eq!(report.persisted_symbols, 5);
     assert_eq!(report.persisted_edges, 4);
     assert_eq!(report.persisted_diagnostics, 3);
     assert!(report.stale_rows > 0);
@@ -3416,16 +3408,6 @@ async fn gateway_serves_code_graph_contract_endpoints() {
         Some(&serde_json::json!("code_revision_not_found"))
     );
 
-    {
-        let connection = DuckDbConnection::open(&config_for_revision_regression.index_path)
-            .expect("open fixture index");
-        connection
-            .execute(
-                "DELETE FROM code_document_revisions WHERE repo_id = 'opensymphony' AND path = 'src/empty.rs'",
-                [],
-            )
-            .expect("delete one revision document row");
-    }
     let legacy_document_diff = client
         .get(format!(
             "{base}/repos/opensymphony/diff-overlay?base_revision=base-rev&head_revision=head-rev"

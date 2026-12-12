@@ -1,0 +1,264 @@
+fn archived_capture(key: &str) -> StoredCapture {
+    let mut issue = fixture_issue();
+    issue.issue_key = key.into();
+    issue.title = format!("Maintenance {key}");
+    issue.concept_id = format!("issues/{key}");
+    issue.capsule_path = format!("issues/{key}.md").into();
+    issue.body = format!("# Maintenance {key}");
+    issue.visibility = MemoryVisibility::Public;
+    StoredCapture{issue,prs:vec![PullRequestEvidence{number:27,url:Some("https://github.com/team/app/pull/27".into()),
+        body:Some("Warning: Preserve parser diagnostics during fallback\nDecision: Keep revision membership immutable".into()),..Default::default()}],blocked_by:vec![]}
+}
+
+#[tokio::test]
+async fn graph_seed_works_without_linear_and_rejects_unreviewed_or_revoked_advice() {
+    let tmp = TempDir::new().expect("create temporary repository");
+    let config = config_for(tmp.path());
+    let db = open_index(&config).expect("open graph for writing");
+    let mut consumer = archived_capture("TEAM-2");
+    consumer.blocked_by.push("TEAM-1".into());
+    consumer.issue.body.push_str("\n## Engineering handoff\n#### Parser\n- Applies when: parsing Rust\n- Finding: Keep fallback diagnostics visible\n- Next check: run parser suite\n- Evidence: src/parser.rs");
+    db.write(|c| {
+        for item in [archived_capture("TEAM-1"), consumer] {
+            item.insert(c, "archive", "github:team/app")?;
+        }
+        statement(c, "MATCH (v:Capture) SET v.archived=true")
+    })
+    .expect("graph fixture");
+    assert_eq!(
+        db.read(
+            "MATCH (:Capture)-[:OFFERS]->(h:Handoff) RETURN h.finding",
+            vec![]
+        )
+        .expect("read handoff"),
+        vec![vec![param("Keep fallback diagnostics visible")]]
+    );
+    let req = |action| SeedRequest {
+        action,
+        job: None,
+        repository: Some("github:team/app"),
+        issues: &[],
+        github: false,
+        batch: 1,
+        profile: None,
+    };
+    let preview = seed_memory(&config, req("preview"))
+        .await
+        .expect("graph fixture");
+    assert_eq!(preview["archived"], 2);
+    let job = seed_memory(&config, req("run"))
+        .await
+        .expect("graph fixture");
+    assert_eq!(job["state"], "paused");
+    assert_eq!(job["requests"], 0);
+    assert!(seed_memory(&config, req("run")).await.is_err());
+    let job = seed_memory(
+        &config,
+        SeedRequest {
+            job: job["id"].as_str(),
+            ..req("resume")
+        },
+    )
+    .await
+    .expect("graph fixture");
+    assert_eq!(job["state"], "complete");
+    let claims = review_guidance(&config, "list", Some("TEAM-1"), None).expect("graph fixture");
+    assert_eq!(claims.as_array().expect("graph fixture").len(), 2);
+    let revision = claims[0]["revision"].as_str();
+    let observed = claims[0]["observed"]
+        .as_str()
+        .expect("observation")
+        .parse::<DateTime<Utc>>()
+        .expect("timestamp");
+    let history = graph_history(
+        &config,
+        "TEAM-1",
+        observed - chrono::Duration::microseconds(1),
+    )
+    .expect("history");
+    assert!(!history.to_string().contains(revision.expect("revision")));
+    assert!(
+        !brief(&config, "TEAM-1")
+            .expect("graph fixture")
+            .contains("Reviewed guidance")
+    );
+    review_guidance(&config, "accept", revision, None).expect("graph fixture");
+    assert!(
+        brief(&config, "TEAM-1")
+            .expect("graph fixture")
+            .contains("Reviewed guidance")
+    );
+    let public = MemoryScopeFilter {
+        max_visibility: Some(MemoryVisibility::Public),
+        ..Default::default()
+    };
+    assert!(
+        !brief_with_scope(&config, "TEAM-1", &public)
+            .expect("graph fixture")
+            .contains("Reviewed guidance")
+    );
+    let query = MemoryContextOptions::for_issue("TEAM-2", 5);
+    let context = context_for_issue_with_options(&config, &SourceFile::default(), &query)
+        .expect("graph fixture");
+    assert!(context.contains("Reviewed guidance"));
+    for access in [MemoryGraphAccess::Public, MemoryGraphAccess::AllAccessible] {
+        let graph = memory_graph_snapshot(&config, DEFAULT_MEMORY_GRAPH_BUNDLE_ID, access)
+            .expect("graph fixture");
+        assert_eq!(
+            graph.nodes.iter().any(|n| n.id.starts_with("claim:")),
+            access == MemoryGraphAccess::AllAccessible
+        );
+    }
+    assert!(review_guidance(&config, "accept", revision, None).is_err());
+    review_guidance(&config, "retire", revision, None).expect("graph fixture");
+    assert!(
+        !brief(&config, "TEAM-1")
+            .expect("graph fixture")
+            .contains("Reviewed guidance")
+    );
+    review_guidance(&config, "accept", claims[1]["revision"].as_str(), None)
+        .expect("graph fixture");
+    withdraw_memory_source_records(&config, "archive", "github:team/app").expect("graph fixture");
+    assert!(brief(&config, "TEAM-1").is_err());
+    assert_eq!(
+        review_guidance(&config, "list", None, None).expect("graph fixture"),
+        seed_json!([])
+    );
+}
+
+#[test]
+fn graph_transaction_rollback_and_archive_integrity() {
+    let tmp = TempDir::new().expect("create temporary repository");
+    let config = config_for(tmp.path());
+    let root = tmp.path().join("archive");
+    fs::create_dir(&root).expect("graph fixture");
+    let records=seed_json!([{"owner":"archive","repository":"github:team/app","archived":true,"capture":archived_capture("TEAM-1")}]).to_string();
+    let manifest = seed_json!({"version":1,"repository":"github:team/app","issues":1,"files":{"records.json":sha256_hex(&records)}});
+    fs::write(root.join("manifest.json"), manifest.to_string()).expect("graph fixture");
+    fs::write(root.join("records.json"), b"[]").expect("graph fixture");
+    assert!(migrate_graph(&config, &root, "import").is_err());
+    assert!(!config.index_path.exists());
+    fs::write(root.join("records.json"), records).expect("graph fixture");
+    for step in ["preflight", "import", "import", "verify", "activate"] {
+        assert_eq!(
+            migrate_graph(&config, &root, step).expect("graph fixture")["issues"],
+            1
+        );
+    }
+    assert!(migrate_graph(&config, &root, "activate").is_err());
+    let db = open_index(&config).expect("open graph for writing");
+    let failed: Result<(), MemoryError> = db.write(|c| {
+        archived_capture("TEAM-2").insert(c, "archive", "github:team/app")?;
+        Err(graph_error("injected failure"))
+    });
+    assert!(failed.is_err());
+    drop(db);
+    assert_eq!(
+        load_indexed_issues(&config).expect("graph fixture").len(),
+        1
+    );
+    assert!(brief(&config, "TEAM-1").is_ok());
+}
+
+#[test]
+fn graph_claims_require_supported_quotes_and_bounded_extraction() {
+    let excerpt = SourceExcerpt {
+        locator: "https://github.com/team/app/pull/2".into(),
+        revision: String::new(),
+        origin: "fixture".into(),
+        text: "Advice: Run the integration suite before release".into(),
+    };
+    let mut lesson = local_findings(&excerpt).pop().expect("graph fixture");
+    lesson.why = Some("inferred motivation".to_string());
+    assert!(validate_lesson(&lesson, &excerpt).is_err());
+    lesson.why = None;
+    lesson.quote = "Unsupported evidence".into();
+    assert!(validate_lesson(&lesson, &excerpt).is_err());
+    assert_eq!(clean_excerpt("password=sample\nclean"), "clean");
+    assert!(github_slug("github:org/../app").is_err());
+    let mut profile = ExtractionProfile {
+        endpoint: "http://localhost:9800/v1/chat/completions".into(),
+        key_env: "OPENSYMPHONY_SEED_KEY".into(),
+        model: "test".into(),
+        max_requests: 1,
+        max_input_tokens: 2000,
+        max_output_tokens: 500,
+        input_micros_per_million: 1000000,
+        output_micros_per_million: 2000000,
+        budget_micros: 3000,
+    };
+    assert_eq!(profile.reserve().expect("graph fixture"), 3000);
+    profile.endpoint = "http://example.com/".into();
+    assert!(profile.reserve().is_err());
+}
+
+#[test]
+fn graph_seed_joins_hard_wrapped_constraints_and_abstains_on_fragments() {
+    let excerpt = SourceExcerpt {
+        locator: "https://github.com/team/app/pull/1".into(),
+        revision: String::new(),
+        origin: "archive+git".into(),
+        text: clean_excerpt(
+            "Merge branch\n\nFailed reads must not advance cadence timestamps, or cooldown\nwould hide a missed update.\n\notherwise must not trigger\n",
+        ),
+    };
+    let claims = local_findings(&excerpt);
+    assert_eq!(claims.len(), 1);
+    assert_eq!(
+        claims[0].quote,
+        "Failed reads must not advance cadence timestamps, or cooldown would hide a missed update."
+    );
+}
+
+#[test]
+fn graph_withdrawal_and_conflict_preserve_independent_owner_data() {
+    let tmp = TempDir::new().expect("temp repo");
+    let config = config_for(tmp.path());
+    let db = open_index(&config).expect("open");
+    for owner in ["github:team/one", "github:team/two"] {
+        let mut cap = archived_capture("APP-22");
+        cap.issue.scope_refs.push(KnowledgeScope {
+            kind: KnowledgeScopeKind::Repository,
+            id: owner.to_string(),
+            label: None,
+        });
+        cap.issue
+            .changed_files
+            .push(PathBuf::from(if owner.ends_with("one") {
+                "src/first.rs"
+            } else {
+                "src/second.rs"
+            }));
+        db.write(|c| cap.insert(c, owner, owner))
+            .expect("register owner");
+    }
+    let allowed = MemoryScopeFilter {
+        authorized_repositories: Some(BTreeSet::from(["github:team/one".into()])),
+        ..Default::default()
+    };
+    assert_eq!(
+        scoped_issues(&config, None, &allowed).expect("scope")[0].changed_files,
+        vec![PathBuf::from("src/first.rs")]
+    );
+    let results =
+        related_by_paths_with_scope(&config, &["src/first.rs".into()], 1, &allowed).expect("paths");
+    assert_eq!(results[0].snippet, "Changed src/first.rs");
+    let mut conflict = archived_capture("APP-22");
+    conflict.issue.title = "Different meaning".into();
+    assert!(
+        db.write(|c| conflict.insert(c, "github:team/two", "github:team/two"))
+            .is_err()
+    );
+    withdraw_memory_repository_records(&config, "github:team/one").expect("withdraw");
+    assert!(
+        scoped_issues(&config, None, &allowed)
+            .expect("scope")
+            .is_empty()
+    );
+    let remaining = load_indexed_issues(&config).expect("remaining");
+    assert_eq!(
+        remaining[0].changed_files,
+        vec![PathBuf::from("src/second.rs")]
+    );
+    assert_eq!(remaining[0].title, "Maintenance APP-22");
+}

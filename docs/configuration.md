@@ -617,30 +617,22 @@ builds. OpenHands ChatGPT/Codex subscription adapter tests remain
 feature-gated. Use the smallest feature set for the path you are exercising:
 
 ```bash
-cargo check-system-duckdb \
+cargo check \
   --features openhands-subscription-credentials
 
-cargo test-system-duckdb \
+cargo test \
   --features openhands-subscription-credentials \
   subscription -- --nocapture
 
-cargo test-system-duckdb --test codex_app_server
+cargo test --test codex_app_server
 ```
 
 The old `codex-app-server-prototype` feature has been removed; local stdio
 harness capability, lifecycle, normalization, and benchmark checks run through
 normal OpenSymphony builds.
 
-To install a local `opensymphony` binary with subscription credentials enabled
-while using the system DuckDB development path:
-
-```bash
-export DUCKDB_LIB_DIR="/opt/homebrew/opt/duckdb/lib"
-export DUCKDB_INCLUDE_DIR="/opt/homebrew/opt/duckdb/include"
-export DYLD_LIBRARY_PATH="$DUCKDB_LIB_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-cargo install --path . --no-default-features \
-  --features duckdb-prebuilt,openhands-subscription-credentials
-```
+Install a local CLI with subscription credentials enabled using
+`cargo install --path . --features openhands-subscription-credentials`.
 
 For a local subscription-auth smoke test, establish the OpenAI ChatGPT/Codex
 subscription credential with the documented OpenHands SDK browser or device-code
@@ -860,7 +852,7 @@ opensymphony memory init
 ```
 
 This creates `.opensymphony/memory/memory.yaml` and updates `.gitignore` so only
-that shared config is tracked. Capsules, markdown indexes, DuckDB, source
+that shared config is tracked. Capsules, markdown indexes, LadybugDB, source
 snapshots, and runtime logs remain local:
 
 ```text
@@ -868,7 +860,7 @@ snapshots, and runtime logs remain local:
   memory.yaml
   issues/
   indexes/
-  memory.duckdb
+  memory.lbug
 ```
 
 `memory.yaml` contains policy plus learned structure. `memory init` seeds stable
@@ -879,7 +871,7 @@ narrative evidence:
 ```yaml
 memory_root: .opensymphony/memory
 visibility: private
-index_path: .opensymphony/memory/memory.duckdb
+index_path: .opensymphony/memory/memory.lbug
 confidence_threshold: 75
 markdown_indexes: true
 code_intel:
@@ -920,7 +912,7 @@ them can still be parsed when they pass path containment and resource limits.
 
 Private memory should stay out of source control. Commit
 `.opensymphony/memory/memory.yaml` and generated public docs when appropriate;
-do not commit issue capsules, markdown indexes, DuckDB, source snapshots, or
+do not commit issue capsules, markdown indexes, LadybugDB, source snapshots, or
 runtime state.
 
 ## OpenHands PR Review

@@ -15,14 +15,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: '0'
 
 jobs:
-  # Lint and test link the prebuilt DuckDB library instead of compiling the
-  # bundled C++ amalgamation (about 9 minutes per cold build). No Rust code is
-  # conditional on the DuckDB feature, so the bundled build is validated
-  # separately by rust-bundled only when it can change.
   rust-lint:
     runs-on: ubuntu-latest
-    env:
-      DUCKDB_DOWNLOAD_LIB: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -36,7 +30,7 @@ jobs:
       - name: fmt
         run: cargo fmt --all --check
       - name: clippy
-        run: cargo clippy --workspace --all-targets --no-default-features --features duckdb-prebuilt --timings -- -D warnings
+        run: cargo clippy --workspace --all-targets --timings -- -D warnings
       - name: upload build timings
         if: always()
         uses: actions/upload-artifact@v4
@@ -47,29 +41,21 @@ jobs:
 
   rust-test:
     runs-on: ubuntu-latest
-    env:
-      DUCKDB_DOWNLOAD_LIB: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # rust-cache prunes the library under target/duckdb-download before it
-      # saves, but keeps the libduckdb-sys build-script output that links
-      # against it. Drop that output so the build script downloads the library
-      # again; a cache miss has nothing to drop.
-      - name: restore downloaded DuckDB library
-        run: rm -rf target/debug/build/libduckdb-sys-* target/debug/.fingerprint/libduckdb-sys-*
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
       - name: build tests
-        run: cargo test --workspace --no-default-features --features duckdb-prebuilt --no-run --timings
+        run: cargo test --workspace --no-run --timings
       - name: test
-        run: cargo nextest run --workspace --no-default-features --features duckdb-prebuilt --profile ci
+        run: cargo nextest run --workspace --profile ci
       - name: doctests
-        run: cargo test --workspace --doc --no-default-features --features duckdb-prebuilt
+        run: cargo test --workspace --doc
       - name: test timing summary
         if: always()
         run: python3 scripts/ci/nextest_timing_summary.py target/nextest/ci/junit.xml >> "$GITHUB_STEP_SUMMARY"
@@ -103,7 +89,7 @@ jobs:
               - 'rust-toolchain*'
               - '.github/workflows/ci.yml'
 
-  # Default-feature (bundled DuckDB) build of the shipped library and binary.
+  # Default-feature (static LadybugDB) build of the shipped library and binary.
   # Runs on main and on PRs that change dependencies or build configuration,
   # matching the AGENTS.md rule for release-sensitive and dependency changes.
   rust-bundled:
@@ -116,7 +102,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: build (bundled DuckDB)
+      - name: build (static LadybugDB)
         run: cargo build --workspace --timings
       - name: upload build timings
         if: always()

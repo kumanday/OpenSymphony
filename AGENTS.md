@@ -254,42 +254,11 @@ The local MVP is a trusted-environment mode.
 
 ### Developer build acceleration
 
-DuckDB is bundled by default so `cargo install opensymphony`, release builds,
-and normal user builds do not require a separate system DuckDB installation.
-For iterative OpenSymphony development on this macOS/Homebrew environment,
-prefer the system-linked DuckDB aliases. They use the pinned Homebrew DuckDB
-installation, currently DuckDB `1.5.6`, and avoid both bundled source
-compilation and per-workspace download caches:
-
-```bash
-cargo check-system-duckdb
-cargo test-system-duckdb
-cargo test-system-duckdb --test memory
-cargo clippy-system-duckdb
-```
-
-If system DuckDB is unavailable, fall back to the downloaded prebuilt aliases:
-
-```bash
-cargo check-dev
-cargo test-dev
-cargo clippy-dev
-```
-
-The system aliases set `DUCKDB_LIB_DIR`, `DUCKDB_INCLUDE_DIR`, and
-`DYLD_LIBRARY_PATH` for the aliased command. The fallback aliases set
-`DUCKDB_DOWNLOAD_LIB=1` for the aliased command. Both alias families run Cargo
-with `--no-default-features --features duckdb-prebuilt`. `cargo fmt` is
-unaffected because it does not compile dependencies. If a fallback command must
-override `CARGO_TARGET_DIR`, use the default target directory or an absolute
-path. Because the system aliases link whatever Homebrew exposes at
-`/opt/homebrew/opt/duckdb`, verify `duckdb --version` is still the expected
-`1.5.6` after any Homebrew upgrade or unpin before trusting system-linked test
-results. Homebrew's `duckdb` formula has moved to the 2.x line, so a fresh
-`brew install duckdb` no longer provides `1.5.6`; use the `-dev` aliases until
-the host library matches. Before release-sensitive, packaging, or dependency changes, also run the
-default bundled-mode validation commands such as
-`cargo clippy --all-targets -- -D warnings` and `cargo test`.
+The Rust bindings and native LadybugDB library must use the same release.
+The workspace pins `LBUG_VERSION=0.23.1`. Use `cargo check`, `cargo test`
+and `cargo clippy --all-targets -- -D warnings`. For reproducible offline
+builds set `LBUG_LIBRARY_DIR` and `LBUG_INCLUDE_DIR` to the verified static
+library and headers. Keep the offline v3 extractor outside the product package.
 For any release version bump, keep the root crate and desktop app metadata in
 lock-step before tagging or publishing, including `apps/desktop/package.json`,
 `apps/desktop/src-tauri/Cargo.toml`, `apps/desktop/src-tauri/Cargo.lock`, and
@@ -371,7 +340,7 @@ When changing the pinned OpenHands assumptions, update `docs/sources.md`.
 - `docs/websocket-runtime.md`: wire contract and recovery behavior
 - `docs/workspace-and-lifecycle.md`: workspace ownership and hooks
 - `docs/linear-and-tools.md`: Linear integration and GraphQL helper assets
-- `docs/memory.md`: project memory capture, DuckDB indexing, documentation sync,
+- `docs/memory.md`: project memory capture, LadybugDB indexing, documentation sync,
   and archive guard design
 - `docs/code-intelligence.md`: agent and operator workflow for AST-backed code
   intelligence
@@ -379,7 +348,7 @@ When changing the pinned OpenHands assumptions, update `docs/sources.md`.
 - `docs/repository-layout.md`: crate ownership
 - `docs/deployment-modes.md`: local MVP and hosted follow-on
 - `docs/installer-and-distribution.md`: future signed installer, component
-  selection, update, and DuckDB runtime packaging strategy
+  selection, update, and LadybugDB runtime packaging strategy
 - `docs/configuration.md`: target repo bootstrap and runtime config
 - `docs/operations.md`: doctor, rehydration, diagnostics, packaging, and local ops
 - `docs/testing-and-operations.md`: test strategy and validation layers

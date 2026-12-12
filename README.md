@@ -326,19 +326,10 @@ See [Project Memory](docs/memory.md) for archive guards, YAML import/backfill,
 source schema, automation flags, and the distinction between CLI commands and
 template-managed agent skills.
 
-The memory index uses DuckDB's bundled build by default so local installs do not
-need a separate DuckDB system package. That choice adds compile time and binary
-size, but keeps the memory database portable for local-first operator workflows.
-Repository developers on macOS/Homebrew can use `cargo check-system-duckdb`,
-`cargo test-system-duckdb`, and `cargo clippy-system-duckdb` to build against a
-system DuckDB installation with `--no-default-features --features
-duckdb-prebuilt`. The expected system DuckDB version is `1.5.6`, pinned after
-installation; Homebrew's current `duckdb` formula is on the 2.x line, so use the
-fallback aliases when the host library does not match. That avoids both bundled source compilation and per-workspace
-download caches. The portable fallback aliases `cargo check-dev`,
-`cargo test-dev`, and `cargo clippy-dev` set `DUCKDB_DOWNLOAD_LIB=1` for the
-aliased command so they reuse a downloaded prebuilt libduckdb during iterative
-development. See [Installer and Distribution Strategy](docs/installer-and-distribution.md).
+Version 4 stores project memory, evidence, reviewed guidance and code snapshots
+in LadybugDB. Read the [migration and recapture guide](docs/graph-upgrade.md)
+before opening an existing project. The offline extractor runs on a frozen
+v3 archive. The v4 binary uses only the native graph engine.
 
 ## Architecture
 
@@ -400,7 +391,7 @@ installable crates.io package:
 |-----------|----------------|
 | `opensymphony_orchestrator` | Poll loop, scheduling, retries, state machine |
 | `opensymphony_linear` | GraphQL client for orchestrator-side Linear reads |
-| `opensymphony_memory` | Issue capsules, DuckDB memory index, docs sync, archive eligibility |
+| `opensymphony_memory` | Issue capsules, LadybugDB memory index, docs sync, archive eligibility |
 | `opensymphony_openhands` | REST/WebSocket client for agent runtime |
 | `opensymphony_workspace` | Workspace lifecycle, hooks, containment |
 | `opensymphony_control` | Control plane API and snapshot derivation |
@@ -520,9 +511,6 @@ contains the requested conversation.
 # Unit tests
 cargo test
 
-# Faster iterative development mode with prebuilt libduckdb
-cargo test-dev
-
 # Static validation
 opensymphony doctor
 
@@ -543,7 +531,7 @@ OPENSYMPHONY_LIVE_OPENHANDS=1 ./scripts/live_e2e.sh
 - [Multi-repository projects](docs/multi-repository.md) - Repository labels, parent integration, and rollout
 - [ACP harness](docs/acp.md) - Local agent profiles, operator requests, and recovery
 - [Deployment Modes](docs/deployment-modes.md) - Local vs hosted deployment
-- [Installer and Distribution Strategy](docs/installer-and-distribution.md) - Future signed installer shape and DuckDB packaging boundaries
+- [Installer and Distribution Strategy](docs/installer-and-distribution.md) - Future signed installer shape and LadybugDB packaging boundaries
 - [Operations](docs/operations.md) - Doctor, rehydration, diagnostics, and local ops
 - [Testing](docs/testing-and-operations.md) - Test strategy and validation layers
 - [Migration Guide](docs/migration-1.0.0.md) - Breaking changes and upgrade steps for 1.0.0

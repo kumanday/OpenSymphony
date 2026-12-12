@@ -1,0 +1,142 @@
+"""Hermetic v4 CLI test. Fixtures and model traffic stay on loopback."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from threading import Thread
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+class Model(BaseHTTPRequestHandler):
+    calls = 0
+
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        Model.calls += 1
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert request["model"] == "fixture" and "tools" not in request
+        assert self.headers["Authorization"] == "Bearer local-fixture"
+        if Model.calls == 2:
+            self.send_error(503)
+            return
+        lesson = dict(kind="warning", finding="Preserve diagnostics when the parser falls back",
+                      applies_when="parsing unsupported syntax", why=None,
+                      next_check="Run the fallback regression test", quote="Parser fallback keeps diagnostics")
+        body = json.dumps(dict(choices=[dict(message=dict(content=json.dumps(lesson)))],
+                               usage=dict(prompt_tokens=210, completion_tokens=51))).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def archive(folder, missing_pr=False):
+    folder.mkdir()
+    records = []
+    for n in range(1, 4):
+        key = f"APP-{n}"
+        issue = dict(issue_key=key, concept_id="issues/" + key, concept_type="issue-capsule",
+                     title=f"Handle parser failure {n}", labels=[], tags=[], areas=[],
+                     area_source_ids={}, capsule_path=f"issues/{key}.md", visibility="private",
+                     source_hash=f"fixture-{n}", warning_count=0, docs_sync_status="pending",
+                     completion_time="2024-01-01T00:00:00Z", captured_at="2024-01-02T00:00:00Z",
+                     changed_files=["src/lib.rs"], scope_refs=[], source_scope_refs={}, source_refs=[],
+                     links=[], citations=[], freshness="current", warnings=[], body="# Parser")
+        pr = dict(number=n, url=f"https://github.com/team/app/pull/{n}",
+                  title="Parser fallback keeps diagnostics")
+        records.append(dict(owner="source", repository="github:team/app", archived=True,
+                            capture=dict(issue=issue, prs=[] if missing_pr and n==2 else [pr], blocked_by=[])))
+    raw = json.dumps(records).encode()
+    (folder / "records.json").write_bytes(raw)
+    (folder / "manifest.json").write_text(json.dumps(
+        dict(version=1, repository="github:team/app", issues=3,
+             files={"records.json": hashlib.sha256(raw).hexdigest()})))
+
+
+class SeedTest(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX gh fixture")
+    def test_github_recovers_archived_pr_and_bounds_discovery(self):
+        binary = Path(os.environ.get("OPENSYMPHONY_BIN", "target/debug/opensymphony")).resolve()
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            env = {"PATH": work + os.pathsep + os.environ["PATH"], "HOME": work}
+            def run(*args):
+                return subprocess.check_output([binary, "memory", *args], cwd=root, env=env)
+            run("init")
+            archive(root / "archive", missing_pr=True)
+            for action in ("import", "activate"):
+                run("migrate", action, "archive")
+            gh = root / "gh"
+            gh.write_text("""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+assert args[-2:] == ["--repo","github.com/team/app"]
+if args[:2] == ["pr", "list"]:
+    assert args[args.index("--limit")+1] == "8"
+    print(json.dumps([dict(number=2,title="APP-2 additional evidence"),dict(number=99,title="APP-29 other task")]))
+else:
+    assert args[:2] == ["pr","view"] and args[2] in ("1","2","3")
+    n = int(args[2])
+    print(json.dumps(dict(number=n,url=f"https://github.com/team/app/pull/{n}",
+        body="Warning: Keep the author and reviewer evidence separate",title="PR summary")))
+""")
+            gh.chmod(0o700)
+            result = json.loads(run("seed", "run", "--github", "--repository", "github:team/app"))
+            self.assertEqual(result["state"], "complete")
+            self.assertEqual(result["requests"], 0)
+            self.assertEqual(len(json.loads(run("review", "list"))), 3)
+            self.assertEqual(json.loads(run("review", "list", "APP-2"))[0]["source"],
+                             "https://github.com/team/app/pull/2")
+
+    def test_budget_resume_and_review(self):
+        binary = Path(os.environ.get("OPENSYMPHONY_BIN", "target/debug/opensymphony")).resolve()
+        with tempfile.TemporaryDirectory() as work, HTTPServer(("127.0.0.1", 0), Model) as server:
+            root = Path(work)
+            Model.calls = 0
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.shutdown)
+            env = {"PATH": os.environ["PATH"], "HOME": work, "OPENSYMPHONY_SEED_TEST": "local-fixture"}
+            def invoke(*args):
+                return subprocess.check_output([binary, "memory", *args], cwd=root, env=env)
+            def call(*args):
+                return json.loads(invoke(*args))
+            invoke("init")
+            archive(root / "archive")
+            for step in ("preflight", "import", "verify", "activate"):
+                self.assertEqual(call("migrate", step, "archive")["archived"], 3)
+            profile = dict(endpoint=f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
+                           key_env="OPENSYMPHONY_SEED_TEST", model="fixture", max_requests=5,
+                           max_input_tokens=2000, max_output_tokens=500, budget_micros=5000,
+                           input_micros_per_million=1000000, output_micros_per_million=1000000)
+            (root / "profile.json").write_text(json.dumps(profile))
+            flags = ["--profile", "profile.json"]
+            args = ["--repository", "github:team/app", *flags]
+            self.assertEqual(call("seed", "preview", *args)["max_requests"], 2)
+            self.assertEqual(Model.calls, 0)
+            job = call("seed", "run", "--batch", "1", *args)
+            self.assertEqual(job["state"], "paused")
+            self.assertEqual(job["reserved_micros"], 2500)
+            revision = call("review", "list")[0]["revision"]
+            self.assertNotIn(b"Reviewed guidance", invoke("brief", "APP-1"))
+            call("review", "accept", revision)
+            result = call("seed", "resume", "--job", job["id"], *flags)
+            self.assertEqual(result["state"], "complete")
+            self.assertEqual(result["reserved_micros"], 5000)
+            self.assertEqual(Model.calls, 2)
+            self.assertIn(b"Reviewed guidance", invoke("brief", "APP-1"))
+            self.assertEqual([event["kind"] for event in call(
+                "history", "APP-1", "--as-of", "2024-02-01T00:00:00Z")], ["capture"])
+            call("review", "retire", revision)
+            self.assertNotIn(b"Reviewed guidance", invoke("brief", "APP-1"))
+            server.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()
