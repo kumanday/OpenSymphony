@@ -118,6 +118,7 @@ type NativeSettingValue =
 
 function createDesktopNativeGraphApi(invoke: TauriInvoke): NativeGraphApi {
   return {
+    administer: (request) => invoke("memory_administration", { request }),
     listBundles: () => invoke<MemoryBundleList>("memory_bundles", { visibility: null }),
     getGraphSnapshot: (bundleId, options) =>
       invoke<MemoryGraphSnapshot>("memory_graph", {

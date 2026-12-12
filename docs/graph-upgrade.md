@@ -120,6 +120,24 @@ includes and blocking predecessors, omits the current issue and adds at most
 800 UTF-8 bytes of reviewed guidance across the selected briefs. A saved
 predecessor edge can supply the relationship when the live issue is absent.
 
+## Review on the local desktop
+
+Configure the same private `OPENSYMPHONY_MEMORY_ADMIN_TOKEN` in the gateway
+and native desktop process. Use a random value of at least 24 characters.
+The desktop accepts only `http://127.0.0.1:2468` by default. If necessary,
+set `OPENSYMPHONY_GRAPH_ADMIN_URL` to the exact IPv4 loopback gateway URL.
+The native command refuses other profiles and disables redirects and proxies.
+The token stays in the native process. Leave it unset to disable this route.
+
+In the Knowledge Graph reader select **Recover and review memory**. Preview
+the repository, check the issue count, then start a ten-issue batch. Optional
+GitHub retrieval requires explicit selection. The desktop uses local
+extraction. Model profiles and Linear enrichment run through the CLI.
+Pause or cancel an active desktop job to stop provider requests. A stop
+cannot retract a request already received by a provider. A job that loses
+its client remains visible on refresh. A pending proposal includes its
+quoted support and surrounding excerpt for manual review.
+
 ## Recover knowledge from archived work
 
 Stop the instance and run these local maintenance commands from the destination

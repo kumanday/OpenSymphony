@@ -371,7 +371,10 @@ impl Drop for OperatorCommandReceiptGuard {
     }
 }
 
+mod graph_admin;
+
 pub struct GatewayState {
+    graph_admin: Arc<graph_admin::GraphAdmin>,
     pub operator_commands: Option<tokio::sync::mpsc::Sender<OperatorCommand>>,
     pub store: SnapshotStore,
     pub journal: InMemoryEventJournal,
@@ -418,6 +421,7 @@ impl Clone for GatewayState {
             active_states: self.active_states.clone(),
             terminal_states: self.terminal_states.clone(),
             codex_readiness_cache: self.codex_readiness_cache.clone(),
+            graph_admin: self.graph_admin.clone(),
             workspace_scans: self.workspace_scans.clone(),
             comparison_bases: self.comparison_bases.clone(),
             pr_urls: self.pr_urls.clone(),
@@ -904,6 +908,7 @@ impl GatewayServer {
             active_states: self.active_states.clone(),
             terminal_states: self.terminal_states.clone(),
             codex_readiness_cache: Arc::new(CodexReadinessCache::default()),
+            graph_admin: Arc::default(),
             workspace_scans: WorkspaceScans::with_target_branch(self.memory_config.as_ref().map(
                 |config| code_index_branch(&config.repo_root).map_err(|error| error.to_string()),
             )),
@@ -964,6 +969,7 @@ impl GatewayServer {
             .route("/api/v1/events", get(events))
             .route("/api/v1/event-journal", get(event_journal_query))
             .route("/api/v1/streams/events", get(event_stream_ws))
+            .route("/api/v1/memory/administration", post(graph_admin::request))
             .route("/api/v1/memory/bundles", get(get_memory_bundles))
             .route(
                 "/api/v1/memory/bundles/{bundle_id}/graph",

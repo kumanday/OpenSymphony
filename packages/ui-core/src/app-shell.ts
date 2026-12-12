@@ -1,3 +1,4 @@
+import { GraphAdministration } from "./graph-administration.js";
 import type {
   ActionDispatch,
   ActionReceipt,
@@ -559,6 +560,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   }
 
   private graphScope = 0;
+  private readonly administration = new GraphAdministration(() => this.render(), () => void this.loadKnowledgeGraph());
   private runUnconfirmed = false;
   /**
    * Guards in-flight openRun loads. Deliberately separate from
@@ -816,6 +818,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   }
 
   async destroy(): Promise<void> {
+    this.administration.reset();
     this.destroyed = true;
     this.options.root.ownerDocument.removeEventListener("keydown", this.onDocumentKeydown);
     this.options.root.ownerDocument.defaultView?.removeEventListener("resize", this.onWindowResize);
@@ -993,6 +996,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   }
 
   private resetKnowledgeGraph(): void {
+    this.administration.reset();
     ++this.graphScope;
     ++this.investigationEpoch;
     this.past = [];
@@ -2340,6 +2344,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     // Navigation affordances span the hero (breadcrumb) and the lower
     // columns (entity list, inspector capsule), so bind at the app root.
     this.bindKnowledgeGraphNavigation(this.options.root);
+    if (this.graphAdapter?.administer) this.administration.bind(this.options.root, this.graphAdapter.administer);
     bindKnowledgeGraphListNavigation(this.options.root, {
       onSelect: this.onKnowledgeNodeSelected,
       onFocus: this.onKnowledgeNodeFocused,
@@ -3976,7 +3981,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   private renderKnowledgeGraphDetailColumn(): string {
     return panel(
       "Inspector",
-      this.renderTrail("knowledge") + renderKnowledgeGraphInspector({
+      (this.graphAdapter?.administer ? this.administration.render() : "") + this.renderTrail("knowledge") + renderKnowledgeGraphInspector({
         snapshot: visibleGraphSnapshot(this.state.knowledgeGraph),
         layout: this.state.knowledgeGraphLayout,
         state: this.state.knowledgeGraph,
@@ -7764,6 +7769,15 @@ function appShellStyles(): string {
     .os-investigation, .os-node-search > div { display: flex; align-items: center; gap: 5px; font-size: 12px; }
     .os-investigation button, .os-node-search button, .os-neighbors button { min-height: 28px; background: transparent; border: 1px solid #879eac75; color: inherit; border-radius: 6px; cursor: pointer; }
     .os-investigation button:disabled, .os-node-search button:disabled { opacity: .4; cursor: default; }
+    .os-seed { display: grid; gap: 8px; font-size: 13px; overflow-wrap: anywhere; padding: 6px 0 12px; }
+    .os-seed header { display: flex; justify-content: space-between; align-items: center; }
+    .os-seed p, .os-seed h4 { margin: 5px 0; }
+    .os-seed article, .os-seed-job { border-top: 1px solid #8493a84a; padding: 10px 0; }
+    .os-seed pre { max-height: 190px; overflow: auto; white-space: pre-wrap; }
+    .os-seed blockquote { margin: 6px 0; padding: 5px 8px; border-left: 2px solid #2688ba; }
+    .os-seed summary, [data-seed] { cursor: pointer; }
+    [data-seed] { border-radius: 5px; padding: 5px 9px; background: transparent; border: 1px solid #7897ab91; color: inherit; font-size: 12px; margin: 4px 0; }
+    [data-seed="accept"], [data-seed="run"] { background: #095571; color: white; }
     .os-node-search { position: sticky; top: 0; z-index: 2; background: inherit; padding: 3px 0 8px; display: grid; gap: 6px; }
     .os-node-search input { width: 100%; padding: 8px; border: 1px solid #879eac90; background: transparent; color: inherit; border-radius: 7px; }
     .os-node-search span { margin-right: auto; }

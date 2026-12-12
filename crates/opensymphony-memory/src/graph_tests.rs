@@ -355,3 +355,33 @@ fn overview_reads_use_native_membership_and_replay_is_idempotent() {
     );
     assert!(db.0.views.lock().expect("cache").is_empty());
 }
+
+#[tokio::test]
+async fn graph_seed_cancel_stops_before_provider_and_preserves_receipts() {
+    let root = TempDir::new().expect("root");
+    let cfg = config_for(root.path());
+    let db = open_index(&cfg).expect("graph");
+    db.write(|c| archived_capture("ISS-1").insert(c, "seed-test", "github:team/app"))
+        .expect("capture");
+    let (_sender, rx) = tokio::sync::watch::channel(SeedSignal::Cancel);
+    let job = seed_controlled(
+        &cfg,
+        SeedRequest {
+            action: "run",
+            repository: Some("github:team/app"),
+            github: true,
+            tracker: None,
+            profile: None,
+            issues: &[],
+            job: None,
+            batch: 10,
+        },
+        Some(rx),
+    )
+    .await
+    .expect("stop");
+    assert_eq!(job["state"], "cancelled");
+    assert_eq!(job["position"], 0);
+    assert_eq!(job["requests"], 0);
+    assert_eq!(seed_jobs(&cfg).expect("jobs")[0]["state"], "cancelled");
+}

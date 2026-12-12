@@ -213,6 +213,8 @@ export type GraphAction =
   | { type: "GRAPH_RESET" };
 
 export interface GraphDataAdapter {
+  /** Only the pinned native operator connection can manage private jobs. */
+  administer?(request: Record<string, unknown>): Promise<unknown>;
   listBundles(): Promise<MemoryBundleList>;
   getGraphSnapshot(bundleId: string, options?: GraphRequestOptions): Promise<MemoryGraphSnapshot>;
   getConceptDetail(bundleId: string, conceptId: string, options?: GraphRequestOptions): Promise<MemoryConceptDetail>;

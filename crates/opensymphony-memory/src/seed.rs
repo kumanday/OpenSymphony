@@ -762,6 +762,49 @@ pub async fn seed_memory(
     config: &MemoryConfig,
     req: SeedRequest<'_>,
 ) -> Result<SeedJson, MemoryError> {
+    seed_controlled(config, req, None).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeedSignal {
+    Continue,
+    Pause,
+    Cancel,
+}
+
+async fn interrupt(control: &mut Option<tokio::sync::watch::Receiver<SeedSignal>>) -> SeedSignal {
+    let Some(control) = control else {
+        return std::future::pending().await;
+    };
+    loop {
+        let next = *control.borrow_and_update();
+        if next != SeedSignal::Continue {
+            return next;
+        }
+        if control.changed().await.is_err() {
+            return SeedSignal::Pause;
+        }
+    }
+}
+fn stop_seed(
+    db: &GraphHandle,
+    job: &mut SeedJob,
+    signal: SeedSignal,
+) -> Result<SeedJson, MemoryError> {
+    job.state = if signal == SeedSignal::Cancel {
+        "cancelled"
+    } else {
+        "paused"
+    }
+    .into();
+    save_job(db, job)?;
+    Ok(seed_json!(job))
+}
+pub async fn seed_controlled(
+    config: &MemoryConfig,
+    req: SeedRequest<'_>,
+    mut control: Option<tokio::sync::watch::Receiver<SeedSignal>>,
+) -> Result<SeedJson, MemoryError> {
     if !(1..=100).contains(&req.batch) {
         return Err(graph_error("batch must be between 1 and 100"));
     }
@@ -898,13 +941,23 @@ pub async fn seed_memory(
             save_job(&db, &job)?;
             continue;
         };
-        let (excerpts, gaps) =
-            recover_evidence(config, &job.repository, &item, job.github, req.tracker).await?;
+        let (excerpts, gaps) = tokio::select! {
+            biased;
+            signal=interrupt(&mut control)=>return stop_seed(&db,&mut job,signal),
+            result=recover_evidence(config,&job.repository,&item,job.github,req.tracker)=>result?,
+        };
         let key = &item.issue.issue_key;
         if !gaps.is_empty() {
             job.receipts.insert(format!("{key}:gaps"), gaps.join(", "));
         }
         for excerpt in excerpts {
+            if let Some(signal) = control
+                .as_ref()
+                .map(|r| *r.borrow())
+                .filter(|s| *s != SeedSignal::Continue)
+            {
+                return stop_seed(&db, &mut job, signal);
+            }
             let fingerprint = keyed_id(&[&capture, &excerpt.locator]);
             if job.receipts.contains_key(&fingerprint) {
                 continue;
@@ -924,7 +977,12 @@ pub async fn seed_memory(
                         format!("{key}: reserved, outcome unknown"),
                     );
                     save_job(&db, &job)?;
-                    match infer_lesson(profile, &excerpt).await {
+                    let result = tokio::select! {
+                        biased;
+                        signal=interrupt(&mut control)=>return stop_seed(&db,&mut job,signal),
+                        response=infer_lesson(profile,&excerpt)=>response,
+                    };
+                    match result {
                         Ok((lesson, usage)) => {
                             job.accounted_micros = job
                                 .accounted_micros
@@ -1014,4 +1072,18 @@ pub fn graph_history(
     Ok(SeedJson::Array(
         events.into_iter().map(|(_, value)| value).collect(),
     ))
+}
+
+/// Return bounded summaries. Full evidence is read only for a selected job or revision.
+pub fn seed_jobs(config: &MemoryConfig) -> Result<SeedJson, MemoryError> {
+    let Some(db) = open_existing_index_read_only(config)? else {
+        return Ok(seed_json!([]));
+    };
+    let jobs:Vec<SeedJob>=decode_rows(db.read("MATCH (o:Observation {category:'seed'}) RETURN o.payload ORDER BY o.observed DESC LIMIT 25",vec![])?)?;
+    Ok(SeedJson::Array(jobs.iter().map(|j|seed_json!({
+        "id":j.id,"state":j.state,"repository":j.repository,"position":j.position,
+        "total":j.captures.len(),"requests":j.requests,"reserved_micros":j.reserved_micros,
+        "accounted_micros":j.accounted_micros,"github":j.github,"linear":j.linear,
+        "profile_required":j.profile!=sha256_hex("null")
+    })).collect()))
 }
