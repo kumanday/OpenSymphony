@@ -48,7 +48,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 use url::Url;
 
 #[derive(Debug, Parser)]
-#[command(name = "opensymphony")]
+#[command(name = "opensymphony", version)]
 #[command(about = "Operate the OpenSymphony local MVP on a trusted machine")]
 #[command(
     long_about = "Operate the OpenSymphony local MVP on a trusted machine.\n\nUse this CLI to run the orchestrator, local control-plane demos, preflight checks, and GraphQL-backed Linear workflows.\n\nSafety: local OpenSymphony runs agent activity on the host with process-level isolation only. It is not sandboxed."

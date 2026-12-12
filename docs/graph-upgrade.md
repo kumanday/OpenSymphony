@@ -235,22 +235,6 @@ current view. Timeline highlights dated records through the selected UTC day.
 Use `memory history` for proposal and review events. The map date filter does
 not reconstruct a historical scheduler snapshot.
 
-## Release qualification
-
-Run `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`,
-`cargo test`, `npm run type-check` and `npm test -- --runInBand`. The local
-CLI fixture `python3 tools/offline-memory-extract/test_seed.py` uses a mock
-HTTP endpoint, an archived issue, a failure response and a bounded budget.
-The [workbench](graph-view.md#graph-visualization-workbench) covers native
-painting and `?fixtures&nohic`. Supply `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`
-to run the browser test against an installed compatible browser.
-
-Before distribution, qualify clean installation and signed bundles for each
-platform, restore after interrupted activation, test constrained disks and
-large concurrent workloads, and run the [held-out memory evaluation](specs/semantic-project-memory.md#how-to-prove-that-the-change-helps).
-Measure release size, startup and memory against v3. Keep reviewed knowledge
-quality separate from proposal counts.
-
 ### Predecessor changes
 
 Worker context records a digest of each visible predecessor brief. A missing
@@ -286,3 +270,28 @@ the subscriber stream triggers a warning and a fresh comparison on the
 next snapshot. An observation can postdate the underlying merge, activity
 or symbol snapshot. A changed test file identifies an investigation target.
 It supplies no execution result.
+
+## Release qualification
+
+Run `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test`, `npm run type-check` and `npm test -- --runInBand`. The local
+CLI fixture `python3 tools/offline-memory-extract/test_seed.py` uses a mock
+HTTP endpoint, an archived issue, a failure response and a bounded budget.
+The [workbench](graph-view.md#graph-visualization-workbench) covers native
+painting and `?fixtures&nohic`. Supply `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`
+to run the browser test against an installed compatible browser.
+
+Before distribution, qualify clean installation and signed bundles for each
+platform, restore after interrupted activation, test constrained disks and
+large concurrent workloads, and run the [held-out memory evaluation](specs/semantic-project-memory.md#how-to-prove-that-the-change-helps).
+Measure release size, startup and memory against v3. Keep reviewed knowledge
+quality separate from proposal counts.
+
+Build the release CLI and desktop binary. Run
+`scripts/validation/graph-release.sh CLI DESKTOP` for an isolated version,
+dependency, packaging, cache installation and reopen check. It signs
+temporary macOS copies ad hoc. Set `REQUIRE_DISTRIBUTION_SIGNATURE=1`
+to require a Developer ID signature and a successful Gatekeeper assessment
+on the supplied macOS artifacts. Local installation never starts the UI.
+Measure identical CLI operations with
+`python3 scripts/validation/graph-footprint.py V3_CLI V4_CLI`.

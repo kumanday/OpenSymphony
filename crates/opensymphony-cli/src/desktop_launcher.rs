@@ -67,6 +67,13 @@ pub struct AppArgs {
     dry_run: bool,
     #[arg(
         long,
+        requires = "bundle_dir",
+        conflicts_with = "dry_run",
+        help = "Install a verified local bundle without launching the desktop"
+    )]
+    install_only: bool,
+    #[arg(
+        long,
         help = "Launch the cached desktop bundle without checking for updates first"
     )]
     no_update: bool,
@@ -375,6 +382,9 @@ async fn run_app(args: AppArgs) -> Result<PathBuf, DesktopLauncherError> {
         true,
     )
     .await?;
+    if args.install_only {
+        return Ok(verified.executable);
+    }
     let verified = maybe_update_verified_bundle(
         &cache_root,
         verified,
@@ -3097,6 +3107,7 @@ mod tests {
             cache_root: None,
             release_index_url: Some(server.url("/index.json")),
             dry_run: true,
+            install_only: false,
             no_update: false,
         })
         .await
