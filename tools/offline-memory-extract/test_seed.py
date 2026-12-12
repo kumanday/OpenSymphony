@@ -165,8 +165,12 @@ else:
             self.assertIn("reservation retained",str(result["receipts"]))
             self.assertEqual(Model.calls, 2)
             self.assertIn(b"Reviewed guidance", invoke("brief", "APP-1"))
-            self.assertEqual([event["kind"] for event in call(
-                "history", "APP-1", "--as-of", "2024-02-01T00:00:00Z")], ["capture"])
+            before_review = call("history", "APP-1", "--as-of", "2024-02-01T00:00:00Z")
+            self.assertEqual([event["kind"] for event in before_review],
+                             ["capture", "pull_request", "file"])
+            self.assertEqual(before_review[1]["payload"]["number"], 1)
+            self.assertEqual(before_review[2]["payload"]["path"], "src/lib.rs")
+            self.assertNotIn(revision, json.dumps(before_review))
             before=call("checkpoint","backup","safe")
             self.assertEqual(call("checkpoint","verify","safe"),before)
             restore=root/"recovery"
