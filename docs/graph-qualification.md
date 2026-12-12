@@ -20,6 +20,7 @@ matched the export after testing.
 | Measure | Local observation |
 | --- | ---: |
 | Captures verified | 183 |
+| Captures carrying repository scope | 183 |
 | Archived captures | 169 |
 | Issue-to-PR associations | 273 |
 | Distinct PR URLs | 181 |
@@ -114,12 +115,12 @@ still fail functional assertions.
 
 | Check | Local result |
 | --- | --- |
-| Rust with locked dependencies | 2,259 passed, 11 ignored, zero failures |
+| Rust with locked dependencies | 2,271 passed, 11 ignored, zero failures |
 | Formatting and all-target Clippy | Passed with warnings denied |
 | Desktop Tauri release tests | 42 unit and 5 integration tests passed |
 | Type checking, web and desktop builds | Passed |
-| Jest with Chromium | 769 passed in 45 suites |
-| Synthetic recovery and provider fixtures | All three passed with the release CLI |
+| Jest with Chromium | 770 passed in 45 suites |
+| Synthetic recovery and provider fixtures | All four passed with the release CLI |
 | Manifest | 36 tasks in nine milestones and 16 dependency waves |
 | Installer | Version 4.0.0, fresh cache and second verification passed on macOS arm64 |
 
@@ -153,15 +154,15 @@ one second after readiness. Peak refers to the same short server lifetime.
 
 | Measure | v3 at `eec821a8` | v4 |
 | --- | ---: | ---: |
-| Executable bytes | 93,280,544 | 77,477,008 |
-| Gzip bytes at level 6 | 29,255,640 | 25,530,628 |
-| Help median / p95 in ms | 19.35 / 20.97 | 11.34 / 12.21 |
-| Memory status median / p95 in ms | 19.63 / 21.67 | 11.76 / 12.69 |
-| First healthy response in ms | 142.46 | 285.23 |
-| Idle and peak RSS in KiB | 59,984 | 96,160 |
+| Executable bytes | 93,280,544 | 77,951,488 |
+| Gzip bytes at level 6 | 29,255,640 | 25,649,954 |
+| Help median / p95 in ms | 17.35 / 18.43 | 9.74 / 10.81 |
+| Memory status median / p95 in ms | 18.55 / 19.58 | 10.84 / 12.31 |
+| First healthy response in ms | 120.18 | 257.04 |
+| Idle and peak RSS in KiB | 57,216 | 95,728 |
 
-The v4 executable was 16.9% smaller. The new server needed about 143 ms
-more to become healthy and retained about 35 MiB more memory. Keep both
+The v4 executable was 16.4% smaller. The new server needed about 137 ms
+more to become healthy and retained about 38 MiB more memory. Keep both
 costs visible in the release decision. The initial clean target builds took
 13 min 57 s for v3 and 8 min 10 s for a development revision of v4.
 They ran concurrently with different job limits, bundled DuckDB source and
