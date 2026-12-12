@@ -892,3 +892,69 @@ fn historical_path_uses_latest_capture_at_cutoff() {
     assert_eq!(matches(2, "src/new.rs"), 0);
     assert_eq!(matches(3, "src/new.rs"), 1);
 }
+
+#[test]
+fn registered_local_capture_rebinds_its_scopes_and_provenance() {
+    let local = TempDir::new().expect("local");
+    let catalog = TempDir::new().expect("central");
+    let src = config_for(local.path());
+    let repo = "github:team/app";
+    let owner = "github:team/app:legacy";
+    let target = config_for(catalog.path())
+        .with_default_project_set_id("group")
+        .with_repository_source(MemoryRepositorySource {
+            repository_id: repo.into(),
+            root: local.path().into(),
+            commit_sha: None,
+            project_scope_ids: BTreeSet::from(["project".into()]),
+            target_branch: None,
+        });
+    register_memory_source(
+        &target,
+        &RegisteredMemorySource {
+            source_id: owner.into(),
+            repository_id: repo.into(),
+            commit_sha: "head".into(),
+            kind: MemorySourceKind::LegacyStore,
+            root: local.path().into(),
+            status: MemorySourceRegistrationStatus::Registered,
+            generation: "1".into(),
+        },
+    )
+    .expect("register");
+    let mut capture = archived_capture("APP-27");
+    capture.issue.areas.push("runtime".into());
+    capture.issue.source_refs.push(MemorySourceRef {
+        kind: "path".into(),
+        id: "src/lib.rs".into(),
+        url: None,
+        repo_id: None,
+        symbol_key: None,
+        registration_source_id: Some("local".into()),
+    });
+    open_index(&src)
+        .expect("local")
+        .write(|c| capture.insert(c, "local", ""))
+        .expect("save");
+    merge_legacy_memory_index(&target, &src, owner).expect("merge");
+    let mut scope = MemoryScopeFilter {
+        repo: Some(repo.into()),
+        project: Some("project".into()),
+        project_set: Some("group".into()),
+        ..Default::default()
+    };
+    let items = scoped_issues(&target, None, &scope).expect("read");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].source_scope_refs[owner], items[0].scope_refs);
+    assert_eq!(
+        items[0].source_refs[0].registration_source_id.as_deref(),
+        Some(owner)
+    );
+    assert!(items[0].area_source_ids["runtime"].contains(owner));
+    scope.repo = Some("github:team/other".into());
+    assert!(
+        scoped_issues(&target, None, &scope)
+            .expect("read")
+            .is_empty()
+    );
+}

@@ -1135,13 +1135,50 @@ pub fn merge_legacy_memory_index(
     if source_config.index_path == config.index_path {
         return Ok(());
     }
-    let data = load_captures(source_config, None)?;
+    let mut data = load_captures(source_config, None)?;
     let sources = registered_memory_sources(config)?;
     let repo = sources
         .iter()
         .find(|s| s.source_id == source_id)
         .map(|s| s.repository_id.as_str())
         .ok_or_else(|| graph_error("unregistered source"))?;
+    for record in &mut data {
+        let issue = &mut record.issue;
+        let projects = config
+            .repository_sources
+            .get(repo)
+            .map(|r| &r.project_scope_ids)
+            .unwrap_or(&config.project_scope_ids);
+        let alias = source_config.default_repository_id.as_deref();
+        for scope in &mut issue.scope_refs {
+            if scope.kind == KnowledgeScopeKind::Repository
+                && !repository_scope_for(&scope.id, repo)
+            {
+                let local = alias
+                    .filter(|id| repository_scope_for(&scope.id, id))
+                    .ok_or_else(|| graph_error("local capture belongs to another repository"))?;
+                scope.id = format!("{repo}{}", &scope.id[local.len()..]);
+            }
+        }
+        for reference in &mut issue.source_refs {
+            reference.registration_source_id = Some(source_id.to_owned());
+            if let Some(id) = &reference.repo_id
+                && id != repo
+            {
+                if Some(id.as_str()) != alias {
+                    return Err(graph_error("unregistered source reference"));
+                }
+                reference.repo_id = Some(repo.to_owned());
+            }
+        }
+        bind_registered_scopes(
+            issue,
+            repo,
+            source_id,
+            projects,
+            config.default_project_set_id.as_deref(),
+        );
+    }
     open_index(config)?.write(|c| {
         for record in &data {
             record.insert(c, source_id, repo)?;
@@ -1149,6 +1186,50 @@ pub fn merge_legacy_memory_index(
         Ok(())
     })
 }
+fn bind_registered_scopes(
+    issue: &mut IndexedIssue,
+    repository: &str,
+    source: &str,
+    projects: &BTreeSet<String>,
+    project_set: Option<&str>,
+) {
+    issue.scope_refs.retain(|s| match s.kind {
+        KnowledgeScopeKind::Project => projects.contains(&s.id),
+        KnowledgeScopeKind::ProjectSet => false,
+        KnowledgeScopeKind::Repository => {
+            repository_scope_for(&s.id, repository) && s.id != repository
+        }
+        _ => true,
+    });
+    if !issue
+        .scope_refs
+        .iter()
+        .any(|s| s.kind == KnowledgeScopeKind::Project)
+    {
+        issue
+            .scope_refs
+            .extend(projects.iter().map(|id| KnowledgeScope {
+                kind: KnowledgeScopeKind::Project,
+                id: id.clone(),
+                label: None,
+            }));
+    }
+    if let Some(id) = project_set {
+        issue.scope_refs.push(KnowledgeScope {
+            kind: KnowledgeScopeKind::ProjectSet,
+            id: id.into(),
+            label: None,
+        });
+    }
+    issue.scope_refs.push(KnowledgeScope {
+        kind: KnowledgeScopeKind::Repository,
+        id: repository.into(),
+        label: None,
+    });
+    issue.source_scope_refs = BTreeMap::from([(source.into(), issue.scope_refs.clone())]);
+    issue.area_source_ids = area_origins(&issue.areas, source);
+}
+
 pub fn backfill_legacy_memory_source_scopes(
     config: &MemoryConfig,
     repository_id: &str,
@@ -1162,35 +1243,13 @@ pub fn backfill_legacy_memory_source_scopes(
         if !i.source_scope_refs.contains_key(source_id) {
             return false;
         }
-        i.scope_refs.retain(|s| {
-            !matches!(
-                s.kind,
-                KnowledgeScopeKind::Project
-                    | KnowledgeScopeKind::Repository
-                    | KnowledgeScopeKind::ProjectSet
-            )
-        });
-        for id in &repo.project_scope_ids {
-            i.scope_refs.push(KnowledgeScope {
-                kind: KnowledgeScopeKind::Project,
-                id: id.clone(),
-                label: None,
-            });
-        }
-        if let Some(id) = &config.default_project_set_id {
-            i.scope_refs.push(KnowledgeScope {
-                kind: KnowledgeScopeKind::ProjectSet,
-                id: id.clone(),
-                label: None,
-            });
-        }
-        i.scope_refs.push(KnowledgeScope {
-            kind: KnowledgeScopeKind::Repository,
-            id: repository_id.to_string(),
-            label: None,
-        });
-        i.source_scope_refs
-            .insert(source_id.into(), i.scope_refs.clone());
+        bind_registered_scopes(
+            i,
+            repository_id,
+            source_id,
+            &repo.project_scope_ids,
+            config.default_project_set_id.as_deref(),
+        );
         true
     })
 }
