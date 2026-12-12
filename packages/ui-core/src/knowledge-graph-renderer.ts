@@ -22,7 +22,7 @@ import {
   type MemoryGraphNode,
   type MemoryGraphSnapshot,
 } from "@opensymphony/graph";
-import * as THREE from "three";
+import { graphHtml, disposeGraphHtml, type GraphLabel } from "./graph-html.js";
 import { escapeAttr, escapeHtml } from "./html.js";
 import { renderMemoryMarkdown } from "./memory-markdown.js";
 import {
@@ -34,7 +34,6 @@ import {
   hitTestHull,
   hitTestScene,
   nodeEmphasisColor,
-  orbitCamera,
   panCamera,
   unprojectToPlaneThroughPoint,
   worldNodesFor,
@@ -66,6 +65,7 @@ export interface KnowledgeGraphMountOptions {
   layout: GraphLayoutResult | null;
   selectedNodeIds: readonly string[];
   view: KnowledgeGraphViewState;
+  matches?: ReadonlySet<string>;
   onSelect(nodeId: string): void;
   onFocus(nodeId: string): void;
   /** Click on an area cloud in the zoomed-out view: drill into that community. */
@@ -121,9 +121,14 @@ export function renderKnowledgeGraphSurface(surface: KnowledgeGraphSurface): str
       </div>
       ${renderBreadcrumb(surface)}
       <div class="os-knowledge-stage" data-kg-stage>
-        <canvas class="os-knowledge-canvas" data-testid="knowledge-graph-canvas" aria-label="Knowledge Graph canvas"></canvas>
+        <canvas data-morph-ignore-children tabindex="0" role="group" class="os-knowledge-canvas" data-testid="knowledge-graph-canvas" aria-label="Knowledge Graph canvas"></canvas>
         <div class="os-knowledge-labels" data-kg-labels data-morph-ignore-children></div>
-        <span class="os-kg-controls-hint" aria-hidden="true">drag pan &middot; &#8997;-drag orbit &middot; scroll zoom &middot; click area to drill in &middot; esc to back out</span>
+        <div class="os-map-controls" role="group" aria-label="Map camera">
+          <button type="button" data-camera="in" aria-label="Zoom in">+</button>
+          <button type="button" data-camera="out" aria-label="Zoom out">−</button>
+          <button type="button" data-camera="fit" aria-label="Fit all visible records">Fit</button>
+        </div>
+        <span class="os-kg-controls-hint" aria-hidden="true">drag pan &middot; scroll zoom &middot; click area to drill in &middot; esc to back out</span>
       </div>
     </div>
   `;
@@ -187,9 +192,14 @@ export function renderCodeGraphSurface(surface: CodeGraphSurface): string {
       ${emptySnapshot ? "" : renderCodeGraphTopologySummary(state)}
       <p id="code-graph-screen-reader-summary" class="os-sr-only" data-testid="code-graph-screen-reader-summary" role="status" aria-live="polite">${escapeHtml(accessibleSummary)}</p>
       ${emptySnapshot ? "" : `<div class="os-knowledge-stage" data-kg-stage>
-        <canvas class="os-knowledge-canvas os-code-graph-canvas" data-testid="code-graph-canvas" role="img" aria-label="Code Graph canvas" aria-describedby="code-graph-screen-reader-summary"></canvas>
+        <canvas class="os-knowledge-canvas os-code-graph-canvas" data-testid="code-graph-canvas" data-morph-ignore-children tabindex="0" role="group" aria-label="Code Graph canvas" aria-describedby="code-graph-screen-reader-summary"></canvas>
         <div class="os-knowledge-labels" data-kg-labels data-morph-ignore-children></div>
-        <span class="os-kg-controls-hint" aria-hidden="true">drag pan &middot; &#8997;-drag orbit &middot; scroll zoom &middot; double-click neighborhood &middot; esc to back out</span>
+        <div class="os-map-controls" role="group" aria-label="Map camera">
+          <button type="button" data-camera="in" aria-label="Zoom in">+</button>
+          <button type="button" data-camera="out" aria-label="Zoom out">−</button>
+          <button type="button" data-camera="fit" aria-label="Fit all visible records">Fit</button>
+        </div>
+        <span class="os-kg-controls-hint" aria-hidden="true">drag pan &middot; scroll zoom &middot; double-click neighborhood &middot; esc to back out</span>
       </div>`}
     </div>
   `;
@@ -371,11 +381,38 @@ export function renderCodeGraphNodeList(
   `;
 }
 
+function evidenceNeighbors(
+  snapshot: MemoryGraphSnapshot | CodeGraphSnapshot | null, id: string,
+): string {
+  if (!snapshot) return "";
+  const byId = new Map(snapshot.nodes.map((n) => [n.id, n.label]));
+  const related = snapshot.edges.filter((edge) => !edge.unresolved && (edge.source_id === id || edge.target_id === id));
+  if (!related.length) return "";
+  const buttons = related.slice(0, 12).map((edge) => {
+    const outgoing = edge.source_id === id;
+    const target = outgoing ? edge.target_id : edge.source_id;
+    const label = byId.get(target);
+    if (!label) return "";
+    const relation = "label" in edge && edge.label ? edge.label : edge.kind.replaceAll("_", " ");
+    const certainty = "confidence" in edge ? ` · ${edge.confidence}` : "";
+    return `<button type="button" data-evidence-neighbor="${escapeAttr(target)}">
+        ${outgoing ? "→" : "←"} ${escapeHtml(relation)} · ${escapeHtml(label)}${escapeHtml(certainty)}
+      </button>`;
+  }).join("");
+  return buttons ? `<div class="os-neighbors"><strong>Connections · ${related.length > 12 ? "12 of " : ""}${related.length}</strong>${buttons}</div>` : "";
+}
+
 export function renderCodeGraphInspector(surface: CodeGraphSurface): string {
   const snapshot = surface.snapshot;
   const selected = new Set(surface.state.selectedNodeIds);
   const node = snapshot?.nodes.find((candidate) => selected.has(candidate.id)) ?? null;
-  if (!node) return `<section class="os-code-inspector" data-testid="code-graph-detail"><h3>Symbol Detail</h3><p>No code record selected</p></section>`;
+  if (!node) {
+    const paths = snapshot?.nodes.filter((n) => n.kind !== "community") ?? [];
+    return `<section class="os-code-inspector" data-testid="code-graph-detail">
+      <h3>${escapeHtml(surface.state.repoId ?? "Repository")}</h3>
+      <p>Open a directory or file to explore its symbols. Shift + Enter opens a symbol’s neighborhood.</p>
+      <div class="os-neighbors">${paths.slice(0, 6).map((n) => `<button type="button" data-evidence-neighbor="${escapeAttr(n.id)}">${escapeHtml(n.label)} · ${escapeHtml(n.freshness)}${n.diagnostic_count ? ` · ${n.diagnostic_count} diagnostic${n.diagnostic_count === 1 ? "" : "s"}` : ""}</button>`).join("")}</div></section>`;
+  }
   const detail = surface.symbolDetail ?? null;
   const deltaStatus = codeGraphNodeDeltaStatus(node.symbol_key, surface.state.diffOverlay);
   const deepLink = codeDeepLinkForNode(surface.state, node);
@@ -389,7 +426,7 @@ export function renderCodeGraphInspector(surface: CodeGraphSurface): string {
       <dl>
         <dt>Path</dt><dd>${escapeHtml(detail?.path_display ?? node.path_display ?? "—")}</dd>
         <dt>Language</dt><dd>${escapeHtml(detail?.language ?? node.language ?? "—")}</dd>
-        <dt>Freshness</dt><dd data-code-freshness-badge="${escapeAttr(node.freshness)}">${escapeHtml(node.freshness)}${node.diagnostic_count > 0 ? ` · ${node.diagnostic_count} diagnostics` : ""}</dd>
+        <dt>Freshness</dt><dd data-code-freshness-badge="${escapeAttr(node.freshness)}">${escapeHtml(node.freshness)}${node.diagnostic_count > 0 ? ` · ${node.diagnostic_count} diagnostic${node.diagnostic_count === 1 ? "" : "s"}` : ""}</dd>
         <dt>Delta</dt><dd data-code-delta-status="${deltaStatus}">${escapeHtml(deltaStatus)}</dd>
         <dt>Signature</dt><dd>${escapeHtml(detail?.signature ?? node.signature ?? "—")}</dd>
         <dt>Container</dt><dd>${escapeHtml((detail?.container_chain ?? node.container_chain).join(" › ") || "—")}</dd>
@@ -400,6 +437,7 @@ export function renderCodeGraphInspector(surface: CodeGraphSurface): string {
           ? `<p data-testid="code-graph-detail-loading">Loading symbol detail…</p>`
           : renderCodeNodeFallback(node, surface.detailError)}
       ${renderCodeGraphSelectedTopology(surface, node.symbol_key)}
+      ${evidenceNeighbors(snapshot, node.id)}
       ${detail ? renderCodeCrossGraphChips(detail) : ""}
       <button type="button" data-code-raw-toggle>${surface.rawRecord ? "Hide raw record" : "Show raw record"}</button>
       ${surface.rawRecord ? `<pre data-testid="code-graph-raw-record">${escapeHtml(raw)}</pre>` : ""}
@@ -563,7 +601,7 @@ interface RendererState {
   goal: GraphCameraState;
   hoveredNodeId: string | null;
   pointer: {
-    mode: "idle" | "pan" | "orbit" | "drag-node";
+    mode: "idle" | "pan" | "drag-node";
     nodeId: string | null;
     lastX: number;
     lastY: number;
@@ -573,6 +611,7 @@ interface RendererState {
   rafKind: "animation-frame" | "timeout";
   lastFrameAt: number;
   animating: boolean;
+  observer?: ResizeObserver;
   reducedMotion: boolean;
   canvasSize: { width: number; height: number; cssWidth: number; cssHeight: number };
   lastScene: GraphScene | null;
@@ -580,6 +619,7 @@ interface RendererState {
 }
 
 const rendererStates = new WeakMap<HTMLCanvasElement, RendererState>();
+const mountedCanvases = new WeakMap<HTMLElement, HTMLCanvasElement>();
 
 export function mountKnowledgeGraphRenderer(
   root: HTMLElement,
@@ -601,7 +641,10 @@ function mountGraphRenderer(
   canvasTestId: "knowledge-graph-canvas" | "code-graph-canvas",
 ): void {
   const canvas = root.querySelector<HTMLCanvasElement>(`[data-testid='${canvasTestId}']`);
-  if (!canvas) return;
+  const previous = mountedCanvases.get(root);
+  if (previous && previous !== canvas) disposeKnowledgeGraphCanvas(previous);
+  if (!canvas) { mountedCanvases.delete(root); return; }
+  mountedCanvases.set(root, canvas);
   if (!options.snapshot || !options.layout) {
     // The morphing render preserves the canvas node, so without drawable
     // data the previous mount's bitmap and handlers would otherwise stay
@@ -612,9 +655,9 @@ function mountGraphRenderer(
     // switch/reset). During a pure re-layout the snapshot is still present
     // and keeping the bitmap avoids a blank flash.
     detachCanvasHandlers(canvas);
+    disposeKnowledgeGraphCanvas(canvas);
     clearOverlayContainer(root);
     if (!options.snapshot) {
-      disposeKnowledgeGraphCanvas(canvas);
       canvas.width = canvas.width || 1;
       canvas.dataset.nonblank = "false";
     }
@@ -643,6 +686,17 @@ function mountGraphRenderer(
       layoutIdentity,
     };
     rendererStates.set(canvas, state);
+    if (stage && typeof ResizeObserver !== "undefined") {
+      state.observer = new ResizeObserver(() => {
+        if (!root.contains(canvas)) {
+          disposeKnowledgeGraphCanvas(canvas);
+          return;
+        }
+        const current = rendererStates.get(canvas);
+        if (current?.options.layout) drawFrame(canvas, root, stage, current);
+      });
+      state.observer.observe(stage);
+    }
   } else {
     state.options = options;
     if (options.view.camera) {
@@ -663,6 +717,22 @@ function mountGraphRenderer(
   options.view.camera = state.camera;
 
   attachCanvasHandlers(canvas, root, stage, state);
+  const move = (action: string) => {
+    const current = rendererStates.get(canvas);
+    if (!current?.options.layout) return;
+    current.goal = action === "fit"
+      ? defaultCameraForLayout(current.options.layout, canvasViewport(stage))
+      : dollyCamera(current.goal, action === "in" ? 0.76 : 1 / 0.76);
+    startAnimation(canvas, root, stage, current);
+  };
+  stage?.querySelectorAll<HTMLButtonElement>("[data-camera]").forEach((control) => {
+    control.onclick = () => move(control.dataset.camera!);
+  });
+  canvas.onkeydown = (event) => {
+    if (event.target !== canvas) return;
+    const action = ({ "+": "in", "=": "in", "-": "out", "0": "fit" } as Record<string, string>)[event.key];
+    if (action) { event.preventDefault(); move(action); }
+  };
   if (cameraDiffers(state.camera, state.goal)) {
     startAnimation(canvas, root, stage, state);
   } else {
@@ -708,7 +778,9 @@ export function disposeKnowledgeGraphCanvas(canvas: HTMLCanvasElement): void {
     state.rafHandle = null;
   }
   rendererStates.delete(canvas);
-  resetThreeCanvasState(canvas);
+  disposeGraphHtml(canvas);
+  state?.observer?.disconnect();
+  detachCanvasHandlers(canvas);
 }
 
 // ─── Interaction ────────────────────────────────────────────────────────────
@@ -731,6 +803,7 @@ function detachCanvasHandlers(canvas: HTMLCanvasElement): void {
   canvas.onpointerup = null;
   canvas.onpointerleave = null;
   canvas.ondblclick = null;
+  canvas.onkeydown = null;
   canvas.oncontextmenu = null;
 }
 
@@ -756,6 +829,7 @@ function attachCanvasHandlers(
     startAnimation(canvas, root, stage, state);
   };
   canvas.onpointerdown = (event) => {
+    if (event.target && event.target !== canvas) return;
     try {
       canvas.setPointerCapture(event.pointerId);
     } catch {
@@ -771,9 +845,7 @@ function attachCanvasHandlers(
     state.pointer = {
       mode: nodeId
         ? "drag-node"
-        : event.button === 2 || event.altKey || event.metaKey
-          ? "orbit"
-          : "pan",
+        : "pan",
       nodeId,
       lastX: event.clientX,
       lastY: event.clientY,
@@ -782,6 +854,7 @@ function attachCanvasHandlers(
     canvas.dataset.kgPointer = state.pointer.mode;
   };
   canvas.onpointermove = (event) => {
+    if (event.target && event.target !== canvas) return;
     const viewport = canvasViewport(stage);
     if (state.pointer.mode === "idle") {
       const scene = state.lastScene ?? rebuildScene(state, viewport);
@@ -801,14 +874,6 @@ function attachCanvasHandlers(
     state.pointer.lastY = event.clientY;
     if (state.pointer.mode === "pan") {
       state.camera = panCamera(state.camera, viewport, deltaX, deltaY);
-      state.goal = state.camera;
-    } else if (state.pointer.mode === "orbit") {
-      // Grab-the-scene orbit, tuned by feel: dragging right swings the
-      // scene right (yaw inverted from the raw delta), and dragging up
-      // tilts the scene away/up (pitch follows the raw delta). Signs are
-      // deliberate — both once mapped straight onto yaw/pitch and read
-      // reversed horizontally; a full inversion read reversed vertically.
-      state.camera = orbitCamera(state.camera, -deltaX * 0.005, deltaY * 0.004);
       state.goal = state.camera;
     } else if (state.pointer.mode === "drag-node" && state.pointer.nodeId && state.options.layout) {
       const worldNode = worldNodesFor(state.options.layout, state.options.view.overrides)
@@ -834,6 +899,7 @@ function attachCanvasHandlers(
     drawFrame(canvas, root, stage, state);
   };
   canvas.onpointerup = (event) => {
+    if (event.target && event.target !== canvas) return;
     try {
       canvas.releasePointerCapture(event.pointerId);
     } catch {
@@ -864,6 +930,7 @@ function attachCanvasHandlers(
     }
   };
   canvas.ondblclick = (event) => {
+    if (event.target && event.target !== canvas) return;
     event.preventDefault();
     const viewport = canvasViewport(stage);
     const scene = state.lastScene ?? rebuildScene(state, viewport);
@@ -882,7 +949,7 @@ function attachCanvasHandlers(
       const points = worldNodes.filter((node) => neighborhood.has(node.nodeId));
       state.goal = frameWorldPoints(points, viewport, state.camera, 1.35);
       startAnimation(canvas, root, stage, state);
-      state.options.onSelect(nodeId);
+      state.options.onFocus(nodeId);
       return;
     }
     const hull = hitTestHull(scene, point.x, point.y);
@@ -958,6 +1025,11 @@ function bindNodeButton(root: HTMLElement, button: HTMLElement, options: Knowled
     if (nodeId) options.onSelect(nodeId);
   };
   button.onkeydown = (event) => {
+    if (event.key === "Enter" && event.shiftKey && button.dataset.kgNodeId) {
+      event.preventDefault();
+      options.onFocus(button.dataset.kgNodeId);
+      return;
+    }
     const direction = graphListNavigationDirection(event.key);
     if (!direction) return;
     const buttons = Array.from(root.querySelectorAll<HTMLElement>(".os-kg-list [data-kg-node-id]"));
@@ -971,12 +1043,8 @@ function bindNodeButton(root: HTMLElement, button: HTMLElement, options: Knowled
         : (index + direction + buttons.length) % buttons.length;
     buttons[nextIndex]?.focus();
   };
-  button.onfocus = () => {
-    const nodeId = button.dataset.kgNodeId;
-    // Focus-driven neighborhood preview is a keyboard affordance; a mouse
-    // click also focuses the button, and jumping into neighborhood mode on
-    // every click stranded users away from the full graph.
-    if (nodeId && matchesFocusVisible(button)) options.onFocus(nodeId);
+  button.ondblclick = () => {
+    if (button.dataset.kgNodeId) options.onFocus(button.dataset.kgNodeId);
   };
 }
 
@@ -1034,6 +1102,7 @@ function rebuildScene(state: RendererState, viewport: SceneViewport): GraphScene
     overrides: state.options.view.overrides,
     selectedNodeIds: state.options.selectedNodeIds,
     hoveredNodeId: state.hoveredNodeId,
+    matches: state.options.matches,
     nodeStyle: state.options.nodeStyle,
     edgeStyle: state.options.edgeStyle,
   });
@@ -1047,14 +1116,44 @@ function drawFrame(
   stage: HTMLElement | null,
   state: RendererState,
 ): void {
+  if (!root.contains(canvas) || rendererStates.get(canvas) !== state) return;
   const viewport = canvasViewport(stage);
   state.canvasSize = resizeCanvasIfNeeded(canvas, viewport, state.canvasSize);
   const scene = rebuildScene(state, viewport);
-  if (!drawThree(canvas, viewport, scene)) {
+  const paint = () => {
     drawCanvas2d(canvas, scene);
-  }
-  syncOverlay(root, state, scene);
-  canvas.dataset.nonblank = scene.nodes.length > 0 ? "true" : "false";
+    canvas.dataset.nonblank = scene.nodes.length ? "true" : "false";
+  };
+  const host = overlayContainer(stage ?? root);
+  if (host) {
+    const labels: GraphLabel[] = [];
+    const smallMap = (scene.nodes.length <= 18 || scene.hulls.length === 1) && !state.options.matches;
+    for (const hull of smallMap || state.options.matches ? [] : scene.hulls) {
+      if (hull.labelAlpha <= 0.05 || !state.options.onSelectArea) continue;
+      labels.push({
+        key: `area:${hull.areaId}`, area: hull.areaId,
+        text: `${hull.label}  ·  ${state.options.snapshot?.communities.find((c) => c.id === hull.areaId)?.concept_count ?? 0}`,
+        x: hull.labelX, y: hull.labelY, opacity: hull.labelAlpha, priority: 3,
+        select: () => state.options.onSelectArea?.(hull.areaId),
+      });
+    }
+    for (const node of scene.nodes) {
+      const opacity = smallMap && !scene.hoveredNodeId ? 1 : node.labelAlpha;
+      if (opacity <= 0.05) continue;
+      const selected = node.emphasis === "selected";
+      const hovered = node.emphasis === "hovered";
+      labels.push({
+        key: `node:${node.nodeId}`, node: node.nodeId, text: node.labelText,
+        x: node.x, y: node.y + node.screenRadius + 5, opacity,
+        priority: selected ? 6 : hovered ? 5 : node.emphasis === "neighbor" ? 4 : Math.min(2, node.screenRadius / 10),
+        freshness: node.freshnessLabel, selected, hovered,
+        select: () => state.options.onSelect(node.nodeId),
+        explore: () => state.options.onFocus(node.nodeId),
+      });
+    }
+    graphHtml(canvas, host).update(labels, viewport.width, viewport.height, paint);
+    syncTooltip(host, state, scene);
+  } else paint();
   canvas.dataset.reducedMotion = state.reducedMotion ? "true" : "false";
   // Debug/E2E handle: the last drawn scene, camera, and viewport.
   (canvas as HTMLCanvasElement & { __kgDebug?: unknown }).__kgDebug = {
@@ -1074,82 +1173,6 @@ function overlayContainer(root: HTMLElement): HTMLElement | null {
 function clearOverlayContainer(root: ParentNode): void {
   const container = (root as HTMLElement).querySelector?.<HTMLElement>("[data-kg-labels]");
   container?.replaceChildren();
-}
-
-function syncOverlay(
-  root: HTMLElement,
-  state: RendererState,
-  scene: GraphScene,
-): void {
-  const container = overlayContainer(root);
-  if (!container) return;
-  const document = container.ownerDocument;
-  const seen = new Set<Element>();
-
-  // Area titles surface when zoomed out, replacing the node-label noise.
-  // A light declutter pass nudges titles apart when neighboring clusters
-  // overlap so two areas never render on top of each other.
-  const placedAreaLabels: Array<{ x: number; y: number; halfWidth: number }> = [];
-  for (const hull of scene.hulls) {
-    if (hull.labelAlpha <= 0.02) continue;
-    let label = container.querySelector<HTMLElement>(`[data-kg-area-label="${cssEscape(hull.areaId)}"]`);
-    if (!label) {
-      label = document.createElement("div");
-      label.className = "os-kg-area-label";
-      label.dataset.kgAreaLabel = hull.areaId;
-      container.appendChild(label);
-    }
-    if (label.textContent !== hull.label) label.textContent = hull.label;
-    const halfWidth = hull.label.length * 5.4;
-    let labelY = hull.labelY;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const collision = placedAreaLabels.find((placed) =>
-        Math.abs(placed.y - labelY) < 24
-        && Math.abs(placed.x - hull.labelX) < placed.halfWidth + halfWidth,
-      );
-      if (!collision) break;
-      labelY += 26;
-    }
-    placedAreaLabels.push({ x: hull.labelX, y: labelY, halfWidth });
-    label.style.left = `${hull.labelX.toFixed(1)}px`;
-    label.style.top = `${labelY.toFixed(1)}px`;
-    label.style.opacity = hull.labelAlpha.toFixed(2);
-    label.style.color = hull.color;
-    seen.add(label);
-  }
-
-  for (const node of scene.nodes) {
-    if (node.labelAlpha <= 0.05) continue;
-    let label = container.querySelector<HTMLElement>(`.os-kg-label[data-kg-node-id="${cssEscape(node.nodeId)}"]`);
-    if (!label) {
-      label = document.createElement("button");
-      (label as HTMLButtonElement).type = "button";
-      label.className = "os-kg-label";
-      label.dataset.kgNodeId = node.nodeId;
-      container.appendChild(label);
-      bindNodeButton(root, label, state.options);
-    }
-    const text = node.labelText;
-    if (label.textContent !== text) label.textContent = text;
-    label.title = node.labelText;
-    label.style.left = `${node.x.toFixed(1)}px`;
-    label.style.top = `${(node.y + 2 + node.screenRadius * node.labelAlpha).toFixed(1)}px`;
-    label.style.opacity = node.labelAlpha.toFixed(2);
-    label.style.setProperty("--os-kg-label-scale", (0.2 + node.labelAlpha * 0.8).toFixed(2));
-    label.classList.toggle("is-selected", node.emphasis === "selected");
-    label.classList.toggle("is-hovered", node.emphasis === "hovered");
-    if (node.freshnessLabel) label.dataset.freshness = node.freshnessLabel;
-    seen.add(label);
-  }
-
-  const tooltip = syncTooltip(container, state, scene);
-  if (tooltip) seen.add(tooltip);
-
-  for (const child of Array.from(container.children)) {
-    if (!seen.has(child) && child !== document.activeElement) {
-      child.remove();
-    }
-  }
 }
 
 function syncTooltip(
@@ -1193,270 +1216,6 @@ function positionTooltip(tooltip: HTMLElement, x: number, y: number): void {
   tooltip.style.top = `${Math.max(8, y).toFixed(1)}px`;
 }
 
-// ─── WebGL backend ──────────────────────────────────────────────────────────
-
-interface ThreeCanvasState {
-  renderer: THREE.WebGLRenderer;
-  scene: THREE.Scene;
-  camera: THREE.OrthographicCamera;
-  graph: THREE.Group;
-  viewportKey: string | null;
-  contentKey: string | null;
-}
-
-const threeCanvasState = new WeakMap<HTMLCanvasElement, ThreeCanvasState>();
-
-function resetThreeCanvasState(canvas: HTMLCanvasElement): void {
-  const state = threeCanvasState.get(canvas);
-  if (!state) return;
-  try {
-    disposeObject3D(state.graph);
-    state.renderer.dispose();
-    state.renderer.forceContextLoss();
-  } catch {
-    // Fall back to 2D drawing; the next WebGL attempt starts from a fresh state.
-  }
-  threeCanvasState.delete(canvas);
-}
-
-/**
- * GPU rasterization of the already-projected scene. The scene is authored in
- * screen space by the shared projector, so the WebGL path draws with a
- * simple orthographic screen-space camera and can never disagree with the
- * hit-testing, labels, or the 2D fallback.
- */
-function drawThree(
-  canvas: HTMLCanvasElement,
-  viewport: { width: number; height: number; ratio: number },
-  scene: GraphScene,
-): boolean {
-  try {
-    const three = threeStateFor(canvas);
-    const viewportKey = `${viewport.width}:${viewport.height}:${viewport.ratio}`;
-    if (three.viewportKey !== viewportKey) {
-      three.renderer.setPixelRatio(viewport.ratio);
-      three.renderer.setSize(viewport.width, viewport.height, false);
-      three.camera.left = 0;
-      three.camera.right = viewport.width;
-      three.camera.top = 0;
-      three.camera.bottom = viewport.height;
-      three.camera.updateProjectionMatrix();
-      three.viewportKey = viewportKey;
-    }
-    syncThreeScene(three, scene);
-    three.renderer.setClearColor(surfaceColor(canvas), 1);
-    three.renderer.clear(true, true, true);
-    three.renderer.render(three.scene, three.camera);
-    return true;
-  } catch {
-    resetThreeCanvasState(canvas);
-    return false;
-  }
-}
-
-function threeStateFor(canvas: HTMLCanvasElement): ThreeCanvasState {
-  const existing = threeCanvasState.get(canvas);
-  if (existing) return existing;
-  const contextAttributes = { alpha: false, antialias: true, preserveDrawingBuffer: true };
-  const context = (canvas.getContext("webgl2", contextAttributes) as WebGL2RenderingContext | null)
-    ?? (canvas.getContext("webgl", contextAttributes) as WebGLRenderingContext | null);
-  if (!context) throw new Error("WebGL is unavailable");
-  const renderer = new THREE.WebGLRenderer({
-    canvas,
-    context,
-    alpha: false,
-    antialias: true,
-    preserveDrawingBuffer: true,
-  });
-  const scene = new THREE.Scene();
-  const graph = new THREE.Group();
-  scene.add(graph);
-  // Screen-space orthographic camera: with top=0 and bottom=height the
-  // default -Z view maps our y-down screen coordinates directly; no up-flip
-  // or lookAt (those would mirror x out of the clip volume).
-  const camera = new THREE.OrthographicCamera(0, 1, 0, 1, -1000, 1000);
-  camera.position.set(0, 0, 500);
-  const state: ThreeCanvasState = { renderer, scene, camera, graph, viewportKey: null, contentKey: null };
-  threeCanvasState.set(canvas, state);
-  return state;
-}
-
-function syncThreeScene(three: ThreeCanvasState, scene: GraphScene): void {
-  disposeObject3D(three.graph);
-  three.graph.clear();
-
-  let order = 0;
-  for (const hull of scene.hulls) {
-    if (hull.outline.length < 3) continue;
-    const shape = new THREE.Shape(hull.outline.map((point) => new THREE.Vector2(point.x, point.y)));
-    const mesh = new THREE.Mesh(
-      new THREE.ShapeGeometry(shape),
-      new THREE.MeshBasicMaterial({
-        color: new THREE.Color(hull.color),
-        transparent: true,
-        opacity: hull.alpha,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      }),
-    );
-    mesh.renderOrder = order++;
-    three.graph.add(mesh);
-  }
-
-  const edgeGroups = new Map<string, {
-    positions: number[];
-    color: string;
-    alpha: number;
-    lineStyle: "solid" | "dashed" | "dotted";
-  }>();
-  for (const edge of scene.edges) {
-    const alphaBucket = Math.round(edge.alpha * 20) / 20;
-    const color = edge.color;
-    const key = `${color}:${alphaBucket}:${edge.lineStyle}`;
-    const group = edgeGroups.get(key) ?? {
-      positions: [],
-      color,
-      alpha: alphaBucket,
-      lineStyle: edge.lineStyle,
-    };
-    group.positions.push(edge.x1, edge.y1, 0, edge.x2, edge.y2, 0);
-    edgeGroups.set(key, group);
-  }
-  for (const group of edgeGroups.values()) {
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.Float32BufferAttribute(group.positions, 3));
-    const material = group.lineStyle === "solid"
-      ? new THREE.LineBasicMaterial({
-          color: new THREE.Color(group.color),
-          transparent: true,
-          opacity: group.alpha,
-          depthWrite: false,
-        })
-      : new THREE.LineDashedMaterial({
-          color: new THREE.Color(group.color),
-          transparent: true,
-          opacity: group.alpha,
-          depthWrite: false,
-          dashSize: group.lineStyle === "dashed" ? 8 : 3,
-          gapSize: group.lineStyle === "dashed" ? 5 : 4,
-          scale: 1,
-        });
-    const lines = new THREE.LineSegments(geometry, material);
-    if (group.lineStyle !== "solid") lines.computeLineDistances();
-    lines.renderOrder = order++;
-    three.graph.add(lines);
-  }
-
-  const nodeGroups = new Map<string, { nodes: Array<{ x: number; y: number; r: number }>; color: string; alpha: number }>();
-  for (const node of scene.nodes) {
-    const color = node.emphasis === "hovered" || node.emphasis === "selected" ? nodeEmphasisColor : node.color;
-    const alphaBucket = Math.round(node.alpha * 10) / 10;
-    const key = `${color}:${alphaBucket}`;
-    const radius = node.emphasis === "hovered" || node.emphasis === "selected"
-      ? node.screenRadius * 1.3
-      : node.screenRadius;
-    const group = nodeGroups.get(key) ?? { nodes: [], color, alpha: alphaBucket };
-    group.nodes.push({ x: node.x, y: node.y, r: radius });
-    nodeGroups.set(key, group);
-  }
-  for (const group of nodeGroups.values()) {
-    const geometry = new THREE.CircleGeometry(1, 22);
-    const material = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(group.color),
-      transparent: group.alpha < 1,
-      opacity: group.alpha,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
-    const mesh = new THREE.InstancedMesh(geometry, material, group.nodes.length);
-    const matrix = new THREE.Matrix4();
-    group.nodes.forEach((node, index) => {
-      matrix.compose(
-        new THREE.Vector3(node.x, node.y, 0),
-        new THREE.Quaternion(),
-        new THREE.Vector3(node.r, node.r, 1),
-      );
-      mesh.setMatrixAt(index, matrix);
-    });
-    mesh.instanceMatrix.needsUpdate = true;
-    mesh.renderOrder = order++;
-    three.graph.add(mesh);
-  }
-
-  const borderGroups = new Map<string, {
-    positions: number[];
-    alpha: number;
-    borderStyle: "solid" | "dashed" | "dotted";
-  }>();
-  for (const node of scene.nodes) {
-    const emphasized = node.emphasis === "hovered" || node.emphasis === "selected";
-    const radius = (emphasized ? node.screenRadius * 1.3 : node.screenRadius) * 1.02;
-    const alpha = Math.round(node.alpha * 10) / 10;
-    const borderStyle = node.borderStyle;
-    const key = `${borderStyle}:${alpha}`;
-    const group = borderGroups.get(key) ?? { positions: [], alpha, borderStyle };
-    const segments = 22;
-    for (let index = 0; index < segments; index += 1) {
-      const start = (index / segments) * Math.PI * 2;
-      const end = ((index + 1) / segments) * Math.PI * 2;
-      group.positions.push(
-        node.x + Math.cos(start) * radius,
-        node.y + Math.sin(start) * radius,
-        1,
-        node.x + Math.cos(end) * radius,
-        node.y + Math.sin(end) * radius,
-        1,
-      );
-    }
-    borderGroups.set(key, group);
-  }
-  for (const group of borderGroups.values()) {
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.Float32BufferAttribute(group.positions, 3));
-    const material = group.borderStyle === "solid"
-      ? new THREE.LineBasicMaterial({
-          color: 0xffffff,
-          transparent: true,
-          opacity: group.alpha,
-          depthWrite: false,
-        })
-      : new THREE.LineDashedMaterial({
-          color: 0xffffff,
-          transparent: true,
-          opacity: group.alpha,
-          depthWrite: false,
-          dashSize: group.borderStyle === "dashed" ? 5 : 1.5,
-          gapSize: group.borderStyle === "dashed" ? 3 : 3,
-          scale: 1,
-        });
-    const lines = new THREE.LineSegments(geometry, material);
-    if (group.borderStyle !== "solid") lines.computeLineDistances();
-    lines.renderOrder = order++;
-    three.graph.add(lines);
-  }
-}
-
-function disposeObject3D(object: THREE.Object3D): void {
-  object.traverse((child) => {
-    if (child === object) return;
-    disposeRenderable(child);
-  });
-}
-
-function disposeRenderable(object: THREE.Object3D): void {
-  const renderable = object as THREE.Object3D & {
-    geometry?: { dispose(): void };
-    material?: THREE.Material | THREE.Material[];
-  };
-  renderable.geometry?.dispose();
-  const materials = renderable.material
-    ? Array.isArray(renderable.material) ? renderable.material : [renderable.material]
-    : [];
-  for (const material of materials) material.dispose();
-}
-
-// ─── 2D fallback ────────────────────────────────────────────────────────────
-
 function drawCanvas2d(canvas: HTMLCanvasElement, scene: GraphScene): void {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -1475,7 +1234,7 @@ function drawCanvas2d(canvas: HTMLCanvasElement, scene: GraphScene): void {
     ctx.fillStyle = hull.color;
     ctx.fill();
     ctx.globalAlpha = Math.min(1, hull.alpha * 2);
-    ctx.lineWidth = 10;
+    ctx.lineWidth = 1.5;
     ctx.strokeStyle = hull.color;
     ctx.stroke();
   }
@@ -1488,12 +1247,25 @@ function drawCanvas2d(canvas: HTMLCanvasElement, scene: GraphScene): void {
     ctx.setLineDash?.(edge.lineStyle === "dashed" ? [8, 5] : edge.lineStyle === "dotted" ? [2, 4] : []);
     ctx.beginPath();
     ctx.moveTo(edge.x1, edge.y1);
-    ctx.lineTo(edge.x2, edge.y2);
+    const dx = edge.x2 - edge.x1, dy = edge.y2 - edge.y1;
+    const bend = Math.min(0.11, 35 / Math.max(1, Math.hypot(dx, dy)));
+    if (ctx.quadraticCurveTo) ctx.quadraticCurveTo(
+      (edge.x1 + edge.x2) / 2 - dy * bend, (edge.y1 + edge.y2) / 2 + dx * bend, edge.x2, edge.y2,
+    );
+    else ctx.lineTo(edge.x2, edge.y2);
     ctx.stroke();
   }
 
   for (const node of scene.nodes) {
     const emphasized = node.emphasis === "hovered" || node.emphasis === "selected";
+    if (emphasized) {
+      ctx.setLineDash?.([]);
+      ctx.globalAlpha = 0.2;
+      ctx.beginPath();
+      ctx.arc(node.x, node.y, node.screenRadius * 1.35 + 6, 0, Math.PI * 2);
+      ctx.fillStyle = nodeEmphasisColor;
+      ctx.fill();
+    }
     ctx.globalAlpha = node.alpha;
     ctx.beginPath();
     ctx.fillStyle = emphasized ? nodeEmphasisColor : node.color;
@@ -1566,7 +1338,12 @@ export function renderKnowledgeGraphInspector(surface: KnowledgeGraphSurface): s
   const selected = new Set(state.selectedNodeIds);
   const node = snapshot?.nodes.find((candidate) => selected.has(candidate.id)) ?? null;
   if (!node) {
-    return `<section class="os-kg-inspector" data-testid="knowledge-graph-inspector"><h3>Inspector</h3><p>No node selected</p></section>`;
+    const groups = [...(snapshot?.communities ?? [])].sort((a, b) => b.concept_count - a.concept_count);
+    return `<section class="os-kg-inspector" data-testid="knowledge-graph-inspector">
+      <h3>Explore by area</h3>
+      <p>Pick an area to see its records. Select a record for evidence, or use Shift + Enter to see its neighbors.</p>
+      <div class="os-neighbors">${groups.slice(0, 8).map((area) => `<button type="button" data-browse-area="${escapeAttr(area.id)}">${escapeHtml(area.label)} · ${area.concept_count}</button>`).join("")}</div>
+      </section>`;
   }
   const community = node.metrics?.community_id
     ? snapshot?.communities.find((candidate) => candidate.id === node.metrics.community_id)?.label ?? node.metrics.community_id
@@ -1587,6 +1364,8 @@ export function renderKnowledgeGraphInspector(surface: KnowledgeGraphSurface): s
         <dt>Community</dt><dd>${escapeHtml(community)}</dd>
         <dt>Tags</dt><dd>${escapeHtml(node.tags.join(", ") || "None")}</dd>
       </dl>
+      ${node.body_preview && !node.concept_id ? `<p>${escapeHtml(node.body_preview)}</p>` : ""}
+      ${evidenceNeighbors(snapshot, node.id)}
       ${renderCapsule(node, surface)}
     </section>
   `;
@@ -1662,6 +1441,8 @@ function renderCapsule(node: MemoryGraphNode, surface: KnowledgeGraphSurface): s
     : "";
   return `
     <div class="os-kg-capsule" data-testid="knowledge-graph-capsule">
+      ${/^issues\/[A-Za-z][A-Za-z0-9_]*-[0-9]+$/i.test(detail.concept_id)
+        ? `<button type="button" class="os-cross-graph-chip" data-task-issue-key="${escapeAttr(detail.concept_id.slice(7))}">Open task ${escapeHtml(detail.concept_id.slice(7))}</button>` : ""}
       ${chips ? `<div class="os-kg-capsule-chips">${chips}</div>` : ""}
       <div class="os-kg-capsule-body" data-testid="knowledge-graph-capsule-body">${renderMemoryMarkdown(detail.body_markdown)}</div>
       ${links}
@@ -1776,21 +1557,4 @@ function canvasViewport(stage: HTMLElement | null): { width: number; height: num
 
 function now(): number {
   return typeof performance !== "undefined" ? performance.now() : Date.now();
-}
-
-function matchesFocusVisible(element: Element): boolean {
-  try {
-    return element.matches(":focus-visible");
-  } catch {
-    // Environments without :focus-visible (older jsdom) keep the previous
-    // behavior of treating any focus as intentional.
-    return true;
-  }
-}
-
-function cssEscape(value: string): string {
-  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
-    return CSS.escape(value);
-  }
-  return value.replace(/["\\\]]/g, "\\$&");
 }

@@ -13,7 +13,7 @@ const webDist = join(repoRoot, "apps/web/dist");
 describe("Knowledge Graph renderer", () => {
   // Expects the repo test setup: `npm test` builds apps/web/dist before Jest,
   // and Playwright Chromium is installed in the CI/browser-test environment.
-  it("renders a nonblank WebGL canvas in the built web app", async () => {
+  it("renders a nonblank Canvas 2D canvas in the built web app", async () => {
     const indexPath = join(webDist, "index.html");
     if (!existsSync(indexPath)) return;
     const playwright = await loadPlaywright();
@@ -22,31 +22,33 @@ describe("Knowledge Graph renderer", () => {
     let browser: Awaited<ReturnType<typeof playwright.chromium.launch>> | null = null;
     try {
       try {
-        browser = await playwright.chromium.launch({ headless: true });
+        browser = await playwright.chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
       } catch (error) {
-        if (String(error).includes("Executable doesn't exist")) return;
+        if (!process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH && String(error).includes("Executable doesn't exist")) return;
         throw error;
       }
       for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
         const page = await browser.newPage({ viewport });
-        await page.goto(`${server.url}/app/?fixtures`, { waitUntil: "domcontentloaded" });
+        await page.goto(`${server.url}/app/?fixtures${viewport.width < 500 ? "&nohic" : ""}`, { waitUntil: "domcontentloaded" });
         await page.getByRole("button", { name: "Knowledge Graph" }).click();
         await page.waitForFunction(() => {
           const canvas = document.querySelector("[data-testid='knowledge-graph-canvas']");
           return canvas instanceof HTMLCanvasElement && canvas.dataset.nonblank === "true";
         });
+        const backend = await page.getByTestId("knowledge-graph-canvas").getAttribute("data-backend");
+        if (viewport.width < 500) expect(backend).toBe("overlay");
+        else expect(["drawable", "overlay"]).toContain(backend);
         const screenshot = await page.screenshot();
         expect(screenshot.length).toBeGreaterThan(10_000);
         const stats = await page.$eval(
           "[data-testid='knowledge-graph-canvas']",
           (canvasElement) => {
             const canvas = canvasElement as HTMLCanvasElement;
-            const gl = canvas.getContext("webgl2") ?? canvas.getContext("webgl");
+            const gl = canvas.getContext("2d");
             if (!gl) return { changed: 0, total: 0, width: canvas.width, height: canvas.height };
             const width = canvas.width;
             const height = canvas.height;
-            const pixels = new Uint8Array(width * height * 4);
-            gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+            const pixels = gl.getImageData(0, 0, width, height).data;
             const stride = Math.max(1, Math.floor((width * height) / 5_000));
             let changed = 0;
             let total = 0;
@@ -77,22 +79,12 @@ describe("Knowledge Graph renderer", () => {
             const canvas = canvasElement as HTMLCanvasElement & {
               __kgDebug?: { scene: { nodes: Array<{ x: number; y: number }> } };
             };
-            const gl = canvas.getContext("webgl2") ?? canvas.getContext("webgl");
+            const gl = canvas.getContext("2d");
             const node = canvas.__kgDebug?.scene.nodes[0];
             if (!gl || !node) return { backgroundDelta: 0, nodeDelta: 0 };
             const ratio = canvas.width / canvas.getBoundingClientRect().width;
             const pixel = (x: number, y: number) => {
-              const rgba = new Uint8Array(4);
-              gl.readPixels(
-                Math.round(x * ratio),
-                Math.round(canvas.height - y * ratio),
-                1,
-                1,
-                gl.RGBA,
-                gl.UNSIGNED_BYTE,
-                rgba,
-              );
-              return rgba;
+              return gl.getImageData(Math.round(x * ratio), Math.round(y * ratio), 1, 1).data;
             };
             const background = pixel(2, 2);
             const nodeCenter = pixel(node.x, node.y);
@@ -109,6 +101,11 @@ describe("Knowledge Graph renderer", () => {
         expect(codePixels.backgroundDelta).toBeLessThan(12);
         expect(codePixels.nodeDelta).toBeGreaterThan(80);
         expect(await page.locator("[data-testid='code-graph-screen-reader-summary']").textContent()).toContain("Code Graph");
+        expect(await page.getByTestId("code-graph-canvas").getAttribute("data-backend")).toBe(backend);
+        await page.getByRole("button", { name: "Back in investigation" }).click();
+        await page.getByTestId("knowledge-graph-canvas").waitFor();
+        await page.getByRole("button", { name: "Forward in investigation" }).click();
+        await page.getByTestId("code-graph-canvas").waitFor();
         await page.close();
       }
     } finally {

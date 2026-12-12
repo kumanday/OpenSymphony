@@ -47,6 +47,9 @@ import {
   createInitialCodeGraphState,
   createInitialGraphState,
   currentCodeGraphSnapshot,
+  graphStateToHistory,
+  evidencePath,
+  codeGraphStateToHistory,
   formatMemoryDeepLink,
   formatCodeDeepLink,
   graphLayoutKindForMode,
@@ -216,6 +219,20 @@ export interface EditableProfileInput {
   label: string;
   kind: ConnectionProfile["kind"];
   gatewayUrl: string;
+}
+
+interface Investigation {
+  surface: GraphPaneView;
+  issue?: string;
+  memory: ReturnType<typeof graphStateToHistory>;
+  code: ReturnType<typeof codeGraphStateToHistory>;
+  camera: KnowledgeGraphViewState["camera"];
+  date: string;
+  offset: number;
+  scroll: number[];
+  focus?: string;
+  anchor: string | null;
+  query: string;
 }
 
 export interface OpenSymphonyAppOptions {
@@ -447,6 +464,102 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
    * while it was in flight, so a slow poll can never revert a selection.
    */
   private interactionEpoch = 0;
+  private investigationEpoch = 0;
+  private graphQueries = { knowledge: "", code: "" };
+  private graphOffsets = { knowledge: 0, code: 0 };
+  private graphMatches: Partial<Record<"knowledge" | "code", Set<string>>> = {};
+  private throughDate = "";
+  private anchors: Record<"code" | "knowledge", string | null> = { code: null, knowledge: null };
+  private past: Investigation[] = [];
+  private future: Investigation[] = [];
+
+  private investigation(): Investigation {
+    const surface = this.state.graphPaneView;
+    const view = surface === "code" ? this.codeGraphView : this.knowledgeGraphView;
+    return {
+      surface, issue: this.selectedTaskNode()?.identifier,
+      memory: graphStateToHistory(this.state.knowledgeGraph),
+      code: codeGraphStateToHistory(this.state.codeGraph),
+      camera: view.camera ? { ...view.camera } : null,
+      query: surface === "task" ? "" : this.graphQueries[surface],
+      date: this.throughDate,
+      offset: surface === "task" ? 0 : this.graphOffsets[surface],
+      anchor: surface === "task" ? null : this.anchors[surface],
+      scroll: Array.from(this.options.root.querySelectorAll(".os-lower-columns > .os-panel"), (p) => p.scrollTop),
+      focus: (this.options.root.ownerDocument.activeElement as HTMLElement | null)?.dataset.kgNodeId,
+    };
+  }
+
+  private rememberInvestigation(): number {
+    const current = this.investigation();
+    this.past = [...this.past.slice(-39), current];
+    this.future = [];
+    return ++this.investigationEpoch;
+  }
+
+  private async revisit(direction: "back" | "forward"): Promise<void> {
+    const source = direction === "back" ? this.past : this.future;
+    const target = direction === "back" ? this.future : this.past;
+    const entry = source.pop();
+    if (!entry) return;
+    const epoch = ++this.investigationEpoch;
+    target.push(this.investigation());
+    this.state.graphPaneView = entry.surface;
+    if (entry.surface === "task") {
+      if (entry.issue) this.openTaskIssue(entry.issue, false);
+      else this.render();
+      return;
+    }
+    this.graphQueries[entry.surface] = entry.query;
+    this.graphOffsets[entry.surface] = entry.offset;
+    this.throughDate = entry.date;
+    this.anchors[entry.surface] = entry.anchor;
+    if (entry.surface === "knowledge") {
+      this.state.knowledgeGraph = graphReducer(this.state.knowledgeGraph, { type: "HISTORY_RESTORED", state: entry.memory });
+      this.knowledgeGraphView.camera = entry.camera;
+      await this.loadKnowledgeGraph(entry.memory.bundleId ?? undefined);
+      if (epoch !== this.investigationEpoch || this.destroyed) return;
+      this.invalidateKnowledgeGraphLayout();
+    } else {
+      this.state.codeGraph = codeGraphReducer(this.state.codeGraph, { type: "HISTORY_RESTORED", state: entry.code });
+      this.codeGraphView.camera = entry.camera;
+      this.invalidateCodeGraphNavigation();
+      await this.loadCodeGraph();
+      if (epoch !== this.investigationEpoch || this.destroyed) return;
+    }
+    this.render();
+    const panels = this.options.root.querySelectorAll(".os-lower-columns > .os-panel");
+    panels.forEach((panel, i) => { panel.scrollTop = entry.scroll[i] ?? 0; });
+    if (entry.focus) {
+      Array.from(this.options.root.querySelectorAll<HTMLButtonElement>(".os-kg-list button"))
+        .find((button) => button.dataset.kgNodeId === entry.focus)?.focus({ preventScroll: true });
+    }
+  }
+
+  private renderTrail(surface: "knowledge" | "code"): string {
+    const snapshot = surface === "knowledge" ? visibleGraphSnapshot(this.state.knowledgeGraph) : this.visibleCodeGraphSnapshot();
+    const selected = surface === "knowledge" ? this.state.knowledgeGraph.selectedNodeIds : this.state.codeGraph.selectedNodeIds;
+    const anchor = this.anchors[surface];
+    const target = selected.at(-1);
+    if (!snapshot || (!target && !anchor)) return "";
+    const nodes = new Map(snapshot.nodes.map((n) => [n.id, n.label]));
+    if (!anchor) return target && nodes.has(target)
+      ? `<button type="button" class="os-cross-graph-chip" data-trace-start="${escapeAttr(target)}">Trace connections from here</button>` : "";
+    const start = nodes.get(anchor);
+    let body = start ? "Select a second record on the map or in the list." : "Start record outside this view.";
+    if (target && target !== anchor && start) {
+      const path = evidencePath(snapshot, anchor, target);
+      body = path.steps.length ? path.steps.map((step, index) =>
+        `<button type="button" data-evidence-neighbor="${escapeAttr(step.id)}">${index + 1}. ${index ? step.reverse ? "←" : "→" : ""} ${escapeHtml(step.relation)} · ${escapeHtml(nodes.get(step.id) ?? "")}${step.confidence ? ` (${escapeHtml(step.confidence)})` : ""}</button>`
+      ).join("") : path.limited ? "Traversal limit reached. Narrow the view." : "No resolved path in this view.";
+    }
+    return `<div class="os-neighbors" data-testid="graph-evidence-path">
+      <strong>From ${escapeHtml(start ?? "unavailable record")}</strong>
+      ${body}<button type="button" data-trace-clear>End trace</button></div>`;
+  }
+
+  private graphScope = 0;
+  private runUnconfirmed = false;
   /**
    * Guards in-flight openRun loads. Deliberately separate from
    * interactionEpoch: selecting a diff file bumps the epoch (to invalidate
@@ -839,6 +952,17 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     this.state.taskGraph = null;
     this.state.selectedProjectId = null;
     this.state.selectedNodeId = null;
+    this.clearRunSelection();
+    this.state.runOverlays.clear();
+  }
+
+  private clearRunSelection(): void {
+    this.runOpenSeq++;
+    this.runCodeOverlaySeq++;
+    this.diffSelectSeq++;
+    this.runUnconfirmed = false;
+    this.operatorSelections.clear();
+    this.state.selectedDiffPath = null;
     this.state.runDetail = null;
     this.state.runFiles = null;
     this.state.runDiff = null;
@@ -869,6 +993,19 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   }
 
   private resetKnowledgeGraph(): void {
+    ++this.graphScope;
+    ++this.investigationEpoch;
+    this.past = [];
+    this.future = [];
+    this.graphQueries = { knowledge: "", code: "" };
+    this.graphOffsets = { knowledge: 0, code: 0 };
+    this.graphMatches = {};
+    this.throughDate = "";
+    this.anchors = { code: null, knowledge: null };
+    ++this.graphLayoutRun;
+    ++this.interactionEpoch;
+    this.clearRunSelection();
+    this.state.runOverlays.clear();
     this.resetCompletedTasks();
     this.state.knowledgeGraph = createInitialGraphState();
     this.state.knowledgeGraphLayout = null;
@@ -940,9 +1077,12 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   }
 
   private async loadTaskGraph(projectId: string | null, preserveSelection = false): Promise<void> {
+    const scope = this.graphScope;
+    const expired = () => this.destroyed || scope !== this.graphScope;
     if (!projectId) {
       this.state.taskGraph = null;
       this.state.selectedNodeId = null;
+      this.clearRunSelection();
       return;
     }
     const previousNodeId = preserveSelection ? this.state.selectedNodeId : null;
@@ -950,7 +1090,9 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     let taskGraph: TaskGraphSnapshot;
     try {
       taskGraph = await this.transport.taskGraph(projectId);
+      if (expired()) return;
     } catch (error) {
+      if (expired()) return;
       this.state.taskGraph = null;
       this.state.selectedNodeId = null;
       this.state.runDetail = null;
@@ -995,7 +1137,8 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       void this.loadCompletedTasks(!preserveSelection);
     }
     await Promise.all([
-      this.fetchRunOverlays(taskGraph).then((overlays) => {
+      this.fetchRunOverlays(taskGraph, initialNode ? runIdForNode(initialNode) : undefined).then((overlays) => {
+        if (expired()) return;
         // A concurrently opened run may already have stored a fresher detail.
         for (const [runId, run] of this.state.runOverlays) {
           if (!overlays.has(runId)) {
@@ -1063,6 +1206,8 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   }
 
   private async loadKnowledgeGraph(bundleId?: string): Promise<void> {
+    const scope = this.graphScope;
+    const expired = () => this.destroyed || scope !== this.graphScope;
     if (this.knowledgeGraphLoadInFlight) {
       if (bundleId !== undefined) {
         this.knowledgeGraphLoadQueuedBundleId = bundleId ?? null;
@@ -1072,6 +1217,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       return this.knowledgeGraphLoadInFlight;
     }
     const load = this.loadKnowledgeGraphOnce(bundleId).finally(async () => {
+      if (expired()) return;
       this.knowledgeGraphLoadInFlight = null;
       const queuedBundleId = this.knowledgeGraphLoadQueuedBundleId;
       this.knowledgeGraphLoadQueuedBundleId = undefined;
@@ -1084,6 +1230,8 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   }
 
   private async loadKnowledgeGraphOnce(bundleId?: string): Promise<void> {
+    const scope = this.graphScope;
+    const expired = () => this.destroyed || scope !== this.graphScope;
     if (!this.graphAdapter) {
       this.state.knowledgeGraph = graphReducer(this.state.knowledgeGraph, {
         type: "LAYOUT_STATUS_SET",
@@ -1106,6 +1254,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     try {
       if (!this.state.knowledgeGraph.bundles) {
         const bundles = await this.graphAdapter.listBundles();
+        if (expired()) return;
         this.state.knowledgeGraph = graphReducer(this.state.knowledgeGraph, { type: "BUNDLES_LOADED", bundles });
       }
       const selectedBundleId = bundleId ?? this.state.knowledgeGraph.selectedBundleId ?? this.state.knowledgeGraph.bundles?.bundles[0]?.id ?? null;
@@ -1119,14 +1268,18 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       }
       await this.refreshKnowledgeGraphSnapshot(selectedBundleId);
     } catch (error) {
+      if (expired()) return;
       this.state.knowledgeGraph = graphReducer(this.state.knowledgeGraph, { type: "LAYOUT_STATUS_SET", status: "failed", error: errorMessage(error) });
       this.render();
     }
   }
 
   private async refreshKnowledgeGraphSnapshot(bundleId: string): Promise<void> {
+    const scope = this.graphScope;
+    const expired = () => this.destroyed || scope !== this.graphScope;
     if (!this.graphAdapter) return;
     const snapshot = await this.graphAdapter.getGraphSnapshot(bundleId);
+    if (expired()) return;
     const previousGraph = this.state.knowledgeGraph;
     const previousSnapshot = currentGraphSnapshot(previousGraph);
     this.state.knowledgeGraph = graphReducer(previousGraph, { type: "SNAPSHOT_LOADED", snapshot });
@@ -1144,6 +1297,12 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       this.state.knowledgeGraphLayout = null;
       this.knowledgeGraphLayoutSize = null;
       this.state.knowledgeGraph = graphReducer(this.state.knowledgeGraph, { type: "LAYOUT_STATUS_SET", status: "idle" });
+    } else if (acceptedSnapshot && this.state.knowledgeGraphLayout) {
+      const labels = new Map(snapshot.nodes.map((node) => [node.id, node.label]));
+      this.state.knowledgeGraphLayout = {
+        ...this.state.knowledgeGraphLayout,
+        nodes: this.state.knowledgeGraphLayout.nodes.map((node) => ({ ...node, label: labels.get(node.nodeId) ?? node.label })),
+      };
     } else if (!this.state.knowledgeGraphLayout && this.state.knowledgeGraph.layoutStatus === "failed") {
       // Identical poll while nothing is on screen after a failed layout:
       // return to idle so the next bind pass schedules a retry instead of
@@ -1154,12 +1313,15 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   }
 
   private async loadCodeGraph(): Promise<void> {
+    const scope = this.graphScope;
+    const expired = () => this.destroyed || scope !== this.graphScope;
     if (this.codeGraphLoadInFlight) {
       this.codeGraphLoadQueued = true;
       return this.codeGraphLoadInFlight;
     }
     const load = this.loadCodeGraphOnce();
     const completion = load.finally(async () => {
+      if (expired()) return;
       this.codeGraphLoadInFlight = null;
       if (this.codeGraphLoadQueued && !this.destroyed) {
         this.codeGraphLoadQueued = false;
@@ -1394,7 +1556,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     if (!root) return;
     bindKnowledgeGraphListNavigation(this.options.root, {
       onSelect: this.onCodeNodeSelected,
-      onFocus: this.onCodeNodeFocused,
+      onFocus: this.exploreCodeNode,
     });
     const snapshot = this.visibleCodeGraphSnapshot();
     const stageSize = measureKnowledgeGraphStage(root);
@@ -1413,17 +1575,21 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       this.scheduleCodeGraphLayout(stageSize);
     }
     const renderSnapshot = snapshot ? codeGraphSnapshotForRendering(snapshot, this.state.codeGraph.diffOverlay) : null;
+    const byId = new Map(snapshot?.nodes.map((n) => [n.id, n]));
+    const renderedById = new Map(renderSnapshot?.nodes.map((n) => [n.id, n]));
+    const impacted = new Set(this.state.codeGraph.diffOverlay?.blast_radius.map((entry) => entry.symbol_key));
     mountCodeGraphRenderer(root, {
+      matches: this.graphMatches.code,
       snapshot: renderSnapshot,
       layout: this.codeGraphLayout,
       selectedNodeIds: this.state.codeGraph.selectedNodeIds,
       view: this.codeGraphView,
       onSelect: this.onCodeNodeSelected,
-      onFocus: this.onCodeNodeFocused,
+      onFocus: this.exploreCodeNode,
       onSelectArea: this.onCodeAggregateSelected,
       nodeStyle: (node) => {
-        const codeNode = snapshot?.nodes.find((candidate) => candidate.id === node.nodeId);
-        const renderedNode = renderSnapshot?.nodes.find((candidate) => candidate.id === node.nodeId);
+        const codeNode = byId.get(node.nodeId);
+        const renderedNode = renderedById.get(node.nodeId);
         const styleNode = codeNode ?? (renderedNode ? {
           kind: renderedNode.kind as CodeGraphNode["kind"],
           symbol_kind: renderedNode.concept_type ?? null,
@@ -1433,7 +1599,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
         } : undefined);
         if (!styleNode) return undefined;
         const deltaStatus = codeGraphNodeDeltaStatus(styleNode.symbol_key, this.state.codeGraph.diffOverlay);
-        const blastRadius = Boolean(styleNode.symbol_key && this.state.codeGraph.diffOverlay?.blast_radius.some((entry) => entry.symbol_key === styleNode.symbol_key));
+        const blastRadius = Boolean(styleNode.symbol_key && impacted.has(styleNode.symbol_key));
         return codeNodeVisualStyle(styleNode, deltaStatus, blastRadius);
       },
       edgeStyle: (edge) => edge.confidence
@@ -1495,6 +1661,17 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     this.state.codeGraph = codeGraphReducer(this.state.codeGraph, { type: "NODE_SELECTED", nodeId });
     this.state.codeGraph = codeGraphReducer(this.state.codeGraph, { type: "TARGET_SET", symbolKey: node.symbol_key ?? null });
     this.render();
+  };
+
+  private exploreCodeNode = (nodeId: string): void => {
+    const target = this.visibleCodeGraphSnapshot()?.nodes.find((n) => n.id === nodeId);
+    if (target?.symbol_key) {
+      this.rememberInvestigation();
+      this.state.codeGraph = codeGraphReducer(this.state.codeGraph, { type: "TARGET_SET", symbolKey: target.symbol_key });
+      this.setCodeGraphMode("neighborhood");
+      return;
+    }
+    this.onCodeNodeFocused(nodeId);
   };
 
   private onCodeNodeFocused = (nodeId: string): void => {
@@ -1830,6 +2007,9 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     const epoch = this.interactionEpoch;
     const abandoned = () => this.destroyed || epoch !== this.interactionEpoch;
 
+    // Graph requests are independent of the tracker and run APIs.
+    if (this.state.graphPaneView === "knowledge") void this.loadKnowledgeGraph();
+    if (this.state.graphPaneView === "code") void this.loadCodeGraph();
     const snapshot = await this.transport.snapshot();
     if (abandoned()) return;
 
@@ -1854,14 +2034,14 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     const currentNodeId = this.state.selectedNodeId;
     const currentRunId = this.state.runDetail?.run_id ?? null;
     const selectedNode = taskGraph.nodes.find((node) => node.node_id === currentNodeId)
-      ?? taskGraph.nodes.find((node) => node.run_id === currentRunId)
+      ?? taskGraph.nodes.find((node) => currentRunId && runIdForNode(node) === currentRunId)
       ?? initialSelectedTaskNode(taskGraph.nodes, taskGraph.root_ids);
 
     const [overlays, selectedRun] = await Promise.all([
-      this.fetchRunOverlays(taskGraph),
+      this.fetchRunOverlays(taskGraph, selectedNode ? runIdForNode(selectedNode) : undefined),
       // Backlog selections have no run: probing /runs/{backlog id} would
       // only surface a spurious "Run unavailable" message.
-      selectedNode && selectedNode.state_category !== "backlog"
+      selectedNode && selectedNode.state_category !== "backlog" && (nodeHasRun(selectedNode) || (!selectedNode.runtime_overlay && currentRunId === runIdForNode(selectedNode)))
         ? this.fetchSelectedRunRefresh(selectedNode)
         : Promise.resolve(null),
     ]);
@@ -1885,7 +2065,15 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     this.state.taskGraph = taskGraph;
     this.state.runOverlays = overlays;
     this.state.selectedNodeId = selectedNode?.node_id ?? null;
-    if (selectedRun) {
+    if (!selectedRun) {
+      if (selectedNode && selectedNode.state_category !== "backlog" && nodeHasRun(selectedNode)
+          && currentRunId === runIdForNode(selectedNode) && currentNodeId === selectedNode.node_id) {
+        this.runUnconfirmed = true;
+      } else {
+        this.clearRunSelection();
+      }
+    } else {
+      this.runUnconfirmed = false;
       const changedRun = this.state.runDetail?.run_id !== selectedRun.runDetail.run_id;
       if (changedRun) {
         this.state.runCodeOverlay = null;
@@ -1900,13 +2088,6 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     if (completedSetChanged) {
       void this.loadCompletedTasks();
     }
-    if (this.state.graphPaneView === "knowledge") {
-      await this.loadKnowledgeGraph();
-      if (abandoned()) return;
-    } else if (this.state.graphPaneView === "code") {
-      await this.loadCodeGraph();
-      if (abandoned()) return;
-    }
     this.render();
   }
 
@@ -1914,6 +2095,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     node: TaskGraphNode,
   ): Promise<{ runDetail: RunDetail; bundle: RunDetailBundle } | null> {
     const runId = runIdForNode(node);
+    const scope = this.graphScope;
     try {
       const [runDetail, bundle] = await Promise.all([
         this.transport.runDetail(runId),
@@ -1921,6 +2103,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       ]);
       return { runDetail, bundle };
     } catch (error) {
+      if (scope !== this.graphScope) return null;
       // Same as openRun: an untracked active node has no run detail by
       // design, so a background refresh miss is not worth a banner.
       if (nodeHasRun(node)) {
@@ -1930,8 +2113,8 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     }
   }
 
-  private async fetchRunOverlays(taskGraph: TaskGraphSnapshot): Promise<Map<string, RunDetail>> {
-    const runIds = new Set(taskGraph.nodes.map((node) => node.run_id).filter((id): id is string => Boolean(id)));
+  private async fetchRunOverlays(taskGraph: TaskGraphSnapshot, selectedId?: string): Promise<Map<string, RunDetail>> {
+    const runIds = new Set(taskGraph.nodes.filter(nodeHasRun).map(runIdForNode).filter((id) => id !== selectedId));
     const overlays = new Map<string, RunDetail>();
     if (runIds.size === 0) {
       return overlays;
@@ -1954,6 +2137,10 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     this.interactionEpoch += 1;
     this.diffSelectSeq += 1;
     this.runCodeOverlaySeq += 1;
+    const answers = new Map(this.operatorSelections);
+    const sameTask = !this.state.runDetail || this.state.runDetail.run_id === runId;
+    this.clearRunSelection();
+    if (sameTask) for (const [key, value] of answers) this.operatorSelections.set(key, value);
     const openSeq = ++this.runOpenSeq;
     this.state.selectedNodeId = node.node_id;
     this.state.loading = true;
@@ -2118,6 +2305,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   }
 
   private selectGraphPaneView(view: GraphPaneView): void {
+    if (this.state.graphPaneView !== view) this.rememberInvestigation();
     this.state.graphPaneView = view;
     this.render();
     if (view === "knowledge") {
@@ -2127,7 +2315,8 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     }
   }
 
-  private openTaskIssue(issueKey: string): void {
+  private openTaskIssue(issueKey: string, remember = true): void {
+    if (remember) this.rememberInvestigation();
     this.interactionEpoch += 1;
     this.runOpenSeq += 1;
     this.diffSelectSeq += 1;
@@ -2174,20 +2363,29 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     if (snapshot && !this.state.knowledgeGraphLayout && this.state.knowledgeGraph.layoutStatus === "idle") {
       this.scheduleKnowledgeGraphLayout(stageSize);
     }
+    const focusedArea = this.state.knowledgeGraph.mode === "community" ? this.state.knowledgeGraph.filters.communities[0] : null;
     mountKnowledgeGraphRenderer(root, {
-      snapshot,
+      matches: this.graphMatches.knowledge,
+      snapshot: snapshot && focusedArea ? { ...snapshot, communities: snapshot.communities.filter((area) => area.id === focusedArea) } : snapshot,
       layout: this.state.knowledgeGraphLayout,
       selectedNodeIds: this.state.knowledgeGraph.selectedNodeIds,
       view: this.knowledgeGraphView,
       onSelect: this.onKnowledgeNodeSelected,
       onFocus: this.onKnowledgeNodeFocused,
       onSelectArea: (areaId) => {
+        this.rememberInvestigation();
         this.drillIntoKnowledgeArea(areaId);
       },
     });
   }
 
   private onKnowledgeNodeSelected = (nodeId: string): void => {
+    const current = visibleGraphSnapshot(this.state.knowledgeGraph);
+    if (current?.filters_applied.includes("overview:community-aggregation") &&
+        current.communities.some((area) => area.id === nodeId)) {
+      this.drillIntoKnowledgeArea(nodeId);
+      return;
+    }
     this.state.knowledgeGraph = graphReducer(this.state.knowledgeGraph, { type: "SELECTION_SET", nodeIds: [nodeId] });
     this.render();
   };
@@ -2234,11 +2432,19 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     const run = ++this.graphLayoutRun;
     this.state.knowledgeGraph = graphReducer(this.state.knowledgeGraph, { type: "LAYOUT_STATUS_SET", status: "loading" });
     const { width, height } = size;
-    // The layout runs on a canvas larger than the stage: the 3D camera fits
-    // whatever extent the layout produces, and the extra room lets the force
-    // layout separate clusters instead of packing them into the viewport.
-    const layoutScale = Math.min(2, Math.max(1.4, Math.sqrt((visibleGraphSnapshot(this.state.knowledgeGraph)?.nodes.length ?? 60) / 40)));
-    void this.graphLayoutAdapter.layout(snapshot, {
+    // Lay out at world scale. The camera fits the result to the stage.
+    const layoutScale = Math.min(2, Math.max(1.4, Math.sqrt(snapshot.nodes.length / 40)));
+    const area = this.state.knowledgeGraph.mode === "community"
+      ? this.state.knowledgeGraph.filters.communities[0] : null;
+    // Keep secondary members inside the selected cluster. Only this layout
+    // projection changes. The inspector still reports the primary area.
+    const layoutSnapshot = area ? {
+      ...snapshot,
+      nodes: snapshot.nodes.map((node) => ({
+        ...node, metrics: { ...node.metrics, community_id: area },
+      })),
+    } : snapshot;
+    void this.graphLayoutAdapter.layout(layoutSnapshot, {
       kind: graphLayoutKindForMode(this.state.knowledgeGraph.mode),
       focusedNodeId: this.state.knowledgeGraph.focusedNodeId,
       width: Math.round(Math.max(1280, width * layoutScale)),
@@ -2438,7 +2644,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
 
   private async dispatchRunAction(action: RunAction): Promise<void> {
     const runId = this.state.runDetail?.run_id;
-    if (!runId) return;
+    if (!runId || this.runUnconfirmed) return;
     const transport = this.transport as unknown as {
       cancelRun?: (id: string) => Promise<ActionReceipt>;
       resumeRun?: (id: string) => Promise<ActionReceipt>;
@@ -3387,6 +3593,13 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     `;
   }
 
+  private renderDispatchExplanation(): string {
+    if (this.state.graphPaneView !== "task") return "";
+    const task = this.selectedTaskNode();
+    const reason = task?.runtime_overlay?.dispatch_reason ?? task?.runtime_overlay?.blocker_summary;
+    return reason && task ? `<p class="os-dispatch" role="status"><strong>${escapeHtml(task.identifier)}</strong> · ${escapeHtml(reason)}</p>` : "";
+  }
+
   private renderGraphPane(): string {
     const content = this.state.graphPaneView === "task"
       ? this.renderTaskGraph()
@@ -3412,12 +3625,18 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
             <h2>Graph Surface</h2>
             <span>${escapeHtml(graphSurfaceSummary(this.state.graphPaneView))}</span>
           </div>
+          <div class="os-investigation" aria-label="Investigation history">
+            <button type="button" data-graph-back aria-label="Back in investigation" ${this.past.length ? "" : "disabled"}>←</button>
+            <button type="button" data-graph-forward aria-label="Forward in investigation" ${this.future.length ? "" : "disabled"}>→</button>
+            ${this.state.graphPaneView === "knowledge" ? `<button type="button" data-graph-time aria-pressed="${this.state.knowledgeGraph.mode === "timeline"}">${this.state.knowledgeGraph.mode === "timeline" ? "Map" : "Timeline"}</button>` : ""}
+          </div>
           <div class="os-segmented" data-testid="graph-view-toggle">
             <button type="button" class="${this.state.graphPaneView === "task" ? "is-selected" : ""}" data-graph-view="task">Task Graph</button>
             <button type="button" class="${this.state.graphPaneView === "knowledge" ? "is-selected" : ""}" data-graph-view="knowledge">Knowledge Graph</button>
             <button type="button" class="${this.state.graphPaneView === "code" ? "is-selected" : ""}" data-graph-view="code">Code Graph</button>
           </div>
         </div>
+        ${this.renderDispatchExplanation()}
         <div class="os-graph-hero-body">
           ${content}
         </div>
@@ -3666,11 +3885,89 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
    * the inspector so the graph stage, the entities, and the selected
    * capsule all share the fold.
    */
+  private nodeReader<T extends { id: string; label: string; kind: string; path_display?: string | null }>(
+    surface: "code" | "knowledge", nodes: T[], render: (visible: T[]) => string,
+  ): string {
+    const query = this.graphQueries[surface];
+    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const timeline = surface === "knowledge" && this.state.knowledgeGraph.mode === "timeline";
+    const until = timeline && this.throughDate ? Date.parse(this.throughDate + "T23:59:59.999Z") : null;
+    const filtering = !!terms.length || until !== null;
+    const found = filtering ? nodes.filter((node) => {
+      if (until !== null && (!("timestamp" in node) || typeof node.timestamp !== "string" || !(Date.parse(node.timestamp) <= until))) return false;
+      const text = [node.label, node.kind, node.path_display, node.id,
+        "signature" in node ? node.signature : "", "body_preview" in node ? node.body_preview : "",
+        "tags" in node ? node.tags : ""].join(" ").toLowerCase();
+      return terms.every((term) => text.includes(term));
+    }) : nodes;
+    this.graphMatches[surface] = filtering ? new Set(found.map((n) => n.id)) : undefined;
+    const offset = Math.min(this.graphOffsets[surface], Math.floor(Math.max(0, found.length - 1) / 80) * 80);
+    return `<div class="os-node-search">
+        ${timeline ? `<label>Highlight records dated through <input data-graph-through type="date" value="${escapeAttr(this.throughDate)}"></label>` : ""}
+        <input type="search" data-graph-search aria-label="Search visible ${surface} records" value="${escapeAttr(query)}" placeholder="Find a name, path or keyword">
+        <div><span aria-live="polite">${found.length ? `${offset + 1}–${Math.min(offset + 80, found.length)} of ${found.length}` : "No matches"}</span>
+        <button type="button" data-graph-page="${offset - 80}" ${offset ? "" : "disabled"} aria-label="Previous results">‹</button>
+        <button type="button" data-graph-page="${offset + 80}" ${offset + 80 >= found.length ? "disabled" : ""} aria-label="Next results">›</button></div>
+      </div>` + (found.length || !terms.length ? render(found.slice(offset, offset + 80)) : "");
+  }
+
+  private bindGraphReader(): void {
+    const surface = this.state.graphPaneView;
+    if (surface === "task") return;
+    const trace = this.options.root.querySelector<HTMLButtonElement>("[data-trace-start], [data-trace-clear]");
+    if (trace) trace.onclick = () => {
+      this.anchors[surface] = trace.dataset.traceStart ?? null;
+      this.render();
+    };
+    const date = this.options.root.querySelector<HTMLInputElement>("[data-graph-through]");
+    if (date) date.onchange = () => {
+      this.throughDate = date.value;
+      this.graphOffsets.knowledge = 0;
+      this.render();
+    };
+    const input = this.options.root.querySelector<HTMLInputElement>("[data-graph-search]");
+    if (input) {
+      input.oninput = () => {
+        this.graphQueries[surface] = input.value;
+        this.graphOffsets[surface] = 0;
+        this.render();
+      };
+      input.onkeydown = (event) => {
+        if (event.key === "Enter" || event.key === "ArrowDown") {
+          event.preventDefault();
+          this.options.root.querySelector<HTMLButtonElement>(".os-kg-list [data-kg-node-id]")?.focus();
+        }
+      };
+    }
+    this.options.root.querySelectorAll<HTMLButtonElement>("[data-graph-page]").forEach((button) => {
+      button.onclick = () => {
+        this.graphOffsets[surface] = Math.max(0, Number(button.dataset.graphPage));
+        this.render();
+        this.options.root.querySelector<HTMLButtonElement>(".os-kg-list [data-kg-node-id]")?.focus();
+      };
+    });
+    this.options.root.querySelectorAll<HTMLButtonElement>("[data-browse-area]").forEach((button) => {
+      button.onclick = () => {
+        this.rememberInvestigation();
+        this.drillIntoKnowledgeArea(button.dataset.browseArea!);
+      };
+    });
+    this.options.root.querySelectorAll<HTMLButtonElement>("[data-evidence-neighbor]").forEach((button) => {
+      button.onclick = () => {
+        this.rememberInvestigation();
+        const id = button.dataset.evidenceNeighbor!;
+        if (surface === "knowledge") this.onKnowledgeNodeSelected(id);
+        else this.onCodeNodeSelected(id);
+      };
+    });
+  }
+
   private renderKnowledgeGraphListColumn(): string {
     const snapshot = visibleGraphSnapshot(this.state.knowledgeGraph);
     return panel(
       "Entities",
-      renderKnowledgeGraphNodeList(snapshot, this.state.knowledgeGraph.selectedNodeIds),
+      this.nodeReader("knowledge", snapshot?.nodes ?? [], (nodes) =>
+        renderKnowledgeGraphNodeList(snapshot && { ...snapshot, nodes }, this.state.knowledgeGraph.selectedNodeIds)),
       "os-knowledge-lower-panel",
     );
   }
@@ -3679,7 +3976,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   private renderKnowledgeGraphDetailColumn(): string {
     return panel(
       "Inspector",
-      renderKnowledgeGraphInspector({
+      this.renderTrail("knowledge") + renderKnowledgeGraphInspector({
         snapshot: visibleGraphSnapshot(this.state.knowledgeGraph),
         layout: this.state.knowledgeGraphLayout,
         state: this.state.knowledgeGraph,
@@ -3690,9 +3987,11 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   }
 
   private renderCodeGraphStructureColumn(): string {
+    const snapshot = this.visibleCodeGraphSnapshot();
     return panel(
       "Structure List",
-      renderCodeGraphNodeList(this.visibleCodeGraphSnapshot(), this.state.codeGraph.selectedNodeIds, this.state.codeGraph.diffOverlay),
+      this.nodeReader("code", snapshot?.nodes ?? [], (nodes) =>
+        renderCodeGraphNodeList(snapshot && { ...snapshot, nodes }, this.state.codeGraph.selectedNodeIds, this.state.codeGraph.diffOverlay)),
       "os-code-graph-lower-panel",
     );
   }
@@ -3700,7 +3999,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   private renderCodeGraphDetailColumn(): string {
     return panel(
       "Symbol Detail",
-      renderCodeGraphInspector({
+      this.renderTrail("code") + renderCodeGraphInspector({
         snapshot: this.visibleCodeGraphSnapshot(),
         layout: this.codeGraphLayout,
         state: this.state.codeGraph,
@@ -3737,7 +4036,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     const validation = hasValidationSummary(this.state.runValidation)
       ? renderValidationSummary(this.state.runValidation)
       : "";
-    const operatorInputs = this.state.runInputs?.length ? renderOperatorInputs(this.state.runInputs, this.operatorSelections) : "";
+    const operatorInputs = this.runUnconfirmed ? '<div role="status">Run data is stale. Actions unavailable until refreshed.</div>' : this.state.runInputs?.length ? renderOperatorInputs(this.state.runInputs, this.operatorSelections) : "";
     const approvals = this.state.runApprovals?.length
       ? renderApprovalList(this.state.runApprovals, {
           onDecide: (id, decision, explanation) => {
@@ -4075,6 +4374,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
    * the selected node is always visible.
    */
   private openKnowledgeCapsuleLink(target: string): void {
+    this.rememberInvestigation();
     const snapshot = currentGraphSnapshot(this.state.knowledgeGraph);
     if (!snapshot) return;
     // OKF capsules store link targets verbatim, often as relative markdown
@@ -4161,6 +4461,8 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
    * inline Retry button clears it explicitly).
    */
   private async ensureSelectedConceptDetail(): Promise<void> {
+    const scope = this.graphScope;
+    const expired = () => this.destroyed || scope !== this.graphScope;
     const graph = this.state.knowledgeGraph;
     const bundleId = graph.selectedBundleId;
     const node = this.selectedKnowledgeConcept();
@@ -4185,6 +4487,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     const cursorBefore = graph.snapshots[bundleId]?.cursor;
     try {
       const detail = await this.graphAdapter.getConceptDetail(bundleId, conceptId);
+      if (expired()) return;
       if (this.destroyed) return;
       const cursorAfter = this.state.knowledgeGraph.snapshots[bundleId]?.cursor;
       const superseded = cursorBefore === undefined
@@ -4198,10 +4501,11 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
         this.state.knowledgeGraph = graphReducer(this.state.knowledgeGraph, { type: "CONCEPT_DETAIL_LOADED", detail: normalized });
       }
     } catch (error) {
+      if (expired()) return;
       if (this.destroyed) return;
       this.knowledgeCapsuleError = { key, message: errorMessage(error) };
     } finally {
-      if (this.knowledgeCapsuleRequest === key) {
+      if (!expired() && this.knowledgeCapsuleRequest === key) {
         this.knowledgeCapsuleRequest = null;
       }
     }
@@ -4276,10 +4580,11 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   async openMemoryDeepLink(url: string): Promise<boolean> {
     const link = parseMemoryDeepLink(url);
     if (!link || !this.graphAdapter) return false;
+    const epoch = this.rememberInvestigation();
     this.state.activeView = "dashboard";
     this.state.graphPaneView = "knowledge";
     await this.loadKnowledgeGraph(link.bundleId);
-    if (this.destroyed) return false;
+    if (this.destroyed || epoch !== this.investigationEpoch) return false;
     const snapshot = currentGraphSnapshot(this.state.knowledgeGraph);
     if (!snapshot || snapshot.bundle_id !== link.bundleId) {
       this.render();
@@ -4311,6 +4616,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   async openCodeDeepLink(url: string): Promise<boolean> {
     const link = parseCodeDeepLink(url);
     if (!link || !this.codeGraphAdapter) return false;
+    const epoch = this.rememberInvestigation();
     this.state.activeView = "dashboard";
     this.state.graphPaneView = "code";
     this.state.codeGraph = codeGraphReducer(this.state.codeGraph, {
@@ -4323,7 +4629,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     this.state.codeGraph = { ...this.state.codeGraph, breadcrumbs: [] };
     this.invalidateCodeGraphNavigation();
     await this.loadCodeGraph();
-    if (this.destroyed) return false;
+    if (this.destroyed || epoch !== this.investigationEpoch) return false;
     const diffOverlay = this.state.codeGraph.diffOverlay;
     if (this.state.codeGraph.layoutStatus === "failed"
       || (link.baseRevision !== null
@@ -4662,6 +4968,16 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
         }
       });
     });
+    this.listen(this.options.root.querySelector("[data-graph-back]"), "graph-back", "click", () => void this.revisit("back"));
+    this.listen(this.options.root.querySelector("[data-graph-forward]"), "graph-forward", "click", () => void this.revisit("forward"));
+    this.listen(this.options.root.querySelector("[data-graph-time]"), "graph-time", "click", () => {
+      this.rememberInvestigation();
+      const mode = this.state.knowledgeGraph.mode === "timeline" ? "atlas" : "timeline";
+      this.state.knowledgeGraph = graphReducer(this.state.knowledgeGraph, { type: "MODE_SET", mode });
+      this.invalidateKnowledgeGraphLayout();
+      this.render();
+    });
+    this.bindGraphReader();
     this.options.root.querySelectorAll<HTMLElement>("[data-graph-view]").forEach((button) => {
       this.listen(button, "graph-view", "click", () => {
         const view = button.dataset.graphView;
@@ -7062,7 +7378,7 @@ function nodeLabel(node: TaskGraphNode): string {
 }
 
 function runIdForNode(node: TaskGraphNode): string {
-  return node.run_id || node.identifier || node.node_id;
+  return node.run_id || node.runtime_overlay?.active_run_id || node.identifier || node.node_id;
 }
 
 /**
@@ -7073,7 +7389,7 @@ function runIdForNode(node: TaskGraphNode): string {
  * raise a "Run unavailable" banner.
  */
 function nodeHasRun(node: TaskGraphNode): boolean {
-  return Boolean(node.run_id || node.runtime_overlay);
+  return Boolean(node.run_id || node.runtime_overlay?.active_run_id);
 }
 
 function findNodeByRef(nodes: TaskGraphNode[], ref: string): TaskGraphNode | undefined {
@@ -7415,6 +7731,44 @@ function appShellStyles(): string {
     .os-kg-tooltip em { color: #23566f; font-size: 11px; font-style: normal; }
     .os-kg-controls-hint { position: absolute; right: 8px; bottom: 6px; color: #8a97a3; font-size: 10.5px; letter-spacing: 0.02em; pointer-events: none; user-select: none; }
     @media (prefers-reduced-motion: reduce) { .os-kg-label { transition: none; } }
+    .os-knowledge-stage :is(.os-kg-label, .os-kg-area-label) { inset: 0 auto auto 0; transform: none; transform-origin: 0 0; width: max-content; max-width: min(255px, 70%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; pointer-events: auto; transition: none; }
+    .os-knowledge-stage .os-kg-area-label { font-size: 12px; text-transform: none; letter-spacing: .015em; color: #183447; border-radius: 7px; border: 1px solid #91adbd64; background: #f8fcffef; padding: 5px 10px; }
+    .os-knowledge-stage :is(.os-kg-label, .os-kg-area-label):focus-visible { outline: 3px solid #3284f4; outline-offset: 1px; }
+    @media (min-width: 1060px) {
+      .os-workspace-shell:is([data-graph-surface="knowledge"], [data-graph-surface="code"]) { grid-template-columns: clamp(316px, 27vw, 416px) minmax(0, 1fr); align-items: start; }
+      .os-workspace-shell:not([data-graph-surface="task"]) > :first-child { grid-column: 2; grid-row: 1; min-width: 0; }
+      .os-workspace-shell:not([data-graph-surface="task"]) > :nth-child(2) { display: none; }
+      .os-workspace-shell:not([data-graph-surface="task"]) .os-lower-columns { grid-column: 1; grid-row: 1; display: grid; grid-template-rows: minmax(0, 3fr) minmax(0, 2fr); gap: 10px; height: max(620px, 75vh); }
+      .os-workspace-shell:not([data-graph-surface="task"]) .os-lower-columns > :nth-child(2) { display: none; }
+      .os-workspace-shell:not([data-graph-surface="task"]) .os-lower-columns > :last-child { grid-row: 1; }
+      .os-workspace-shell .os-knowledge-stage { height: max(375px, calc(100vh - 245px)); }
+      .os-workspace-shell .os-code-graph .os-knowledge-stage { height: max(320px, calc(100vh - 334px)); }
+      .os-workspace-shell:not([data-graph-surface="task"]) .os-lower-columns { height: max(520px, calc(100vh - 115px)); }
+      .os-workspace-shell:not([data-graph-surface="task"]) .os-graph-hero-toolbar > div:first-child { display: none; }
+    }
+    .os-map-controls { display: flex; position: absolute; right: 10px; top: 10px; gap: 2px; background: #fbfdff; border: 1px solid #b5c6d7; border-radius: 8px; box-shadow: 0 2px 6px #293e5412; }
+    .os-map-controls button { min-width: 32px; min-height: 32px; color: #234863; font-weight: 600; background: transparent; border: none; cursor: pointer; }
+    .os-map-controls button:hover { background: #dcebf7; }
+    .os-knowledge-toolbar .os-segmented { display: inline-flex; flex-wrap: wrap; font-size: 12px; }
+    .os-knowledge-toolbar { flex-wrap: wrap; }
+    .os-kg-inspector p, .os-code-inspector p { font-size: 13px; line-height: 1.5; }
+    .os-knowledge-stage .os-kg-controls-hint { font-size: 11px; color: #597488; }
+    .os-knowledge-stage .os-kg-area-label:hover, .os-neighbors button:hover { border-color: #4e8bb3; box-shadow: 0 0 0 1px #4e8bb349; }
+    .os-code-graph .os-kg-controls-hint { color: #a4bac9; }
+    .os-knowledge-canvas:focus-visible { outline: 3px solid #3989c5; outline-offset: -3px; }
+    @media (max-width: 600px) {
+      .os-knowledge-stage { height: 360px; }
+      .os-graph-hero-toolbar .os-segmented { flex-wrap: wrap; }
+      .os-graph-hero-toolbar .os-segmented button { font-size: 12px; }
+    }
+    .os-investigation, .os-node-search > div { display: flex; align-items: center; gap: 5px; font-size: 12px; }
+    .os-investigation button, .os-node-search button, .os-neighbors button { min-height: 28px; background: transparent; border: 1px solid #879eac75; color: inherit; border-radius: 6px; cursor: pointer; }
+    .os-investigation button:disabled, .os-node-search button:disabled { opacity: .4; cursor: default; }
+    .os-node-search { position: sticky; top: 0; z-index: 2; background: inherit; padding: 3px 0 8px; display: grid; gap: 6px; }
+    .os-node-search input { width: 100%; padding: 8px; border: 1px solid #879eac90; background: transparent; color: inherit; border-radius: 7px; }
+    .os-node-search span { margin-right: auto; }
+    .os-neighbors { display: grid; gap: 4px; margin: 10px 0; }
+    .os-neighbors button { text-align: left; font-size: 12px; overflow-wrap: anywhere; }
     .os-kg-list { display: grid; gap: 5px; list-style: none; margin: 0; padding: 0; max-height: 160px; overflow: auto; }
     .os-kg-list li { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; border: 1px solid #d8dee4; border-radius: 6px; padding: 5px 8px; background: #ffffff; }
     .os-kg-list li.is-selected { border-color: #c2410c; background: #fff7ed; }

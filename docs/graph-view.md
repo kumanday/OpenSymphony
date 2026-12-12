@@ -170,6 +170,10 @@ last_memory_sync: 2026-07-02T03:46:15.373470+00:00
 <!-- END OPENSYMPHONY MANAGED MEMORY SYNC -->
 ## Graph visualization workbench
 
+The [interaction design](specs/graph-visualization-design.md) and
+[rendering contract](specs/graph-visualization-engine.md) describe the target.
+The [upgrade guide](graph-upgrade.md) lists outstanding qualification work.
+
 Graph rendering work needs dense, stable data long before a live daemon has
 any. The workbench provides that as code, so every iteration, screenshot, and
 test sees the same graph:
@@ -203,22 +207,27 @@ unchanged.
 
 ### Renderer architecture
 
-The knowledge-graph surface is a 3D command center:
+Both maps use Canvas 2D. `packages/ui-core/src/knowledge-graph-scene.ts`
+projects the layout, calculates community outlines and resolves hits. Keep
+the Three.js projection parity test. Three.js is a test dependency.
 
-- `packages/ui-core/src/knowledge-graph-scene.ts` — pure scene model: an
-  orbital perspective camera (pan / cursor-anchored dolly / yaw-pitch
-  orbit), a software projector that matches `THREE.PerspectiveCamera`
-  (parity is unit-tested), diffuse per-area hull geometry with spatial
-  outlier trimming (multi-area membership renders as overlapping hulls),
-  zoom-dependent label opacities (area titles when zoomed out, node labels
-  when zoomed in), hover adjacency emphasis, and hit-testing.
-- `packages/ui-core/src/knowledge-graph-renderer.ts` — DOM/WebGL wiring:
-  three.js rasterizes the already-projected screen-space scene (2D canvas
-  fallback draws the identical scene), HTML overlays carry node labels,
-  area titles, and the hover tooltip, and pointer handlers implement node
-  dragging, panning, orbiting, wheel dolly, and double-click framing of a
-  node's neighborhood or an area hull. Camera and drag overrides persist in
-  `KnowledgeGraphViewState` across live refreshes.
+`graph-html.ts` owns the buttons used for labels. It uses native drawable
+children with `requestPaint` and `drawElementImage` when available. On a
+webview without those methods it positions the same controls on a sibling
+layer. Use `?fixtures&nohic` to force that path. Inspect `data-backend` on
+the canvas to see which path is active.
+
+Drag to pan, use the wheel or + and − controls to zoom, and use Fit to
+reframe. Search within the current view. Arrow keys move focus in the list,
+Enter selects and Shift + Enter explores the neighborhood. Use the arrows
+in the map header to return across surfaces. Changing profiles clears history.
+
+Select **Trace connections from here**, then select a second record. The
+reader follows resolved links in the current projection for up to six hops,
+1,000 records and 20,000 edges. Each step shows the direction and any reported
+confidence. Structural folders, area groups and tags cannot bridge two records.
+A truncated search reports its limit. Use the separate task, symbol and
+capsule links to cross views.
 
 Task-graph dependency arrows distinguish depth by where and how they meet the
 target's connector circle: next-level edges arrive vertically at the **top** of
@@ -244,7 +253,7 @@ The desktop task surface splits into three panes
 
 - **Completed** (collapsible, left) — a searchable, sortable, paginated
   table served by `GET /api/v1/memory/completed-tasks`. Rows come from the
-  memory server's DuckDB catalog first (issue capsules with their
+  memory server's LadybugDB catalog first (issue capsules with their
   normalized `pull_requests` evidence — completed tasks survive Linear
   archival and the Linear API is never queried on this path), merged with
   orchestrator-known completions not yet captured (`source:
@@ -338,8 +347,8 @@ testing, `?memory=<deep-link>` on the desktop dev server (composable with
 ### Code Graph surface
 
 Code Graph is a third shared surface in the graph toolbar. It uses the same
-scene, layout adapter, orbital camera, hulls, label LOD, hover emphasis, and
-2D fallback as Knowledge Graph; `packages/graph/src/code-graph.ts` only adapts
+scene, layout adapter, camera, hulls, label LOD, hover emphasis, and
+HTML controls as Knowledge Graph. `packages/graph/src/code-graph.ts` only adapts
 the code DTOs and state. Atlas requests are directory/community aggregates,
 while File, Neighborhood, and Diff are scoped requests. The fixture adapter
 in `viz-fixture.ts`, HTTP adapter, and Tauri-native adapter all consume the
@@ -406,7 +415,7 @@ deterministic workbench only.
   label LOD, hover emphasis, hit-tests, fixture density/determinism.
 - `packages/ui-core/__tests__/app-shell.test.ts` — surface markup, LOD label
   budget through the real mount, arrow routing shape (`os-tg-hue-*`,
-  rounded gutter paths), WebGL smoke via Playwright when available, plus the
+  rounded gutter paths), Canvas 2D pixel and navigation tests in Playwright, plus the
   drill-down flows: area-cloud click drilling, capsule fetch/render/retry,
   capsule-link navigation, breadcrumbs, stepwise Escape, and
   `openMemoryDeepLink` end to end.

@@ -1,5 +1,7 @@
 import {
   applyGraphFilters,
+  evidencePath,
+  graphVizFixtureSnapshot,
   createFixtureGraphAdapter,
   createCommunityOverviewSnapshot,
   createScaleGraphSnapshot,
@@ -20,6 +22,21 @@ import {
 } from "@opensymphony/graph";
 
 describe("@opensymphony/graph", () => {
+  it("traces only visible resolved evidence and keeps reverse direction", () => {
+    const snapshot = graphVizFixtureSnapshot;
+    const first = snapshot.edges.find((e) => e.kind === "markdown_link")!;
+    const second = snapshot.edges.find((e) => e.kind === "markdown_link" && e.source_id === first.target_id && e.target_id !== first.source_id)!;
+    const projection = { ...snapshot, edges: [first, second] };
+    const path = evidencePath(projection, second.target_id, first.source_id);
+    expect(path.steps.map((s) => s.id)).toEqual([second.target_id, first.target_id, first.source_id]);
+    expect(path.steps.slice(1).every((s) => s.reverse)).toBe(true);
+    expect(evidencePath(projection, first.source_id, second.target_id, 1).limited).toBe(true);
+    const hidden = { ...projection, nodes: snapshot.nodes.filter((n) => n.id !== first.target_id) };
+    expect(evidencePath(hidden, first.source_id, second.target_id).steps).toEqual([]);
+    expect(evidencePath({ ...projection, edges: [first, { ...second, unresolved: true }] },
+      first.source_id, second.target_id).steps).toEqual([]);
+  });
+
   it("treats snapshots as same-topology when only the cursor/timestamp advances", () => {
     const advanced = {
       ...fixtureGraphSnapshot,

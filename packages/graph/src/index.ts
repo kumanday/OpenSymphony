@@ -512,12 +512,16 @@ export function sameGraphTopology(
   if (!a || !b) return false;
   if (a.bundle_id !== b.bundle_id) return false;
   if (a.nodes.length !== b.nodes.length || a.edges.length !== b.edges.length) return false;
-  const sameIds = (left: readonly { id: string }[], right: readonly { id: string }[]): boolean => {
-    const leftIds = left.map((item) => item.id).sort();
-    const rightIds = right.map((item) => item.id).sort();
-    return leftIds.every((id, index) => id === rightIds[index]);
-  };
-  return sameIds(a.nodes, b.nodes) && sameIds(a.edges, b.edges);
+  const left = new Map(a.nodes.map((n) => [n.id, n]));
+  const edges = new Map(a.edges.map((edge) => [edge.id, edge]));
+  return b.nodes.every((n) => {
+    const prior = left.get(n.id);
+    return prior?.kind === n.kind && prior.metrics?.community_id === n.metrics?.community_id;
+  }) && b.edges.every((edge) => {
+    const prior = edges.get(edge.id);
+    return prior?.source_id === edge.source_id && prior.target_id === edge.target_id && prior.kind === edge.kind;
+  });
+
 }
 
 /** Cached capsule detail for a concept, or null until CONCEPT_DETAIL_LOADED lands. */
@@ -547,7 +551,12 @@ export function visibleGraphSnapshot(state: GraphState): MemoryGraphSnapshot | n
   if (!snapshot) return null;
   const visible = applyGraphFilters(snapshot, state.filters, state.mode, state.focusedNodeId, state.neighborhoodDepth);
   if (visible.nodes.length < graphOverviewNodeThreshold) return visible;
-  return createCommunityOverviewSnapshot(visible);
+  if (visible.nodes.some((n) => n.kind === "bundle")) return createCommunityOverviewSnapshot(visible);
+  const root = snapshot.nodes.find((n) => n.kind === "bundle" && n.bundle_id === visible.bundle_id);
+  if (!root) return visible;
+  const overview = createCommunityOverviewSnapshot({ ...visible, nodes: [root, ...visible.nodes] });
+  return { ...overview, nodes: overview.nodes.filter((n) => n.kind !== "bundle")
+    .map((n) => ({ ...n, metrics: { ...n.metrics!, indegree: 0 } })), edges: [] };
 }
 
 export function createCommunityOverviewSnapshot(snapshot: MemoryGraphSnapshot): MemoryGraphSnapshot {
@@ -1031,140 +1040,26 @@ function forceLayout(
   width: number,
   height: number,
 ): GraphLayoutNode[] {
-  if (nodes.length > 400) return progressiveCommunityLayout(nodes, width, height);
-  if (nodes.length === 0) return [];
-  const nodesById = new Map(nodes.map((node) => [node.id, node]));
-  const tickCount = nodes.length > 160 ? 140 : 220;
-  // Fruchterman–Reingold ideal spacing: nodes should spread over the whole
-  // canvas instead of contracting into a center clump, which made zoomed-out
-  // views an unreadable label pile.
-  const k = 0.6 * Math.sqrt((width * height) / nodes.length);
-  const communityById = new Map(nodes.map((node) => [node.id, node.metrics?.community_id]));
-  // Communities get fixed anchors on an ellipse so clusters occupy distinct
-  // regions; without this, cross-community edges shuffle every community
-  // across the whole canvas and cluster hulls all overlap.
-  const communityIds = [...new Set(
-    nodes.map((node) => node.metrics?.community_id).filter((id): id is string => Boolean(id)),
-  )].sort(compareStrings);
-  const communityAnchors = new Map<string, { x: number; y: number }>(
-    communityIds.map((communityId, index) => {
-      const angle = (index / Math.max(1, communityIds.length)) * Math.PI * 2 - Math.PI / 2;
-      return [communityId, {
-        x: width / 2 + Math.cos(angle) * width * 0.26,
-        y: height / 2 + Math.sin(angle) * height * 0.26,
-      }];
-    }),
-  );
-  // Deterministic golden-angle spiral seed around each node's community
-  // anchor: clusters start separated so the simulated annealing only has to
-  // refine locally instead of untangling an interleaved global spiral.
-  const seedCounters = new Map<string, number>();
-  const points = nodes.map((node) => {
-    const communityId = node.metrics?.community_id ?? "";
-    const anchor = communityAnchors.get(communityId) ?? { x: width / 2, y: height / 2 };
-    const seedIndex = seedCounters.get(communityId) ?? 0;
-    seedCounters.set(communityId, seedIndex + 1);
-    const angle = seedIndex * 2.399963; // golden angle
-    const radius = 8 + Math.sqrt(seedIndex) * k * 0.42;
-    return {
-      id: node.id,
-      x: clamp(anchor.x + Math.cos(angle) * radius, 28, width - 28),
-      y: clamp(anchor.y + Math.sin(angle) * radius, 28, height - 28),
-      vx: 0,
-      vy: 0,
-    };
-  });
-  const byId = new Map(points.map((point) => [point.id, point]));
-  let temperature = Math.max(width, height) / 10;
-  const cooling = 0.975;
-  for (let tick = 0; tick < tickCount; tick += 1) {
-    const repulsionRange = k * 3;
-    for (let i = 0; i < points.length; i += 1) {
-      for (let j = i + 1; j < points.length; j += 1) {
-        const a = points[i];
-        const b = points[j];
-        const dx = a.x - b.x || 0.01;
-        const dy = a.y - b.y || 0.01;
-        const distance = Math.max(6, Math.hypot(dx, dy));
-        // Short-range repulsion only: distant pairs contribute nothing, so
-        // the summed outward pressure cannot overpower the community
-        // anchors and pin every node against the canvas walls.
-        if (distance > repulsionRange) continue;
-        const push = (k * k) / distance / distance;
-        a.vx += dx * push;
-        a.vy += dy * push;
-        b.vx -= dx * push;
-        b.vy -= dy * push;
-      }
-    }
-    for (const edge of edges) {
-      const source = byId.get(edge.source_id);
-      const target = byId.get(edge.target_id);
-      if (!source || !target) continue;
-      const dx = target.x - source.x;
-      const dy = target.y - source.y;
-      const distance = Math.max(6, Math.hypot(dx, dy));
-      // Same-community edges pull a little harder so clusters condense
-      // around their areas while distinct areas stay apart.
-      const sameCommunity = communityById.get(edge.source_id) !== undefined
-        && communityById.get(edge.source_id) === communityById.get(edge.target_id);
-      const pull = (distance * distance) / k * (sameCommunity ? 0.0016 : 0.0006);
-      source.vx += (dx / distance) * pull;
-      source.vy += (dy / distance) * pull;
-      target.vx -= (dx / distance) * pull;
-      target.vy -= (dy / distance) * pull;
-    }
-    for (const point of points) {
-      const anchor = communityAnchors.get(communityById.get(point.id) ?? "");
-      if (anchor) {
-        point.vx += (anchor.x - point.x) * 0.05;
-        point.vy += (anchor.y - point.y) * 0.05;
-      } else {
-        point.vx += (width / 2 - point.x) * 0.0012;
-        point.vy += (height / 2 - point.y) * 0.0012;
-      }
-      const speed = Math.hypot(point.vx, point.vy);
-      const limited = speed > temperature ? temperature / speed : 1;
-      point.x = clamp(point.x + point.vx * limited, 28, width - 28);
-      point.y = clamp(point.y + point.vy * limited, 28, height - 28);
-      point.vx = 0;
-      point.vy = 0;
-    }
-    temperature = Math.max(2.5, temperature * cooling);
+  // Stable community cells, then a sunflower packing with the most
+  // connected member at the centre. One linear edge pass at every scale.
+  const degree = new Map<string, number>();
+  for (const e of edges) {
+    for (const id of [e.source_id, e.target_id]) degree.set(id, (degree.get(id) ?? 0) + 1);
   }
-  return points.map((point) => {
-    const node = nodesById.get(point.id)!;
-    return layoutNode(node, point.x, point.y, zFor(node));
-  }).sort(compareLayoutNodes);
-}
-
-function progressiveCommunityLayout(
-  nodes: readonly MemoryGraphNode[],
-  width: number,
-  height: number,
-): GraphLayoutNode[] {
-  // ponytail: unknown-community nodes, including bundles, share coarse kind cells until real data needs finer grouping.
-  const groups = [...groupBy(nodes, (node) => node.metrics?.community_id ?? `kind:${node.kind}`).entries()]
+  const groups = [...groupBy(nodes, (node) => node.metrics?.community_id ?? "ungrouped").entries()]
     .sort(([a], [b]) => compareStrings(a, b));
-  const columns = Math.max(1, Math.ceil(Math.sqrt(groups.length)));
-  const cellWidth = width / columns;
-  const rows = Math.max(1, Math.ceil(groups.length / columns));
-  const cellHeight = height / rows;
-  return groups.flatMap(([_key, group], groupIndex) => {
-    const column = groupIndex % columns;
-    const row = Math.floor(groupIndex / columns);
-    const sorted = [...group].sort(compareNodes);
-    const innerColumns = Math.max(1, Math.ceil(Math.sqrt(sorted.length)));
-    return sorted.map((node, nodeIndex) => {
-      const innerColumn = nodeIndex % innerColumns;
-      const innerRow = Math.floor(nodeIndex / innerColumns);
-      const innerRows = Math.max(1, Math.ceil(sorted.length / innerColumns));
-      return layoutNode(
-        node,
-        column * cellWidth + ((innerColumn + 1) / (innerColumns + 1)) * cellWidth,
-        row * cellHeight + ((innerRow + 1) / (innerRows + 1)) * cellHeight,
-        zFor(node),
-      );
+  const cols = Math.min(groups.length || 1, Math.max(1, Math.round(Math.sqrt(groups.length * width / height))));
+  const rows = Math.max(1, Math.ceil(groups.length / cols));
+  const w = width / cols, h = height / rows;
+  return groups.flatMap(([, group], i) => {
+    const row = Math.floor(i / cols);
+    const cx = w * (i % cols + 0.5 + Math.max(0, cols * (row + 1) - groups.length) / 2);
+    const cy = h * (row + 0.5);
+    const sorted = [...group].sort((a, b) => (degree.get(b.id) ?? 0) - (degree.get(a.id) ?? 0) || compareNodes(a, b));
+    return sorted.map((node, j) => {
+      const angle = j * Math.PI * (3 - Math.sqrt(5)) + i;
+      const radius = 0.44 * Math.sqrt(j / Math.max(1, sorted.length - 1));
+      return layoutNode(node, cx + w * radius * Math.cos(angle), cy + h * radius * Math.sin(angle), 0);
     });
   }).sort(compareLayoutNodes);
 }
@@ -1522,3 +1417,5 @@ function compareSearchResults(a: MemorySearchResult, b: MemorySearchResult): num
 function uniqueSorted<T extends string>(values: readonly T[]): T[] {
   return [...new Set(values)].sort();
 }
+
+export { evidencePath, type EvidenceStep, type EvidenceTrail } from "./evidence-path.js";
