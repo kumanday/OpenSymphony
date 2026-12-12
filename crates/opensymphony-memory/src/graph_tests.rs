@@ -958,3 +958,54 @@ fn registered_local_capture_rebinds_its_scopes_and_provenance() {
             .is_empty()
     );
 }
+
+#[test]
+fn directory_diagnostics_are_scoped_and_limited_across_files() {
+    let root = TempDir::new().expect("repo");
+    let config = config_for(root.path());
+    let db = open_index(&config).expect("open");
+    let doc = |path: &str| CodeIntelDocumentInput {
+        path: path.into(),
+        language: "rust".into(),
+        content_sha256: "v1".into(),
+        parser_id: "rust".into(),
+        parser_version: "one".into(),
+        query_pack_version: "one".into(),
+        byte_len: 0,
+        line_count: 0,
+        symbols: vec![],
+        edges: vec![],
+        diagnostics: vec![CodeIntelDiagnosticInput {
+            kind: "warning".into(),
+            severity: "warning".into(),
+            message: path.into(),
+            start_line: 1,
+            start_col: 0,
+            end_line: 1,
+            end_col: 1,
+            start_byte: 0,
+            end_byte: 1,
+        }],
+    };
+    let batch = CodeIntelPersistBatch {
+        repo_id: "repo".into(),
+        commit_sha: Some("deadbeef".into()),
+        worktree_dirty: false,
+        documents: vec![doc("src/a.rs"), doc("src/nested/b.rs"), doc("src2/c.rs")],
+    };
+
+    persist_code_intel_documents(&config, batch).expect("snapshot");
+    let read = |path, limit| {
+        query_context_diagnostics_for_path(&config, &db, "repo", "deadbeef", path, limit)
+            .expect("diagnostics")
+    };
+    let (rows, more) = read("src", 2);
+    assert_eq!(
+        rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        ["src/a.rs", "src/nested/b.rs"]
+    );
+    assert!(!more);
+    assert!(read("src", 1).1);
+    assert_eq!(read("src/a.rs", 5).0.len(), 1);
+    assert!(read("sr", 1).0.is_empty());
+}

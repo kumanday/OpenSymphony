@@ -115,27 +115,29 @@ fn query_context_diagnostics_for_path(
     limit: usize,
 ) -> Result<(Vec<ContextDiagnostic>, bool), MemoryError> {
     let v = connection.view(repo_id, revision)?;
-    let Some(d) = v.files.get(path) else {
-        return Ok((vec![], false));
-    };
-    let rows = v
-        .diagnostics
-        .get(path)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    Ok((
-        rows.iter()
-            .take(limit)
-            .map(|x| ContextDiagnostic {
-                path: path.into(),
-                diagnostic: x.clone(),
-                parser_version: d.metadata.parser_version.clone(),
-                query_pack_version: d.metadata.query_pack_version.clone(),
+    let prefix = format!("{path}/");
+    let mut selected = Vec::new();
+    for (file, rows) in &v.diagnostics {
+        if file != path && !file.starts_with(&prefix) {
+            continue;
+        }
+        let Some(facts) = v.files.get(file) else {
+            continue;
+        };
+        for diagnostic in rows {
+            if selected.len() == limit {
+                return Ok((selected, true));
+            }
+            selected.push(ContextDiagnostic {
+                path: file.clone(),
+                diagnostic: diagnostic.clone(),
+                parser_version: facts.metadata.parser_version.clone(),
+                query_pack_version: facts.metadata.query_pack_version.clone(),
                 freshness: "current".into(),
-            })
-            .collect(),
-        rows.len() > limit,
-    ))
+            });
+        }
+    }
+    Ok((selected, false))
 }
 fn query_context_symbols_for_revision(
     _config: &MemoryConfig,
