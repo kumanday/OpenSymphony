@@ -192,30 +192,40 @@ impl ReviewContext {
     }
 }
 fn sensitive_evidence(text: &str) -> bool {
+    // Keep a more conservative filter for material extracted as guidance.
     let lower = text.to_ascii_lowercase();
+    contains_private_value(&lower)
+        || [
+            "password",
+            "api_key",
+            "api-key",
+            "access_token",
+            "private key",
+            "client_secret",
+            "refresh_token",
+            "://localhost",
+            "127.0.0.1:",
+        ]
+        .iter()
+        .any(|v| lower.contains(v))
+}
+
+// PR descriptions may legitimately discuss configuration or password resets.
+// Match candidate values and private paths even inside Markdown comments.
+fn contains_private_value(lower: &str) -> bool {
     [
-        "password",
         "bearer ",
         "authorization:",
-        "api_key",
-        "api-key",
-        "access_token",
-        "private key",
-        "secret=",
-        "secret:",
-        "token=",
-        "token:",
-        "passwd=",
-        "client_secret",
-        "refresh_token",
-        "://localhost",
-        "127.0.0.1:",
+        "-----begin private",
+        " private key-----",
         "ghp_",
         "github_pat_",
         "sk-proj-",
         "sk-ant-",
         "/users/",
         "/home/",
+        "c:\\users\\",
+        "file://",
         "xoxb-",
         "akia",
     ]
@@ -224,7 +234,18 @@ fn sensitive_evidence(text: &str) -> bool {
         || lower
             .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-')
             .any(|part| part.starts_with("sk-"))
+        || lower.lines().any(|line| {
+            line.match_indices(['=', ':']).any(|(index, _)| {
+                let name = line[..index].trim_end_matches([' ', '\t', '"', '\'']);
+                [
+                    "password", "passwd", "secret", "token", "api_key", "api-key",
+                ]
+                .iter()
+                .any(|key| name.ends_with(key))
+            })
+        })
 }
+
 fn clean_excerpt(text: &str) -> String {
     // Git often hard-wraps paragraphs. Rejoin continuation lines before
     // selecting quotes. A blank or redacted line always breaks the paragraph.
@@ -779,7 +800,11 @@ async fn recover_evidence(
             gaps.push(format!("#{number} malformed merge identity"));
             continue;
         }
-        let (notes, prose) = split_handoff(&body);
+        let HandoffSource {
+            entries: notes,
+            prose,
+            ..
+        } = split_handoff(&body);
         text.push_str("\n\n");
         text.push_str(&prose);
         if local_matches && !revision.is_empty() {
@@ -844,7 +869,7 @@ async fn recover_evidence(
 fn local_findings(excerpt: &SourceExcerpt) -> Vec<Lesson> {
     if excerpt.text.starts_with("### Engineering handoff\n") && !excerpt.revision.is_empty() {
         return split_handoff(&excerpt.text)
-            .0
+            .entries
             .into_iter()
             .filter_map(|entry| {
                 let item = Lesson {

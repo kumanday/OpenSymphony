@@ -72,15 +72,19 @@ fn handoff_examples_and_rejected_entries_cannot_become_prose() {
     let raw = format!(
         "<!--\n{HANDOFF}\n-->\n````md\n```\n{HANDOFF}\n````\n{secret}\n## Other\npublic summary"
     );
-    let (notes, prose) = split_handoff(&raw);
+    let HandoffSource {
+        entries: notes,
+        prose,
+        ..
+    } = split_handoff(&raw);
     assert!(notes.is_empty());
     assert_eq!(prose.trim(), "## Other\npublic summary");
     assert!(
         split_handoff(&HANDOFF.replace("Why:", "Finding:"))
-            .0
+            .entries
             .is_empty()
     );
-    assert_eq!(split_handoff(HANDOFF).0.len(), 1);
+    assert_eq!(split_handoff(HANDOFF).entries.len(), 1);
 }
 
 fn archived_capture(key: &str) -> StoredCapture {

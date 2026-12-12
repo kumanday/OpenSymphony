@@ -150,7 +150,12 @@ invalidated by review.
 Use one section in the active workpad. In the merged PR description keep only
 findings that can be verified from shareable repository evidence. Do not
 paste tracker comments, local paths, logs, personal data or credentials.
-Capture filters run after publication. Review the description before posting.
+Check the draft before posting with `opensymphony memory lint --pr-body < draft.md`.
+This reads up to 512 KiB locally before resolving a remote memory endpoint.
+It checks the capture format, known credential patterns, private memory links,
+workpad headers and tracker links in handoffs. It never prints the draft.
+Review for confidential information the patterns cannot identify. Private
+source records and snapshots can still contain sensitive original evidence.
 The workpad and merged PRs together contribute up to three distinct entries.
 
 ```md

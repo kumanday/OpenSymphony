@@ -437,6 +437,12 @@ struct ServeArgs {
 
 #[derive(Debug, Args)]
 struct LintArgs {
+    #[arg(
+        long,
+        conflicts_with_all = ["okf", "public_docs", "bundle"],
+        help = "Check a draft PR description on stdin for private material and malformed handoffs, locally"
+    )]
+    pr_body: bool,
     #[arg(long, help = "Check public docs for private memory links")]
     public_docs: bool,
     #[arg(long, help = "Lint an OKF bundle")]
@@ -1516,6 +1522,25 @@ async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
         config: config_path,
         command,
     } = args;
+    // A draft may contain the very data we want to keep off the network.
+    // Handle stdin before resolving a central instance or remote tool.
+    if matches!(&command, MemoryCommand::Lint(args) if args.pr_body) {
+        use std::io::Read;
+        let mut draft = String::new();
+        io::stdin()
+            .lock()
+            .take(512 * 1024 + 1)
+            .read_to_string(&mut draft)
+            .map_err(|_| {
+                MemoryError::InvalidInput("expected a UTF-8 PR description on stdin".into())
+            })?;
+        let count = crate::opensymphony_memory::lint_pr_body(&draft)?;
+        let label = if count == 1 { "handoff" } else { "handoffs" };
+        println!(
+            "Checked draft locally. Found {count} {label}. Verify audience and citations before posting."
+        );
+        return Ok(());
+    }
     let selected_central_config = selected_central_config_path(&repo_root, config_path.as_deref())?;
     if memory_command_writes(&command) {
         reject_project_set_memory_write(
@@ -2318,6 +2343,7 @@ fn remote_memory_tool_request(command: &MemoryCommand) -> Option<(&'static str, 
                 "withDiagrams": args.with_diagrams
             }),
         )),
+        MemoryCommand::Lint(args) if args.pr_body => None,
         MemoryCommand::Lint(args) => Some((
             "memory.lint",
             json!({

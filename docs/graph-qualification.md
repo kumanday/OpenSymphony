@@ -95,7 +95,9 @@ python3 -B tools/offline-memory-extract/test_seed.py
 The first suite initializes a disposable repository through a loopback
 template server. It checks the selected branch, unchanged repeat upgrade,
 private files, workpad and merged PR fields, retrieval through a saved
-dependency and public topic output. A second repository has a customized
+dependency and public topic output. Before capture it passes a public draft
+through the local PR linter and checks rejection of a workpad and a simulated
+credential without echoing the input. A second repository has a customized
 workflow and a checkpointed DuckDB fixture. Preview and repeated application
 preserve the project steps. The four migration phases recover the archived
 issue in LadybugDB and leave the original checksum unchanged.
@@ -141,7 +143,7 @@ still fail functional assertions.
 
 | Check | Local result |
 | --- | --- |
-| Rust with locked dependencies | 2,278 passed, 11 ignored, zero failures |
+| Rust with locked dependencies | 2,279 passed, 11 ignored, zero failures |
 | Formatting and all-target Clippy | Passed with warnings denied |
 | Desktop Tauri release tests | 42 unit and 5 integration tests passed |
 | Type checking, web and desktop builds | Passed |

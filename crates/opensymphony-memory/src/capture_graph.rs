@@ -58,7 +58,7 @@ impl StoredCapture {
             )?;
         }
         if let Some((_, section)) = issue.body.split_once("\n## Engineering handoff\n") {
-            for note in split_handoff(&format!("### Engineering handoff\n{section}")).0 {
+            for note in split_handoff(&format!("### Engineering handoff\n{section}")).entries {
                 run_query(
                     c,
                     "MATCH (v:Capture {id:$id}) MERGE (h:Handoff {id:$note}) ON CREATE SET h.situation=$situation,h.finding=$finding,h.rationale=$reason,h.nextCheck=$next,h.citation=$citation MERGE (v)-[:OFFERS]->(h)",

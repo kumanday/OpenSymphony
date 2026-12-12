@@ -2405,3 +2405,64 @@ prs:
         change_kind: modified
 "#
 }
+
+#[test]
+fn pr_lint_is_local_and_never_echoes_private_inputs() {
+    use std::process::Stdio;
+    let repo = TempDir::new().expect("project");
+    let lint = |body: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_opensymphony"))
+            .current_dir(repo.path())
+            .env("OPENSYMPHONY_MEMORY_ENDPOINT", "invalid-no-remote")
+            .args(["memory", "lint", "--pr-body"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(body.as_bytes())
+            .expect("draft");
+        child.wait_with_output().expect("lint")
+    };
+    let body = "### Engineering handoff\n#### Parser\n- Applies when: parsing partial files\n- Finding: Preserve fallback diagnostics\n- Next check: run the parser suite\n- Evidence: tests/parser.rs";
+    assert_success(
+        &lint("## Summary\nRoutine password reset documentation."),
+        "optional",
+    );
+    assert_success(&lint(body), "valid");
+    assert_success(
+        &lint(&format!("```md\n{body}\n```\n{body}")),
+        "ignore fenced example",
+    );
+    for bad in [
+        body.replace("Evidence:", "Proof:"),
+        body.replace("### Engineering", "## Engineering"),
+        format!("{body}\n{body}"),
+        format!("{body}\n<!-- github_pat_do_not_echo -->"),
+        format!("{body}\n## Notes\nAPI_KEY = do_not_echo"),
+        format!("{body}\n## Notes\nlinear:comment:do_not_echo"),
+        format!("{body}\n## Agent Harness Workpad\ndo_not_echo"),
+        body.replace("tests/parser.rs", "/Users/do_not_echo/tmp"),
+        body.replace(
+            "tests/parser.rs",
+            ".opensymphony/memory/issues/do_not_echo.md",
+        ),
+        body.replace("tests/parser.rs", "Bearer do_not_echo"),
+        body.replace(
+            "tests/parser.rs",
+            "https://linear.app/team/issue/do_not_echo",
+        ),
+        body.replace("tests/parser.rs", &"x".repeat(561)),
+    ] {
+        let result = lint(&bad);
+        assert_failure(&result, "invalid draft");
+        for bytes in [&result.stdout, &result.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("do_not_echo"));
+        }
+    }
+    assert_eq!(fs::read_dir(repo.path()).expect("directory").count(), 0);
+}

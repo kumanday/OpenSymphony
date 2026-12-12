@@ -75,7 +75,9 @@ At PR creation and after review, write only the shareable subset under the same
 heading in the PR description. Use repository-relative evidence that survives
 tracker archival. Omit unsafe entries. Never paste a workpad, private issue
 text, transcripts, personal data, credentials or machine paths. Inspect the
-description before posting. Capture filters cannot retract a public disclosure.
+draft before posting. Use `opensymphony memory lint --pr-body < draft.md` on
+v4. This local check reads stdin and reports problems without echoing text.
+Review for project-specific confidential information even when it passes.
 
 Normal capture runs when `memory.auto_capture` is enabled. Leave capsule writes,
 seed approval, archival and publication to the authorized workflow. Use

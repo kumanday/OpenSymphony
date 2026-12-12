@@ -1107,8 +1107,7 @@ fn render_followups(plan: &CaptureIssuePlan) -> String {
 }
 
 fn summary_prose(source: &str) -> Option<String> {
-    let (_, prose) = split_handoff(source);
-    normalize_optional(&prose)
+    normalize_optional(&split_handoff(source).prose)
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -1182,13 +1181,23 @@ impl EngineeringHandoff {
 
 // Parse before truncation. Keep even rejected entries out of prose summaries
 // and heuristic extraction, which cannot validate individual handoff fields.
-fn split_handoff(source: &str) -> (Vec<EngineeringHandoff>, String) {
+#[derive(Default)]
+struct HandoffSource {
+    entries: Vec<EngineeringHandoff>,
+    prose: String,
+    sections: usize,
+    titles: usize,
+    malformed_heading: bool,
+}
+
+fn split_handoff(source: &str) -> HandoffSource {
+    let mut parsed = HandoffSource::default();
     let mut active = false;
     let mut fence: Option<&str> = None;
     let mut comment = false;
-    let mut entries = Vec::new();
+    let entries = &mut parsed.entries;
     let mut lines: Vec<&str> = Vec::new();
-    let mut prose = String::new();
+    let prose = &mut parsed.prose;
     let mut flush = |lines: &mut Vec<&str>| {
         if !lines.is_empty()
             && entries.len() < 3
@@ -1226,10 +1235,19 @@ fn split_handoff(source: &str) -> (Vec<EngineeringHandoff>, String) {
         if line.starts_with('#') {
             flush(&mut lines);
             if line.eq_ignore_ascii_case("### Engineering handoff") {
+                parsed.sections += 1;
                 active = true;
             } else if active && line.starts_with("#### ") {
+                parsed.titles += 1;
                 lines.push(line);
             } else {
+                if line
+                    .trim_start_matches('#')
+                    .trim()
+                    .eq_ignore_ascii_case("Engineering handoff")
+                {
+                    parsed.malformed_heading = true;
+                }
                 active = false;
             }
         } else if active && !lines.is_empty() && !line.is_empty() {
@@ -1241,7 +1259,60 @@ fn split_handoff(source: &str) -> (Vec<EngineeringHandoff>, String) {
         }
     }
     flush(&mut lines);
-    (entries, prose)
+    parsed
+}
+
+/// Local pre-publication check. Never echo any part of an untrusted draft.
+pub fn lint_pr_body(body: &str) -> Result<usize, MemoryError> {
+    let invalid = |reason: &str| MemoryError::InvalidInput(reason.into());
+    if body.trim().is_empty() || body.len() > 512 * 1024 || body.lines().count() > 30_000 {
+        return Err(invalid("empty or oversized PR description"));
+    }
+    if contains_private_value(&body.to_ascii_lowercase())
+        || public_export_private_material(body).is_some()
+        || contains_any_ascii_case_insensitive(
+            body,
+            &["## agent harness workpad", "full transcript"],
+        )
+    {
+        return Err(invalid(
+            "remove possible credentials, workpad data or private references before posting",
+        ));
+    }
+    let parsed = split_handoff(body);
+    if parsed.sections > 1 || parsed.malformed_heading {
+        return Err(invalid(
+            "use a single level-three Engineering handoff heading",
+        ));
+    }
+    if parsed.sections == 0 {
+        return Ok(0);
+    }
+    let entries = parsed.entries;
+    if parsed.titles == 0
+        || parsed.titles != entries.len()
+        || entries.iter().any(|entry| {
+            entry.finding.len() < 12
+                || entry
+                    .markdown()
+                    .to_ascii_lowercase()
+                    .contains("linear.app/")
+                || [
+                    &entry.situation,
+                    &entry.finding,
+                    &entry.next_check,
+                    &entry.citation,
+                ]
+                .into_iter()
+                .chain(entry.rationale.iter())
+                .any(|field| !(5..=560).contains(&field.len()))
+        })
+    {
+        return Err(invalid(
+            "use one to three distinct, complete handoffs outside comments and fences, or omit the section. Check field labels, sizes and evidence",
+        ));
+    }
+    Ok(entries.len())
 }
 
 fn engineering_handoffs(plan: &CaptureIssuePlan) -> Vec<String> {
@@ -1256,7 +1327,7 @@ fn engineering_handoffs(plan: &CaptureIssuePlan) -> Vec<String> {
             })
             .filter_map(|pr| pr.body.as_deref()),
     ) {
-        for note in split_handoff(text).0 {
+        for note in split_handoff(text).entries {
             let entry = note.markdown();
             if !entries.contains(&entry) {
                 entries.push(entry);
@@ -1278,7 +1349,7 @@ mod handoff_checks {
             "## Agent Harness Workpad\n```\n{entry}\n```\n{}\n{entry}\n### Notes\n- Secret",
             "plan ".repeat(450)
         );
-        let entries = split_handoff(&text).0;
+        let entries = split_handoff(&text).entries;
         assert_eq!(entries.len(), 1);
         assert!(
             compact_capsule_body(&format!(
@@ -1289,12 +1360,12 @@ mod handoff_checks {
         );
         assert!(
             split_handoff(&entry.replace("fallback_invalid_utf8", "Bearer password"))
-                .0
+                .entries
                 .is_empty()
         );
         assert!(
             split_handoff(&entry.replace("Evidence", "Proof"))
-                .0
+                .entries
                 .is_empty()
         );
     }

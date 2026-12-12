@@ -209,8 +209,10 @@ workflow.
    under the same heading and format. Make each entry understandable from
    repository evidence alone so it survives issue archival. Check the rendered
    diff and description. Exclude private tracker details, transcripts, local
-   paths, personal data and credentials. Omit unsafe entries. Leave capture,
-   claim approval and archival to the configured process.
+   paths, personal data and credentials. Omit unsafe entries. Before posting,
+   check the draft locally with `opensymphony memory lint --pr-body < draft.md`
+   on v4 and review it for audience-specific risks. Leave capture, claim
+   approval and archival to the configured process.
 <!-- opensymphony:memory:v4:end -->
 
 ## Step 1: Start/continue execution (Todo or In Progress)

@@ -45,10 +45,11 @@ description:
      the configured remote, stop and surface the exact error instead of
      rewriting remotes or switching protocols as a workaround.
 
-5. Ensure a PR exists for the branch:
+5. Determine the PR state and intended base. Prepare the description and
+   complete the checks below before creating or editing a PR.
    - Read `WORKFLOW.md` `Target branch:` and use it as the PR base.
-   - If no PR exists, create one against the configured target branch.
-   - If a PR exists and is open, update it and correct the base if needed.
+   - For a new PR, use the configured target branch.
+   - For an open PR, check whether its base needs correction.
    - If branch is tied to a closed/merged PR, create a new branch + PR.
    - Write a proper PR title that clearly describes the change outcome
    - For branch updates, explicitly reconsider whether current PR title still
@@ -64,9 +65,10 @@ description:
      scope (all intended work on the branch), not just the newest commits,
      including newly added work, removed work, or changed approach.
    - Do not reuse stale description text from earlier iterations.
-7. If the repo has a PR body checker, run it and fix all reported issues.
-   Otherwise, manually ensure the PR body has no placeholders and matches the
-   current diff.
+7. Check the draft locally before publication. On v4 use
+   `opensymphony memory lint --pr-body < "$PR_BODY_FILE"`. Resolve findings
+   and run any project checker. Inspect the complete draft for confidential
+   information even when checks pass. Create or edit with that same file.
 8. Reply with the PR URL from `gh pr view`.
 
 ## Commands
@@ -103,33 +105,24 @@ if [ "$pr_state" = "MERGED" ] || [ "$pr_state" = "CLOSED" ]; then
   exit 1
 fi
 
-# Write a clear, human-friendly title that summarizes the shipped change.
-pr_title="<clear PR title written for this change>"
-if [ -z "$pr_state" ]; then
-  gh pr create --base "$target_branch" --title "$pr_title"
-else
-  current_base=$(gh pr view --json baseRefName -q .baseRefName)
-  if [ "$current_base" != "$target_branch" ]; then
-    gh pr edit --base "$target_branch"
-  fi
-  # Reconsider title on every branch update; edit if scope shifted.
-  gh pr edit --title "$pr_title"
+# Prepare the complete description in a private file outside the checkout.
+# Review the intended audience, citations and diff before running these commands.
+: "${PR_BODY_FILE:?Set PR_BODY_FILE to the reviewed draft}"
+: "${PR_TITLE:?Set PR_TITLE to the reviewed title}"
+if opensymphony memory lint --help 2>/dev/null | grep -q -- '--pr-body'; then
+  opensymphony memory lint --pr-body < "$PR_BODY_FILE" || exit 1
 fi
-
-# Write/edit PR body to match .github/pull_request_template.md before validation.
-# Example workflow:
-# 1) open the template and draft body content for this PR
-# 2) gh pr edit --body-file /tmp/pr_body.md
-# 3) for branch updates, re-check that title/body still match current diff
-
-tmp_pr_body=$(mktemp)
-gh pr view --json body -q .body > "$tmp_pr_body"
 if [ -x scripts/check-pr-body ]; then
-  scripts/check-pr-body "$tmp_pr_body"
-else
-  ! rg -n "<!--|TODO|TBD" "$tmp_pr_body"
+  scripts/check-pr-body "$PR_BODY_FILE" || exit 1
+elif grep -Eq '<!--|TODO|TBD' "$PR_BODY_FILE"; then
+  echo "Remove template placeholders before publishing." >&2
+  exit 1
 fi
-rm -f "$tmp_pr_body"
+if [ -z "$pr_state" ]; then
+  gh pr create --base "$target_branch" --title "$PR_TITLE" --body-file "$PR_BODY_FILE"
+else
+  gh pr edit --base "$target_branch" --title "$PR_TITLE" --body-file "$PR_BODY_FILE"
+fi
 
 # Show PR URL for the reply
 gh pr view --json url -q .url

@@ -94,7 +94,13 @@ class Adoption(unittest.TestCase):
         private = ENTRY.replace("Preserve the parser diagnostic", "Check private trace metadata")
         workpad = prompt.split("````md\n", 1)[1].split(heading)[0] + heading + "\n" + private
         workpad += "\n### Notes\nPrivate runtime logs"
-        self.assertNotIn("private", public.lower())
+        for draft, accepted in [(public, True), (workpad, False),
+                                (public.replace("tests/parser.rs", "github_pat_sensitive"), False)]:
+            lint = subprocess.run([BINARY, "memory", "lint", "--pr-body"], input=draft,
+                                  text=True, capture_output=True, env=self.env,
+                                  cwd=self.repo, timeout=10, check=False)
+            self.assertEqual(lint.returncode == 0, accepted)
+            self.assertNotIn("github_pat_sensitive", lint.stdout + lint.stderr)
         data = dict(issues=[dict(identifier="APP-1", title="Parser", state="Done", labels=["area:parser"], linked_prs=[7],
                                  comments=[dict(source="linear:workpad", body=workpad)])],
                     prs=[dict(number=7, title="APP-1 Parser", body=public,
