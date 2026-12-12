@@ -103,7 +103,14 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: build (static LadybugDB)
-        run: cargo build --workspace --timings
+        run: cargo build --locked --workspace --timings
+      - name: verify graph cutover and offline recovery
+        run: |
+          cargo tree --locked --edges normal > target/dependencies.txt
+          grep -F 'lbug v0.23.1' target/dependencies.txt
+          if grep -i duckdb target/dependencies.txt; then exit 1; fi
+          if ldd target/debug/opensymphony | grep -Ei 'duckdb|liblbug|not found'; then exit 1; fi
+          python3 -B tools/offline-memory-extract/test_seed.py
       - name: upload build timings
         if: always()
         uses: actions/upload-artifact@v4
@@ -151,7 +158,11 @@ jobs:
         run: npm run type-check
       - name: build-web
         run: npm run build --workspace=@opensymphony/web
+      - name: build-desktop
+        run: npm run build --workspace=@opensymphony/desktop
       - name: install-playwright
         run: npx playwright install --with-deps chromium
       - name: jest
-        run: npx jest --config jest.config.js --testPathIgnorePatterns="apps"
+        run: npx jest --config jest.config.js --runInBand
+      - name: exercise desktop graph paint backends
+        run: node scripts/validation/graph-browser.mjs --report-only

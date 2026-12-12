@@ -28,9 +28,8 @@ description:
 1. Identify current branch and confirm remote state.
 2. Run local validation that matches the changed surface before pushing:
    - Always run `git diff --check`.
-   - For Rust changes, prefer the repo DuckDB aliases from `AGENTS.md`
-     (`cargo check-system-duckdb`, focused `cargo test-system-duckdb ...`, or
-     fallback dev aliases if system DuckDB is unavailable).
+   - For Rust changes, run `cargo check --locked`, relevant `cargo test --locked`
+     cases and `cargo clippy --locked --all-targets -- -D warnings`.
    - For frontend/TypeScript changes, run `npm run type-check` plus focused
      Jest/build commands for the touched packages.
    - For docs-only changes, run the relevant docs parser/linter or explain why

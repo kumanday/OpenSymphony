@@ -19,6 +19,7 @@ const browser = await engine.launch({ executablePath: engine === chromium ? proc
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const url = "http://127.0.0.1:" + server.address().port + "/?fixtures";
 const errors = [];
+const slow = [];
 const percentile = samples => samples.sort((a,b) => a - b)[Math.ceil(samples.length * .95) - 1];
 try {
   for (const scale of [1,2]) for (const mode of engine === chromium ? ["auto","overlay","fault"] : ["auto"]) {
@@ -71,7 +72,7 @@ try {
       console.log({engine:engine.name(),surface,mode,scale,...rest,panHandlerP95:pan});
       assert.ok(stats.colors > 3 && stats.nodes > 0 && stats.pinched && stats.reduced === "true");
       if (mode === "auto" && stats.api === "function") assert.equal(stats.backend, "drawable");
-      if (stats.ready > 500 || pan > 33) errors.push({surface,mode,scale,ready:stats.ready,pan});
+      if (stats.ready > 500 || pan > 33) slow.push({surface,mode,scale,ready:stats.ready,pan});
       if (surface === "knowledge") {
         await page.locator("[data-camera=fit]").first().click();
         await page.locator(".os-facets summary").click();
@@ -96,13 +97,16 @@ try {
           return times;
         });
         console.log({selectionToFrameP95:percentile(selection)});
-        if (percentile(selection)>100) errors.push({mode,scale,selection});
+        if (percentile(selection)>100) slow.push({mode,scale,selection});
         await page.keyboard.press("Escape");
       }
     }
     await page.close();
   }
   assert.deepEqual(errors, []);
+  // Shared CI machines measure latency. Reference hardware gates it.
+  if (process.argv.includes("--report-only")) console.log({budgetOverruns:slow});
+  else assert.deepEqual(slow, []);
 } finally {
   await browser.close();
   server.close();
