@@ -54,7 +54,10 @@ description:
    - For branch updates, explicitly reconsider whether current PR title still
      matches the latest scope; update it if it no longer does.
 6. Write/update PR body explicitly using `.github/pull_request_template.md`:
-   - Fill every section with concrete content for this change.
+   - Fill required sections with concrete content. Omit empty optional sections.
+   - For transferable findings use the `### Engineering handoff` format in the
+     memory skill. Recheck it after review. Write from shareable repository
+     evidence and exclude private tracker text, credentials and local paths.
    - Replace all placeholder comments (`<!-- ... -->`).
    - Keep bullets/checkboxes where template expects them.
    - If PR already exists, refresh body content so it reflects the total PR
