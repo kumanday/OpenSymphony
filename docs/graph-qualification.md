@@ -43,6 +43,8 @@ and downstream value.
 
 ## Implementation coverage
 
+The [task checklist](graph-acceptance.md) maps each case to its verification.
+
 | Work items | Available locally | Remaining work for acceptance |
 | --- | --- | --- |
 | 910–912 | Profile and layout generation guards, selection invalidation, unconfirmed-run action gating, unknown validation status when no checks were observed | Prove revision-matched command evidence across each harness and all reconnect races |
