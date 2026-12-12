@@ -139,9 +139,12 @@ impl CodeView {
             }
         }
         db.write(|c|{
-        let same=run_query(c,"MATCH (r:Repository {id:$repo}) WHERE r.head=$id RETURN r.id",vec![("repo",param(&self.repo)),("id",param(&snap))])?;
-        if !same.is_empty(){return Ok(())}
-        run_query(c,"MERGE (r:Repository {id:$repo}) MERGE (s:Snapshot {id:$id}) SET s.repository=$repo,s.revision=$rev,s.fingerprint=$fp,s.observed=$observed,s.branch=$branch,s.dirty=$dirty MERGE (r)-[:HAS_SNAPSHOT]->(s)",
+        // Reuse a complete, immutable snapshot after a branch reset. A
+        // revisit changes only the head pointer, including its summary.
+        let existing=run_query(c,"MATCH (r:Repository {id:$repo})-[:HAS_SNAPSHOT]->(s:Snapshot {id:$id})
+            SET r.head=s.id RETURN s.id",vec![("repo",param(&self.repo)),("id",param(&snap))])?;
+        if !existing.is_empty(){return Ok(())}
+        run_query(c,"MERGE (r:Repository {id:$repo}) MERGE (s:Snapshot {id:$id}) ON CREATE SET s.repository=$repo,s.revision=$rev,s.fingerprint=$fp,s.observed=$observed,s.branch=$branch,s.dirty=$dirty MERGE (r)-[:HAS_SNAPSHOT]->(s)",
             vec![("repo",param(&self.repo)),("id",param(&snap)),("rev",param(&self.revision)),("fp",param(&self.fingerprint)),("observed",param(&self.observed)),("branch",param(&self.branch)),("dirty",Param::Bool(self.dirty))])?;
         for (rows,query) in [
            (files,"UNWIND $batch AS x MATCH (s:Snapshot {id:$snap}) MERGE (f:FileVersion {id:x[1]}) ON CREATE SET f.repository=$repo,f.path=x[2],f.language=x[3],f.payload=x[4] MERGE (s)-[:INCLUDES]->(f) MERGE (p:CodePath {id:x[5]}) ON CREATE SET p.repository=$repo,p.path=x[2] MERGE (f)-[:VERSION_OF]->(p)"),

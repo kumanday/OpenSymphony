@@ -1009,3 +1009,31 @@ fn directory_diagnostics_are_scoped_and_limited_across_files() {
     assert_eq!(read("src/a.rs", 5).0.len(), 1);
     assert!(read("sr", 1).0.is_empty());
 }
+
+#[test]
+fn revisiting_an_older_code_snapshot_only_moves_the_head() {
+    let temp = TempDir::new().expect("repo");
+    let cfg = config_for(temp.path());
+    let db = open_index(&cfg).expect("graph");
+    for (revision, day) in [("a", "01"), ("b", "02"), ("a", "03")] {
+        CodeView {
+            repo: "repo".into(),
+            revision: revision.into(),
+            observed: format!("2026-05-{day}T00:00:00Z"),
+            ..Default::default()
+        }
+        .persist(&db)
+        .expect("persist");
+    }
+    let head = db.view("repo", "").expect("head");
+    assert_eq!(head.revision, "a");
+    assert_eq!(head.observed, "2026-05-01T00:00:00Z");
+    let second = db.view("repo", "b").expect("second");
+    assert_eq!(second.observed, "2026-05-02T00:00:00Z");
+    assert_eq!(
+        db.read("MATCH (s:Snapshot) RETURN s.id", vec![])
+            .expect("snapshots")
+            .len(),
+        2
+    );
+}
