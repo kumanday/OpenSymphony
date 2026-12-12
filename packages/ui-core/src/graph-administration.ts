@@ -18,7 +18,7 @@ interface Job {
   reserved_micros: number; accounted_micros: number;
 }
 interface Result { items: Proposal[]; jobs: Job[]; count: number; active?: string; failed?: string }
-interface Preview { job: string; captures: number; archived: number; without_pr: string[] }
+interface Preview { job: string; github_locator?: string; captures: number; archived: number; without_pr: string[] }
 
 export class GraphAdministration {
   private open = false;
@@ -53,11 +53,11 @@ export class GraphAdministration {
       <p role="status">${escapeHtml(this.message || (this.busy ? "Reading project memory…" : ""))}</p>
       ${!result ? buttons(["refresh"], "") : `
         <details><summary>Recover PR evidence</summary>
-        <label>Repository <input data-seed-repo placeholder="github:team/project" value="${escapeAttr(this.repository)}"></label>
+        <label>Repository <input data-seed-repo placeholder="github:repository:team/project" value="${escapeAttr(this.repository)}"></label>
         <label><input type="checkbox" data-seed-github ${this.github ? "checked" : ""}> Read GitHub using the local CLI</label>
         <p>Local extraction only. Up to 10 issues per batch. No automatic acceptance.</p>
         ${buttons(["preview"], "")}
-        ${this.preview ? `<p>${this.preview.captures} captures · ${this.preview.archived} archived · ${this.preview.without_pr.length} without a PR</p>${buttons(["run"], this.preview.job)}` : ""}
+        ${this.preview ? `<p>${this.preview.github_locator ? escapeHtml(this.preview.github_locator) + " · " : ""}${this.preview.captures} captures · ${this.preview.archived} archived · ${this.preview.without_pr.length} without a PR</p>${buttons(["run"], this.preview.job)}` : ""}
         </details>
         ${result.failed ? `<p>Job ${escapeHtml(result.failed.slice(0, 10))} stopped. Check the local CLI for details.</p>` : ""}
         ${result.jobs.map((j) => `<div class="os-seed-job"><strong>${escapeHtml(j.repository)}</strong>

@@ -1397,3 +1397,56 @@ fn context_intersects_grant_and_request_on_each_claim_and_path() {
     options.paths = vec!["exclusive-two.rs".into()];
     assert!(!render(&options, &grant).contains("APP-1"));
 }
+
+#[tokio::test]
+async fn seed_uses_the_registered_repository_identity_and_remote_locator() {
+    let temp = TempDir::new().expect("temp");
+    let numeric = "github:repository:42";
+    let named = "github:repository:team/app";
+    let cfg = config_for(temp.path())
+        .with_repository_remote_locator(numeric, "ssh://git@github.com/team/app.git");
+    for (i, id) in [numeric, named].iter().enumerate() {
+        let key = format!("CANON-{}", i + 1);
+        open_index(&cfg)
+            .expect("graph")
+            .write(|c| archived_capture(&key).insert(c, id, id))
+            .expect("capture");
+        let job = seed_memory(
+            &cfg,
+            SeedRequest {
+                action: "run",
+                job: None,
+                repository: Some(id),
+                issues: &[],
+                github: false,
+                tracker: None,
+                batch: 1,
+                profile: None,
+            },
+        )
+        .await
+        .expect("job");
+        assert_eq!(job["repository"], *id);
+        assert_eq!(job["github_locator"], "team/app");
+        assert_eq!(job["captures"].as_array().expect("captures").len(), 1);
+        let rows = review_guidance(&cfg, "list", Some(&key), None).expect("proposals");
+        assert_eq!(rows[0]["source"], "https://github.com/team/app/pull/27");
+    }
+    for remote in [
+        "team/app",
+        "git@github.com:team/app.git",
+        "https://github.com/team/app.git",
+        "github.com/team/app",
+    ] {
+        assert_eq!(github_locator(remote).expect("slug"), "team/app");
+    }
+    for remote in [
+        "https://other.example/team/app",
+        "https://token@github.com/team/app",
+        "git@github.com:../app",
+        "team/app?ref=bad",
+    ] {
+        assert!(github_locator(remote).is_err());
+    }
+    assert!(seed_slug(&cfg, "github:repository:77").is_err());
+}

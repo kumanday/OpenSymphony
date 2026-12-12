@@ -147,7 +147,12 @@ quoted support and surrounding excerpt for manual review.
 ## Recover knowledge from archived work
 
 Stop the instance and run these local maintenance commands from the destination
-checkout. Set the same canonical repository used for import. The CLI emits JSON.
+checkout. Use the exact repository ID stored at capture or migration.
+For a central instance that might be `github:repository:42` or
+`github:repository:team/project`. Supply the same central configuration
+for a numeric ID so the tool can resolve the GitHub locator and checkout.
+Preview shows the resolved `github_locator`. Confirm it matches the
+expected project before starting the job. The CLI emits JSON.
 
 ```sh
 opensymphony memory seed preview --repository github:team/project

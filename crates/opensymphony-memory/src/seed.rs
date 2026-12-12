@@ -68,6 +68,8 @@ struct SeedJob {
     #[serde(default)]
     linear: bool,
     repository: String,
+    #[serde(default)]
+    github_locator: String,
     receipts: BTreeMap<String, String>,
     #[serde(default)]
     usage: BTreeMap<String, SeedUsage>,
@@ -532,7 +534,10 @@ fn guidance_under(
 }
 
 fn github_slug(repository: &str) -> Result<&str, MemoryError> {
-    let slug = repository.strip_prefix("github:").unwrap_or(repository);
+    let slug = repository
+        .strip_prefix("github:repository:")
+        .or_else(|| repository.strip_prefix("github:"))
+        .unwrap_or(repository);
     if slug.split('/').count() != 2
         || slug.split('/').any(|s| {
             s.is_empty()
@@ -547,6 +552,37 @@ fn github_slug(repository: &str) -> Result<&str, MemoryError> {
         return Err(graph_error("use github:OWNER/REPO"));
     }
     Ok(slug)
+}
+
+// The stored source key can be a durable GitHub numeric ID. Only the
+// configured remote (or a path-based ID) supplies the GitHub locator.
+fn github_locator(locator: &str) -> Result<&str, MemoryError> {
+    let locator = locator.trim().trim_end_matches('/');
+    let path = [
+        "https://github.com/",
+        "ssh://git@github.com/",
+        "git@github.com:",
+        "github.com/",
+    ]
+    .iter()
+    .find_map(|prefix| locator.strip_prefix(prefix))
+    .unwrap_or(locator);
+    github_slug(path.strip_suffix(".git").unwrap_or(path))
+}
+
+fn seed_slug<'a>(config: &'a MemoryConfig, repo: &'a str) -> Result<&'a str, MemoryError> {
+    if !repo.starts_with("github:") && repo.contains(':') {
+        return Err(graph_error("seed requires a GitHub repository"));
+    }
+    if let Some(remote) = config.repository_remote_locators.get(repo) {
+        return github_locator(remote)
+            .map_err(|_| graph_error("invalid configured GitHub locator"));
+    }
+    github_slug(repo).map_err(|_| {
+        graph_error(
+            "configure the repository's GitHub locator or use a path-based GitHub repository ID",
+        )
+    })
 }
 
 async fn gh_evidence(repo: &str, args: &[&str]) -> Option<SeedJson> {
@@ -581,7 +617,7 @@ async fn recover_evidence(
     github: bool,
     tracker: Option<&dyn SeedTracker>,
 ) -> Result<(Vec<SourceExcerpt>, Vec<String>), MemoryError> {
-    let slug = github_slug(repository)?;
+    let slug = seed_slug(config, repository)?;
     let mut gaps = vec![];
     let mut excerpts = vec![];
     let issue = &capture.issue.issue_key;
@@ -678,16 +714,19 @@ async fn recover_evidence(
     if pulls.len() > 8 {
         gaps.push("PR limit reached".into())
     }
+    let checkout = config
+        .repository_sources
+        .get(repository)
+        .map(|source| &source.root)
+        .unwrap_or(&config.repo_root);
     let remote = Command::new("git")
         .args(["config", "--get", "remote.origin.url"])
-        .current_dir(&config.repo_root)
+        .current_dir(checkout)
         .output()
         .ok();
     let local_matches = remote.as_ref().is_some_and(|r| {
         let url = String::from_utf8_lossy(&r.stdout);
-        let url = url.trim().trim_end_matches(".git");
-        url.eq_ignore_ascii_case(&format!("https://github.com/{slug}"))
-            || url.eq_ignore_ascii_case(&format!("git@github.com:{slug}"))
+        github_locator(&url).is_ok_and(|local| local.eq_ignore_ascii_case(slug))
     });
     for (number, pr) in pulls.into_iter().take(8) {
         let locator = format!("https://github.com/{slug}/pull/{number}");
@@ -728,7 +767,7 @@ async fn recover_evidence(
         }
         if local_matches && !revision.is_empty() {
             let output = Command::new("git")
-                .current_dir(&config.repo_root)
+                .current_dir(checkout)
                 .args([
                     "--no-pager",
                     "show",
@@ -1049,7 +1088,7 @@ pub async fn seed_controlled(
         let repo = req
             .repository
             .ok_or_else(|| graph_error("specify --repository"))?;
-        github_slug(repo)?;
+        let slug = seed_slug(config, repo)?;
         let mut wanted = req
             .issues
             .iter()
@@ -1081,8 +1120,9 @@ pub async fn seed_controlled(
             ));
         }
         let id = keyed_id(&[
-            "seed-v3",
+            "seed-v4",
             repo,
+            slug,
             &digest,
             &req.github.to_string(),
             &req.tracker.is_some().to_string(),
@@ -1090,7 +1130,7 @@ pub async fn seed_controlled(
         ]);
         if req.action == "preview" {
             return Ok(
-                seed_json!({"job":id,"captures":captures.len(),"archived":archived,"without_pr":without_pr,"github":req.github,"linear":req.tracker.is_some(),"request_reservation_micros":price,"max_requests":profile.map(|p|p.max_requests.min(p.budget_micros/price.max(1))).unwrap_or(0)}),
+                seed_json!({"job":id,"github_locator":slug,"captures":captures.len(),"archived":archived,"without_pr":without_pr,"github":req.github,"linear":req.tracker.is_some(),"request_reservation_micros":price,"max_requests":profile.map(|p|p.max_requests.min(p.budget_micros/price.max(1))).unwrap_or(0)}),
             );
         }
         if !db
@@ -1107,6 +1147,7 @@ pub async fn seed_controlled(
         SeedJob {
             id,
             repository: repo.into(),
+            github_locator: slug.into(),
             captures,
             profile: digest.clone(),
             github: req.github,
@@ -1164,6 +1205,13 @@ pub async fn seed_controlled(
     {
         return Err(graph_error("missing dedicated extraction credential"));
     }
+    let locator = seed_slug(config, &job.repository)?;
+    if !job.github_locator.is_empty() && !job.github_locator.eq_ignore_ascii_case(locator) {
+        return Err(graph_error(
+            "configured GitHub locator changed since preview",
+        ));
+    }
+    job.github_locator = locator.to_owned();
     job.state = "running".into();
     save_job(&db, &job)?;
     let end = (job.position + req.batch).min(job.captures.len());
