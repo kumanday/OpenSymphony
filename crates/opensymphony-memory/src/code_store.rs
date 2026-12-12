@@ -220,7 +220,7 @@ impl GraphHandle {
     fn decode_snapshot(
         &self,
         repo: &str,
-        snapshot: &GraphRows,
+        snapshot: &[Vec<Param>],
     ) -> Result<Arc<CodeView>, MemoryError> {
         let mut data = CodeView {
             repo: repo.into(),

@@ -1246,3 +1246,54 @@ fn repository_identity_copy_preserves_each_snapshot_and_reset_head() {
         "first"
     );
 }
+
+#[test]
+fn okf_completion_does_not_backdate_observation() {
+    let tmp = TempDir::new().expect("temp");
+    let cfg = config_for(tmp.path());
+    let mut input = sample_source();
+    let completed = "2020-01-01T00:00:00Z"
+        .parse::<DateTime<Utc>>()
+        .expect("timestamp");
+    input.issues[0].completed_at = Some(completed);
+    let selection = IssueSelection {
+        identifiers: vec!["COE-123".into()],
+        ..Default::default()
+    };
+    let plan = plan_capture(&cfg, &input, &selection, true, false).expect("capture");
+    write_capture_plan(&cfg, &plan, false).expect("write");
+    let observed = load_captures(&cfg, Some("COE-123")).expect("capture")[0]
+        .issue
+        .captured_at
+        .clone();
+    for _ in 0..2 {
+        refresh_memory_index_from_okf(&cfg, &cfg.memory_root).expect("reindex");
+        let capture = &load_captures(&cfg, Some("COE-123")).expect("capture")[0].issue;
+        assert_eq!(capture.captured_at, observed);
+        assert_eq!(
+            capture
+                .completion_time
+                .as_deref()
+                .and_then(|v| v.parse().ok()),
+            Some(completed)
+        );
+        let history =
+            graph_history(&cfg, "COE-123", completed + chrono::Duration::days(1)).expect("history");
+        assert_eq!(history, seed_json!([]));
+    }
+    let before = Utc::now();
+    let destination = TempDir::new().expect("destination");
+    let cfg = config_for(destination.path());
+    refresh_memory_index_from_okf(&cfg, &{
+        let bundle = destination.path().join("incoming");
+        copy_dir_recursive(&okf_fixture("okf-reindex"), &bundle);
+        bundle
+    })
+    .expect("external");
+    let imported = &load_captures(&cfg, Some("COE-123")).expect("import");
+    assert!(
+        imported
+            .iter()
+            .any(|v| v.issue.captured_at.parse::<DateTime<Utc>>().expect("time") >= before)
+    );
+}

@@ -935,6 +935,31 @@ fn refresh_memory_index_from_okf_inner(
         vec![]
     };
     db.write(|c| {
+        // Local captures store the entire Markdown under a hash of the
+        // source evidence. OKF instead keys on the Markdown digest. Carry
+        // over an exact observation only for the same owner and bytes.
+        let mut observations = BTreeMap::new();
+        for row in run_query(
+            c,
+            "MATCH (v:Capture {owner:$owner}) WHERE v.active RETURN v.payload,v.observed",
+            vec![("owner", param(owner))],
+        )? {
+            let prior: StoredCapture = serde_json::from_str(string_col(&row[0])?)?;
+            let issue = prior.issue;
+            let at = string_col(&row[1])?.to_owned();
+            observations.insert((issue.issue_key.clone(), issue.source_hash), at.clone());
+            if rebuilding_local {
+                observations.insert((issue.issue_key, sha256_hex(&issue.body)), at);
+            }
+        }
+        for record in &mut records {
+            let issue = &mut record.issue;
+            if let Some(at) =
+                observations.get(&(issue.issue_key.clone(), issue.source_hash.clone()))
+            {
+                issue.captured_at = at.clone();
+            }
+        }
         for mut src in sources {
             src.status = MemorySourceRegistrationStatus::Pending;
             run_query(
@@ -1333,11 +1358,9 @@ impl OkfIndexRow {
                 .and_then(|metadata| okf_docs_sync_status(metadata.docs_sync.as_ref()))
                 .unwrap_or_else(|| "pending".to_string()),
             body: concept.body.clone(),
-            captured_at: concept
-                .frontmatter
-                .timestamp
-                .clone()
-                .unwrap_or_else(|| Utc::now().to_rfc3339()),
+            // The OKF timestamp describes the source, never the first
+            // time this graph learned about a newly imported concept.
+            captured_at: Utc::now().to_rfc3339(),
             description: okf_index_description(&concept),
             tags_json: serde_json::to_string(&tags)?,
             scope_refs_json: serde_json::to_string(&scope_refs)?,
