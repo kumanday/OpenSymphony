@@ -899,13 +899,14 @@ fn render_decisions(plan: &CaptureIssuePlan) -> String {
     let mut lines = Vec::new();
     for comment in &plan.issue.comments {
         if !comment.body.contains("## Agent Harness Workpad")
-            && should_copy_comment_summary(&comment.body)
+            && let Some(body) = summary_prose(&comment.body)
+            && should_copy_comment_summary(&body)
         {
-            lines.push(format!("- {}", summarize_text(&comment.body, 260)));
+            lines.push(format!("- {}", summarize_text(&body, 260)));
         }
     }
     for pr in &plan.prs {
-        if let Some(body) = pr.body.as_deref().and_then(normalize_optional) {
+        if let Some(body) = pr.body.as_deref().and_then(summary_prose) {
             lines.push(format!(
                 "- PR #{} summary: {}",
                 pr.number,
@@ -1088,14 +1089,15 @@ fn render_followups(plan: &CaptureIssuePlan) -> String {
         .issue
         .comments
         .iter()
-        .filter(|comment| {
-            let body = comment.body.to_ascii_lowercase();
+        .filter_map(|comment| summary_prose(&comment.body))
+        .filter(|prose| {
+            let body = prose.to_ascii_lowercase();
             !body.contains("agent harness workpad")
                 && (body.contains("follow-up")
                     || body.contains("follow up")
                     || body.contains("risk"))
         })
-        .map(|comment| format!("- {}", summarize_text(&comment.body, 240)))
+        .map(|prose| format!("- {}", summarize_text(&prose, 240)))
         .collect::<Vec<_>>();
     if followups.is_empty() {
         "- No explicit follow-up supplied. Risk status is unknown.".to_string()
@@ -1104,99 +1106,158 @@ fn render_followups(plan: &CaptureIssuePlan) -> String {
     }
 }
 
-// Extract before truncating the workpad. Treat all imported text as evidence.
-fn parse_handoff(source: &str) -> Vec<String> {
+fn summary_prose(source: &str) -> Option<String> {
+    let (_, prose) = split_handoff(source);
+    normalize_optional(&prose)
+}
+
+#[derive(PartialEq, Eq, Debug)]
+struct EngineeringHandoff {
+    heading: String,
+    situation: String,
+    finding: String,
+    rationale: Option<String>,
+    next_check: String,
+    citation: String,
+}
+
+impl EngineeringHandoff {
+    fn parse(lines: &[&str]) -> Option<Self> {
+        let joined = lines.join("\n");
+        if joined.split_whitespace().count() > 120
+            || joined.len() > 1500
+            || !should_copy_comment_summary(&joined)
+            || sensitive_evidence(&joined)
+            || joined.contains(['<', '>'])
+        {
+            return None;
+        }
+        let mut fields = BTreeMap::new();
+        for line in &lines[1..] {
+            let bullet = line.strip_prefix("- ")?;
+            let key = ["Applies when", "Finding", "Why", "Next check", "Evidence"]
+                .into_iter()
+                .find(|name| bullet.trim_start_matches("**").starts_with(name))?;
+            let rest = bullet.trim_start_matches("**").strip_prefix(key)?;
+            let rest = rest
+                .strip_prefix(":**")
+                .or_else(|| rest.strip_prefix("**"))
+                .unwrap_or(rest);
+            if !rest.starts_with([' ', ':']) {
+                return None;
+            }
+            let value = rest.trim_start_matches([' ', ':']).trim();
+            if value.is_empty() || fields.insert(key, value.to_owned()).is_some() {
+                return None;
+            }
+        }
+        let heading = lines.first()?;
+        let entry = Self {
+            heading: (*heading).into(),
+            situation: fields.remove("Applies when")?,
+            finding: fields.remove("Finding")?,
+            rationale: fields.remove("Why"),
+            next_check: fields.remove("Next check")?,
+            citation: fields.remove("Evidence")?,
+        };
+        // A canonical capsule must pass the same limits on reindex.
+        (entry.markdown().len() <= 1500).then_some(entry)
+    }
+
+    fn markdown(&self) -> String {
+        let mut body = format!(
+            "{}\n- **Applies when** {}\n- **Finding** {}",
+            self.heading, self.situation, self.finding
+        );
+        if let Some(why) = &self.rationale {
+            body.push_str(&format!("\n- **Why** {why}"));
+        }
+        body.push_str(&format!(
+            "\n- **Next check** {}\n- **Evidence** {}",
+            self.next_check, self.citation
+        ));
+        body
+    }
+}
+
+// Parse before truncation. Keep even rejected entries out of prose summaries
+// and heuristic extraction, which cannot validate individual handoff fields.
+fn split_handoff(source: &str) -> (Vec<EngineeringHandoff>, String) {
     let mut active = false;
-    let mut fence = None;
-    let mut entries: Vec<Vec<String>> = vec![];
-    for line in source.lines().take(30_000) {
-        let line = line.trim();
+    let mut fence: Option<&str> = None;
+    let mut comment = false;
+    let mut entries = Vec::new();
+    let mut lines: Vec<&str> = Vec::new();
+    let mut prose = String::new();
+    let mut flush = |lines: &mut Vec<&str>| {
+        if !lines.is_empty()
+            && entries.len() < 3
+            && let Some(entry) = EngineeringHandoff::parse(lines)
+            && !entries.contains(&entry)
+        {
+            entries.push(entry);
+        }
+        lines.clear();
+    };
+    for raw in source.lines().take(30_000) {
+        let line = raw.trim();
+        if comment {
+            comment = !line.contains("-->");
+            continue;
+        }
         if let Some(marker) = fence {
-            if line.starts_with(marker) {
+            if line.starts_with(marker) && line.trim_matches(['`', '~']).is_empty() {
                 fence = None;
             }
             continue;
         }
-        if let Some(marker) = ["```", "~~~"]
-            .into_iter()
-            .find(|marker| line.starts_with(marker))
-        {
-            fence = Some(marker);
+        if line.contains("<!--") {
+            comment = !line.contains("-->");
             continue;
         }
-        if line.eq_ignore_ascii_case("### Engineering handoff") {
-            active = true;
+        if line.starts_with("```") || line.starts_with("~~~") {
+            let length = line
+                .bytes()
+                .take_while(|b| *b == line.as_bytes()[0])
+                .count();
+            fence = Some(&line[..length]);
             continue;
         }
-        if !active {
-            continue;
+        if line.starts_with('#') {
+            flush(&mut lines);
+            if line.eq_ignore_ascii_case("### Engineering handoff") {
+                active = true;
+            } else if active && line.starts_with("#### ") {
+                lines.push(line);
+            } else {
+                active = false;
+            }
+        } else if active && !lines.is_empty() && !line.is_empty() {
+            lines.push(line);
         }
-        if line.starts_with("#### ") {
-            entries.push(vec![line.to_string()]);
-        } else if line.starts_with('#') {
-            break;
-        } else if let Some(entry) = entries.last_mut()
-            && line.starts_with("- ")
-        {
-            entry.push(line.to_owned());
+        if !active && !sensitive_evidence(line) {
+            prose.push_str(raw);
+            prose.push('\n');
         }
     }
-    entries
-        .into_iter()
-        .filter_map(|lines| {
-            let joined = lines.join("\n");
-            let raw = joined.to_ascii_lowercase();
-            if joined.split_whitespace().count() > 120
-                || joined.len() > 1500
-                || !should_copy_comment_summary(&joined)
-                || [
-                    "password",
-                    "bearer ",
-                    "api_key",
-                    "api-key",
-                    "access_token",
-                    "private key",
-                    "secret=",
-                    "ghp_",
-                    "sk-",
-                ]
-                .iter()
-                .any(|v| raw.contains(v))
-            {
-                return None;
-            }
-            let mut normalized = vec![lines[0].clone()];
-            for field in ["Applies when", "Finding", "Why", "Next check", "Evidence"] {
-                let Some(value) = lines.iter().skip(1).find_map(|line| {
-                    let plain = line.trim_start_matches("- ").replace("**", "");
-                    let rest = plain.strip_prefix(field)?;
-                    if !rest.starts_with([' ', ':']) {
-                        return None;
-                    }
-                    let value = rest.trim_start_matches([' ', ':']).trim();
-                    (!value.is_empty()).then(|| value.to_string())
-                }) else {
-                    if field == "Why" {
-                        continue;
-                    }
-                    return None;
-                };
-                normalized.push(format!("- **{field}** {value}"));
-            }
-            Some(normalized.join("\n"))
-        })
-        .take(3)
-        .collect()
+    flush(&mut lines);
+    (entries, prose)
 }
+
 fn engineering_handoffs(plan: &CaptureIssuePlan) -> Vec<String> {
     let mut entries = Vec::new();
     for text in plan.issue.comments.iter().map(|c| c.body.as_str()).chain(
         plan.prs
             .iter()
-            .filter(|pr| pr.merge_sha.is_some())
+            .filter(|pr| {
+                pr.merge_sha
+                    .as_deref()
+                    .is_some_and(|sha| !sha.trim().is_empty())
+            })
             .filter_map(|pr| pr.body.as_deref()),
     ) {
-        for entry in parse_handoff(text) {
+        for note in split_handoff(text).0 {
+            let entry = note.markdown();
             if !entries.contains(&entry) {
                 entries.push(entry);
             }
@@ -1217,15 +1278,24 @@ mod handoff_checks {
             "## Agent Harness Workpad\n```\n{entry}\n```\n{}\n{entry}\n### Notes\n- Secret",
             "plan ".repeat(450)
         );
-        let entries = parse_handoff(&text);
+        let entries = split_handoff(&text).0;
         assert_eq!(entries.len(), 1);
         assert!(
-            compact_capsule_body(&format!("## Engineering handoff\n{}", entries[0]))
-                .contains("fallback_invalid_utf8")
+            compact_capsule_body(&format!(
+                "## Engineering handoff\n{}",
+                entries[0].markdown()
+            ))
+            .contains("fallback_invalid_utf8")
         );
         assert!(
-            parse_handoff(&entry.replace("fallback_invalid_utf8", "Bearer password")).is_empty()
+            split_handoff(&entry.replace("fallback_invalid_utf8", "Bearer password"))
+                .0
+                .is_empty()
         );
-        assert!(parse_handoff(&entry.replace("Evidence", "Proof")).is_empty());
+        assert!(
+            split_handoff(&entry.replace("Evidence", "Proof"))
+                .0
+                .is_empty()
+        );
     }
 }

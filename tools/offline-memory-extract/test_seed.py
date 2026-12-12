@@ -145,7 +145,7 @@ class SeedTest(unittest.TestCase):
             for action in ("import", "activate"):
                 run("migrate", action, "archive")
             gh = root / "gh"
-            gh.write_text("""#!/usr/bin/env python3
+            gh.write_text('''#!/usr/bin/env python3
 import json, sys
 args = sys.argv[1:]
 assert args[-2:] == ["--repo","github.com/team/app"]
@@ -157,9 +157,24 @@ if args[:2] == ["pr", "list"]:
 else:
     assert args[:2] == ["pr","view"] and args[2] in ("1","2","3")
     n = int(args[2])
+    body = "Warning: Keep the author and reviewer evidence separate"
+    if n == 2:
+        body = "Summary " * 1200 + "\\n" + """### Engineering handoff
+#### Parser limits
+- Applies when: processing partial input
+- Finding: Preserve the diagnostic when the parser stops
+- Why: An empty list hides the failure
+- Next check: run the parser regression
+- Evidence: tests/parser.rs
+#### Unsafe
+- Applies when: recovering a PR
+- Finding: Never publish private fixture data
+- Next check: inspect the fixture
+- Evidence: github_pat_private
+"""
     print(json.dumps(dict(number=n,url=f"https://github.com/team/app/pull/{n}",
-        body="Warning: Keep the author and reviewer evidence separate",title="PR summary")))
-""")
+        body=body, mergeCommit=dict(oid="a"*40), title="PR summary")))
+''')
             gh.chmod(0o700)
             (root/"offline").touch()
             incomplete = json.loads(run("seed", "run", "--github", "--linear", "--repository", "github:team/app"))
@@ -176,8 +191,19 @@ else:
             self.assertEqual(result["requests"], 0)
             self.assertIn("Linear archive lookup unavailable",str(result["receipts"]))
             self.assertEqual(len(json.loads(run("review", "list"))), 3)
-            self.assertEqual(json.loads(run("review", "list", "APP-2"))[0]["source"],
-                             "https://github.com/team/app/pull/2")
+            recovered, = json.loads(run("review", "list", "APP-2"))
+            self.assertEqual(recovered["source"], "https://github.com/team/app/pull/2")
+            self.assertEqual(recovered["state"], "pending")
+            self.assertEqual(recovered["lesson"]["applies_when"], "processing partial input")
+            self.assertEqual(recovered["lesson"]["why"], "An empty list hides the failure")
+            self.assertEqual(recovered["lesson"]["next_check"], "run the parser regression")
+            self.assertIn("tests/parser.rs", str(recovered["evidence"]))
+            self.assertNotIn("github_pat_private", str(recovered))
+            context = ("context", "--issue", "APP-4", "--include", "APP-2")
+            finding = b"Preserve the diagnostic when the parser stops"
+            self.assertNotIn(finding, run(*context))
+            run("review", "accept", recovered["revision"])
+            self.assertIn(finding, run(*context))
 
     def test_budget_resume_and_review(self):
         binary = Path(os.environ.get("OPENSYMPHONY_BIN", "target/debug/opensymphony")).resolve()

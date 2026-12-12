@@ -1,3 +1,88 @@
+const HANDOFF: &str = "### Engineering handoff\n#### Diagnostics\n- Applies when: parsing unsupported syntax\n- Finding: Preserve the parser diagnostic during fallback\n- Why: An empty symbol list hides errors\n- Next check: run the fallback test\n- Evidence: tests/parser.rs::fallback";
+
+#[test]
+fn handoff_fields_survive_capture_and_scoped_dependency_read() {
+    let tmp = TempDir::new().expect("repo");
+    let cfg = config_for(tmp.path());
+    let mut source = sample_source();
+    let issue = &mut source.issues[0];
+    issue.comments = vec![CommentEvidence {
+        body: format!(
+            "## Agent Harness Workpad\n{}\n{HANDOFF}\n### Notes\nprivate-environment",
+            "plan ".repeat(500)
+        ),
+        source: Some("linear:workpad".into()),
+        ..Default::default()
+    }];
+    let pr = &mut source.prs[0];
+    pr.merge_sha = Some("a".repeat(40));
+    let public = HANDOFF.replace("Preserve the parser diagnostic", "Retain the failing path");
+    let rejected = HANDOFF.replace("tests/parser.rs::fallback", "/Users/private/local-path");
+    pr.body = Some(format!("{rejected}\n{public}\n{HANDOFF}"));
+    let mut draft = pr.clone();
+    draft.number += 100;
+    draft.title = "COE-123 open PR".into();
+    draft.merge_sha = None;
+    draft.body = Some(HANDOFF.replace("Preserve", "Unmerged"));
+    source.prs.push(draft);
+    let plan = plan_capture(
+        &cfg,
+        &source,
+        &IssueSelection {
+            identifiers: vec!["COE-123".into()],
+            ..Default::default()
+        },
+        true,
+        false,
+    )
+    .expect("plan");
+    write_capture_plan(&cfg, &plan, false).expect("capture");
+    let rows = open_index(&cfg).expect("db").read(
+        "MATCH (:Capture)-[:OFFERS]->(h:Handoff) RETURN h.situation,h.finding,h.rationale,h.nextCheck,h.citation", vec![]
+    ).expect("handoffs");
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&vec![
+        param("parsing unsupported syntax"),
+        param("Preserve the parser diagnostic during fallback"),
+        param("An empty symbol list hides errors"),
+        param("run the fallback test"),
+        param("tests/parser.rs::fallback")
+    ]));
+    let mut opts = MemoryContextOptions::for_issue("COE-124", 4);
+    opts.explicit_includes.push("COE-123".into());
+    let context =
+        context_for_issue_with_options(&cfg, &SourceFile::default(), &opts).expect("context");
+    assert!(context.contains("Retain the failing path") && context.contains("Preserve the parser"));
+    for hidden in ["private-environment", "Unmerged", "local-path"] {
+        assert!(!context.contains(hidden));
+    }
+    let public = MemoryScopeFilter {
+        max_visibility: Some(MemoryVisibility::Public),
+        ..Default::default()
+    };
+    let restricted =
+        context_for_issue_with_options_and_scope(&cfg, &SourceFile::default(), &opts, &public)
+            .expect("scoped");
+    assert!(!restricted.contains("Retain the failing path"));
+}
+
+#[test]
+fn handoff_examples_and_rejected_entries_cannot_become_prose() {
+    let secret = HANDOFF.replace("tests/parser.rs::fallback", "github_pat_private");
+    let raw = format!(
+        "<!--\n{HANDOFF}\n-->\n````md\n```\n{HANDOFF}\n````\n{secret}\n## Other\npublic summary"
+    );
+    let (notes, prose) = split_handoff(&raw);
+    assert!(notes.is_empty());
+    assert_eq!(prose.trim(), "## Other\npublic summary");
+    assert!(
+        split_handoff(&HANDOFF.replace("Why:", "Finding:"))
+            .0
+            .is_empty()
+    );
+    assert_eq!(split_handoff(HANDOFF).0.len(), 1);
+}
+
 fn archived_capture(key: &str) -> StoredCapture {
     let mut issue = fixture_issue();
     issue.issue_key = key.into();

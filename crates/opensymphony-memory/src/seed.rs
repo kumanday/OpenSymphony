@@ -202,9 +202,18 @@ fn sensitive_evidence(text: &str) -> bool {
         "access_token",
         "private key",
         "secret=",
+        "secret:",
+        "token=",
+        "token:",
+        "passwd=",
+        "client_secret",
+        "refresh_token",
+        "://localhost",
+        "127.0.0.1:",
         "ghp_",
         "github_pat_",
-        "sk-",
+        "sk-proj-",
+        "sk-ant-",
         "/users/",
         "/home/",
         "xoxb-",
@@ -212,6 +221,9 @@ fn sensitive_evidence(text: &str) -> bool {
     ]
     .iter()
     .any(|v| lower.contains(v))
+        || lower
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-')
+            .any(|part| part.starts_with("sk-"))
 }
 fn clean_excerpt(text: &str) -> String {
     // Git often hard-wraps paragraphs. Rejoin continuation lines before
@@ -731,7 +743,8 @@ async fn recover_evidence(
     for (number, pr) in pulls.into_iter().take(8) {
         let locator = format!("https://github.com/{slug}/pull/{number}");
         let mut revision = pr.merge_sha.clone().unwrap_or_default();
-        let mut text = format!("{}\n\n{}", pr.title, pr.body.as_deref().unwrap_or_default());
+        let mut body = pr.body.clone().unwrap_or_default();
+        let mut text = pr.title.clone();
         let mut origin = "archive";
         let mut context = ReviewContext::from_pr(&pr);
         // The issue export can retain the PR summary even when the provider's
@@ -754,7 +767,8 @@ async fn recover_evidence(
                 if !revision.is_empty() && sha!=revision {gaps.push(format!("#{number} merge mismatch"));continue}
                 revision=sha.into();
                 origin="github";
-                text=format!("{}\n\n{}",view["title"].as_str().unwrap_or_default(),view["body"].as_str().unwrap_or_default());
+                text=view["title"].as_str().unwrap_or_default().to_owned();
+                body=view["body"].as_str().unwrap_or_default().to_owned();
                 context=ReviewContext::from_github(&view);
             }else{gaps.push(format!("#{number} GitHub read unavailable"))}
         }
@@ -765,6 +779,9 @@ async fn recover_evidence(
             gaps.push(format!("#{number} malformed merge identity"));
             continue;
         }
+        let (notes, prose) = split_handoff(&body);
+        text.push_str("\n\n");
+        text.push_str(&prose);
         if local_matches && !revision.is_empty() {
             let output = Command::new("git")
                 .current_dir(checkout)
@@ -795,7 +812,20 @@ async fn recover_evidence(
         } else {
             gaps.push(format!("#{number} local commit unverified"))
         }
-        let text = clean_excerpt(&text);
+        let mut text = clean_excerpt(&text);
+        // Keep a late handoff ahead of truncation without inferring a merge
+        // from a branch name, a PR link or a commit message.
+        if !revision.is_empty() && !notes.is_empty() {
+            let entries = notes
+                .iter()
+                .map(EngineeringHandoff::markdown)
+                .collect::<Vec<_>>()
+                .join("\n");
+            text = format!("### Engineering handoff\n{entries}\n## PR context\n{text}")
+                .chars()
+                .take(6000)
+                .collect();
+        }
         if text.len() < 12 {
             gaps.push(format!("#{number} insufficient content"));
             continue;
@@ -812,6 +842,23 @@ async fn recover_evidence(
 }
 
 fn local_findings(excerpt: &SourceExcerpt) -> Vec<Lesson> {
+    if excerpt.text.starts_with("### Engineering handoff\n") && !excerpt.revision.is_empty() {
+        return split_handoff(&excerpt.text)
+            .0
+            .into_iter()
+            .filter_map(|entry| {
+                let item = Lesson {
+                    kind: "finding".into(),
+                    applies_when: entry.situation,
+                    quote: entry.finding.clone(),
+                    finding: entry.finding,
+                    why: entry.rationale,
+                    next_check: entry.next_check,
+                };
+                validate_lesson(&item, excerpt).ok().map(|()| item)
+            })
+            .collect();
+    }
     // Keep complete quoted constraints and rationale. Unlabelled file names,
     // merge titles, green checks and comments without a claim contribute no advice.
     let mut seen = BTreeSet::new();

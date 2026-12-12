@@ -58,23 +58,21 @@ impl StoredCapture {
             )?;
         }
         if let Some((_, section)) = issue.body.split_once("\n## Engineering handoff\n") {
-            for note in parse_handoff(&format!("### Engineering handoff\n{section}")) {
-                let field = |name: &str| {
-                    note.lines()
-                        .find_map(|l| l.strip_prefix(&format!("- **{name}** ")))
-                        .unwrap_or_default()
-                };
+            for note in split_handoff(&format!("### Engineering handoff\n{section}")).0 {
                 run_query(
                     c,
                     "MATCH (v:Capture {id:$id}) MERGE (h:Handoff {id:$note}) ON CREATE SET h.situation=$situation,h.finding=$finding,h.rationale=$reason,h.nextCheck=$next,h.citation=$citation MERGE (v)-[:OFFERS]->(h)",
                     vec![
                         ("id", param(&id)),
-                        ("note", param(keyed_id(&[&id, &note]))),
-                        ("situation", param(field("Applies when"))),
-                        ("finding", param(field("Finding"))),
-                        ("reason", param(field("Why"))),
-                        ("next", param(field("Next check"))),
-                        ("citation", param(field("Evidence"))),
+                        ("note", param(keyed_id(&[&id, &note.markdown()]))),
+                        ("situation", param(&note.situation)),
+                        ("finding", param(&note.finding)),
+                        (
+                            "reason",
+                            param(note.rationale.as_deref().unwrap_or_default()),
+                        ),
+                        ("next", param(&note.next_check)),
+                        ("citation", param(&note.citation)),
                     ],
                 )?;
             }
