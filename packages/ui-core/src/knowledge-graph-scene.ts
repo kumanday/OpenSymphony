@@ -441,7 +441,8 @@ export function buildAreaHulls(
     // secondary area's hull would stretch across the canvas to reach it.
     // Trim spatial outliers: the hull hugs the area's resident cluster and
     // remote multi-area members surface through hover/tooltip instead.
-    const core = trimSpatialOutliers(members);
+    const residents = members.filter((node) => node.communityId === community.id);
+    const core = trimSpatialOutliers(residents.length ? residents : members);
     const centroid: WorldPoint = {
       x: core.reduce((sum, node) => sum + node.x, 0) / core.length,
       y: core.reduce((sum, node) => sum + node.y, 0) / core.length,
@@ -629,6 +630,7 @@ export interface SceneBuildInput {
   selectedNodeIds: readonly string[];
   hoveredNodeId: string | null;
   maxLabels?: number;
+  matches?: ReadonlySet<string>;
   nodeStyle?: (node: WorldNode) => {
     color?: string;
     opacity?: number;
@@ -646,6 +648,7 @@ export function buildGraphScene(input: SceneBuildInput): GraphScene {
   const basis = cameraBasis(input.camera);
   const worldNodes = worldNodesFor(input.layout, input.overrides);
   const hullModels = buildAreaHulls(worldNodes, input.communities);
+  const areaColors = new Map(hullModels.map((hull) => [hull.areaId, hull.color]));
   const framedDistance = defaultCameraForLayout(input.layout, input.viewport).distance;
   const zoomLevel = clamp(framedDistance / Math.max(1, input.camera.distance), 0.2, 8);
 
@@ -666,7 +669,8 @@ export function buildGraphScene(input: SceneBuildInput): GraphScene {
     });
   }
 
-  const nodeLabelBudget = labelBudget(worldNodes, selected, input.hoveredNodeId, input.maxLabels ?? 80);
+  const eligible = input.matches ? worldNodes.filter((n) => input.matches!.has(n.nodeId)) : worldNodes;
+  const nodeLabelBudget = labelBudget(eligible, selected, input.hoveredNodeId, input.maxLabels ?? 48);
   // At the framed default (zoomLevel 1) only area titles show; node labels
   // fade in once the operator dollies past ~1.2x and take over by ~2x.
   const nodeLabelFade = smoothstep(1.18, 2.1, zoomLevel);
@@ -682,7 +686,7 @@ export function buildGraphScene(input: SceneBuildInput): GraphScene {
         ? "selected"
         : neighborIds.has(node.nodeId)
           ? "neighbor"
-          : hoverActive
+          : hoverActive || (input.matches && !input.matches.has(node.nodeId))
             ? "dimmed"
             : "none";
     const fog = depthFog(point.depth, input.camera.distance);
@@ -694,10 +698,10 @@ export function buildGraphScene(input: SceneBuildInput): GraphScene {
     // glance, mirroring Obsidian's graph view.
     const worldRadius = node.radius + Math.min(10, node.degree * 1.1);
     const screenRadius = Math.max(5, worldRadius * point.pixelsPerWorldUnit * 1.45);
-    const labelEligible = nodeLabelBudget.has(node.nodeId) || emphasis === "hovered" || emphasis === "selected" || emphasis === "neighbor";
-    const labelAlpha = emphasis === "hovered" || emphasis === "selected"
+    const labelEligible = nodeLabelBudget.has(node.nodeId) || emphasis === "hovered" || emphasis === "selected" ;
+    const labelAlpha = emphasis === "hovered" || emphasis === "selected" || (labelEligible && (input.matches || node.kind === "community") && !hoverActive)
       ? 1
-      : emphasis === "neighbor"
+      : emphasis === "neighbor" && labelEligible
         ? Math.max(0.85, nodeLabelFade)
         : hoverActive
           ? 0
@@ -710,7 +714,9 @@ export function buildGraphScene(input: SceneBuildInput): GraphScene {
       y: point.y,
       screenRadius,
       depth: point.depth,
-      color: style?.color ?? nodeColor(node.kind),
+      color: node.kind === "directory" && node.communityId && areaColors.has(node.communityId)
+        ? areaColors.get(node.communityId)!
+        : style?.color ?? (node.kind === "concept" && node.communityId ? areaColors.get(node.communityId) : undefined) ?? nodeColor(node.kind),
       alpha,
       borderStyle: style?.borderStyle ?? "solid",
       freshnessLabel: style?.freshnessLabel,
@@ -728,12 +734,13 @@ export function buildGraphScene(input: SceneBuildInput): GraphScene {
     const target = projectedById.get(edge.targetId);
     if (!source?.point.visible || !target?.point.visible) continue;
     const emphasized = hoverActive
-      && (edge.sourceId === input.hoveredNodeId || edge.targetId === input.hoveredNodeId);
+      ? edge.sourceId === input.hoveredNodeId || edge.targetId === input.hoveredNodeId
+      : selected.has(edge.sourceId) || selected.has(edge.targetId);
     const depth = (source.point.depth + target.point.depth) / 2;
     const style = input.edgeStyle?.(edge);
     const alpha = emphasized
       ? 0.92
-      : hoverActive
+      : hoverActive || selected.size > 0 || (input.matches && !input.matches.has(edge.sourceId) && !input.matches.has(edge.targetId))
         ? 0.05
         : 0.32 * depthFog(depth, input.camera.distance);
     edges.push({
@@ -761,7 +768,7 @@ export function buildGraphScene(input: SceneBuildInput): GraphScene {
       areaId: hull.areaId,
       label: hull.label,
       color: hull.color,
-      alpha: hoverActive ? 0.04 : 0.07 + 0.07 * areaLabelFade,
+      alpha: hoverActive ? 0.025 : 0.025 + 0.065 * areaLabelFade,
       labelAlpha: hoverActive ? 0 : areaLabelFade,
       outline,
       labelX: labelPoint.x,
@@ -805,9 +812,35 @@ function depthFog(depth: number, cameraDistance: number): number {
   return 1 - 0.5 * smoothstep(near, far, depth);
 }
 
+// A scene is immutable after projection. Index only large scenes, on their
+// first pointer lookup. Releasing a frame also releases its cells.
+const hitCells = new WeakMap<GraphScene, Map<string, SceneNode[]>>();
+function candidatesAt(scene: GraphScene, x: number, y: number): readonly SceneNode[] {
+  if (scene.nodes.length < 160) return scene.nodes;
+  const cell = (n: number) => Math.floor(n / 52);
+  let cells = hitCells.get(scene);
+  if (!cells) {
+    cells = new Map();
+    for (const node of scene.nodes) {
+      const r = Math.max(12, node.screenRadius + 5);
+      if (r > 520) return scene.nodes;
+      for (let i = cell(node.x - r); i <= cell(node.x + r); ++i) {
+        for (let j = cell(node.y - r); j <= cell(node.y + r); ++j) {
+          const key = `${i},${j}`;
+          const group = cells.get(key) ?? [];
+          group.push(node);
+          cells.set(key, group);
+        }
+      }
+    }
+    hitCells.set(scene, cells);
+  }
+  return cells.get(`${cell(x)},${cell(y)}`) ?? [];
+}
+
 export function hitTestScene(scene: GraphScene, x: number, y: number): string | null {
   let best: { nodeId: string; distance: number; depth: number } | null = null;
-  for (const node of scene.nodes) {
+  for (const node of candidatesAt(scene, x, y)) {
     const distance = Math.hypot(node.x - x, node.y - y);
     const hitRadius = Math.max(12, node.screenRadius + 5);
     if (distance > hitRadius) continue;

@@ -48,7 +48,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 use url::Url;
 
 #[derive(Debug, Parser)]
-#[command(name = "opensymphony")]
+#[command(name = "opensymphony", version)]
 #[command(about = "Operate the OpenSymphony local MVP on a trusted machine")]
 #[command(
     long_about = "Operate the OpenSymphony local MVP on a trusted machine.\n\nUse this CLI to run the orchestrator, local control-plane demos, preflight checks, and GraphQL-backed Linear workflows.\n\nSafety: local OpenSymphony runs agent activity on the host with process-level isolation only. It is not sandboxed."
@@ -2088,6 +2088,7 @@ fn sample_snapshot(step: u64) -> DaemonSnapshot {
             blocked: false,
             hierarchy_generation: None,
             hierarchy_blocked_reason: None,
+            dispatch_reason: None,
             repository_binding: None,
             blocked_by: Vec::new(),
             server_base_url: Some("http://127.0.0.1:3000".to_owned()),
@@ -2138,6 +2139,7 @@ fn sample_snapshot(step: u64) -> DaemonSnapshot {
             blocked: false,
             hierarchy_generation: None,
             hierarchy_blocked_reason: None,
+            dispatch_reason: None,
             repository_binding: None,
             blocked_by: Vec::new(),
             server_base_url: Some("https://agent.example.com/runtime".to_owned()),
@@ -2196,6 +2198,7 @@ fn sample_snapshot(step: u64) -> DaemonSnapshot {
             blocked: false,
             hierarchy_generation: None,
             hierarchy_blocked_reason: None,
+            dispatch_reason: None,
             repository_binding: None,
             blocked_by: Vec::new(),
             server_base_url: Some("https://agent.example.com/runtime".to_owned()),

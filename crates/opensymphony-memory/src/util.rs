@@ -263,7 +263,8 @@ fn compact_capsule_body(body: &str) -> String {
     let mut output = String::new();
     let mut include = false;
     for line in body.lines() {
-        if line.starts_with("## Outcome")
+        if line.starts_with("## Engineering handoff")
+            || line.starts_with("## Outcome")
             || line.starts_with("## Decisions")
             || line.starts_with("## Validation")
             || line.starts_with("## Follow-ups")

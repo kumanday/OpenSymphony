@@ -1,5 +1,7 @@
 import {
   applyGraphFilters,
+  evidencePath,
+  graphVizFixtureSnapshot,
   createFixtureGraphAdapter,
   createCommunityOverviewSnapshot,
   createScaleGraphSnapshot,
@@ -20,6 +22,21 @@ import {
 } from "@opensymphony/graph";
 
 describe("@opensymphony/graph", () => {
+  it("traces only visible resolved evidence and keeps reverse direction", () => {
+    const snapshot = graphVizFixtureSnapshot;
+    const first = snapshot.edges.find((e) => e.kind === "markdown_link")!;
+    const second = snapshot.edges.find((e) => e.kind === "markdown_link" && e.source_id === first.target_id && e.target_id !== first.source_id)!;
+    const projection = { ...snapshot, edges: [first, second] };
+    const path = evidencePath(projection, second.target_id, first.source_id);
+    expect(path.steps.map((s) => s.id)).toEqual([second.target_id, first.target_id, first.source_id]);
+    expect(path.steps.slice(1).every((s) => s.reverse)).toBe(true);
+    expect(evidencePath(projection, first.source_id, second.target_id, 1).limited).toBe(true);
+    const hidden = { ...projection, nodes: snapshot.nodes.filter((n) => n.id !== first.target_id) };
+    expect(evidencePath(hidden, first.source_id, second.target_id).steps).toEqual([]);
+    expect(evidencePath({ ...projection, edges: [first, { ...second, unresolved: true }] },
+      first.source_id, second.target_id).steps).toEqual([]);
+  });
+
   it("treats snapshots as same-topology when only the cursor/timestamp advances", () => {
     const advanced = {
       ...fixtureGraphSnapshot,
@@ -59,6 +76,27 @@ describe("@opensymphony/graph", () => {
 
     const results = searchGraphSnapshot(fixtureGraphSnapshot, "graph", initialGraphFilters);
     expect(results.map((result) => result.concept_id)).toEqual(["issues/COE-465", "tag:graph-view"]);
+  });
+
+  it("partitions a rootless 20k projection and keeps a selected leaf reachable", () => {
+    const large = createScaleGraphSnapshot(20_000);
+    const nodes = large.nodes.filter(n => n.kind === "concept");
+    const snapshot = { ...large, nodes, communities: [
+      { id: "big", label: "Big group", node_ids: nodes.slice(1).map(n => n.id), concept_count: nodes.length - 1 },
+    ]};
+    const base = graphReducer(initialGraphState, { type: "SNAPSHOT_LOADED", snapshot });
+    const leaf = nodes[0]!.id;
+    const state = graphReducer(base, { type:"SELECTION_SET", nodeIds:[leaf] });
+    const view = visibleGraphSnapshot(state)!;
+    expect(view.nodes.length).toBeLessThan(50);
+    expect(view.edges).toHaveLength(0);
+    expect(view.nodes.some(n => n.id === leaf)).toBe(true);
+    expect(new Set(view.communities.flatMap(g => g.node_ids)).size).toBe(nodes.length);
+    for (const group of [view.communities[0]!, view.communities.at(-1)!]) {
+      const page = visibleGraphSnapshot(graphReducer(base, {type:"COMMUNITY_SELECTED",communityId:group.id}))!;
+      expect(page.nodes.length).toBe(group.node_ids.length);
+      expect(page.nodes.length).toBeLessThanOrEqual(500);
+    }
   });
 
   it("covers scale fixtures and defaults very large graphs to community overview", () => {

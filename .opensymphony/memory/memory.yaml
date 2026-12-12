@@ -9,7 +9,7 @@ code_intel:
     max_capture_bytes: 4096
 memory_root: .opensymphony/memory
 visibility: private
-index_path: .opensymphony/memory/memory.duckdb
+index_path: .opensymphony/memory/memory.lbug
 confidence_threshold: 75
 source_snapshots: hashes
 markdown_indexes: true

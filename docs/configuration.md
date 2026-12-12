@@ -335,6 +335,12 @@ Upgrades from a CLI older than 2.11 must first satisfy the Rust 1.97.1 minimum;
 the one-time `cargo +stable` recovery command is documented in
 [Operations](operations.md).
 
+Use `opensymphony update --memory-directives --dry-run` to preview the
+v4 prompt and workpad additions. Apply them with `opensymphony update
+--memory-directives`. This offline mode changes only `WORKFLOW.md` and
+requires both repository markers. Run it separately from other flags.
+See [workflow upgrades and conflicts](graph-upgrade.md#upgrade-the-instructions-in-each-checkout).
+
 When `--target-branch` or `--code-review` is present, `update` uses workflow
 settings mode instead of the normal maintenance path. It requires `WORKFLOW.md`
 and `config.yaml`, patches the managed workflow markers, rewrites known legacy
@@ -381,8 +387,9 @@ Core bootstrap payload:
 
 ## Refreshing Template Skills
 
-Without workflow-setting flags, `opensymphony update` only refreshes
-template-managed files under `.agents/skills/`.
+Plain `opensymphony update` checks the CLI release, refreshes template-managed
+files under `.agents/skills/` and ensures the memory configuration and
+runtime ignore rules exist.
 
 It does not:
 
@@ -617,30 +624,22 @@ builds. OpenHands ChatGPT/Codex subscription adapter tests remain
 feature-gated. Use the smallest feature set for the path you are exercising:
 
 ```bash
-cargo check-system-duckdb \
+cargo check \
   --features openhands-subscription-credentials
 
-cargo test-system-duckdb \
+cargo test \
   --features openhands-subscription-credentials \
   subscription -- --nocapture
 
-cargo test-system-duckdb --test codex_app_server
+cargo test --test codex_app_server
 ```
 
 The old `codex-app-server-prototype` feature has been removed; local stdio
 harness capability, lifecycle, normalization, and benchmark checks run through
 normal OpenSymphony builds.
 
-To install a local `opensymphony` binary with subscription credentials enabled
-while using the system DuckDB development path:
-
-```bash
-export DUCKDB_LIB_DIR="/opt/homebrew/opt/duckdb/lib"
-export DUCKDB_INCLUDE_DIR="/opt/homebrew/opt/duckdb/include"
-export DYLD_LIBRARY_PATH="$DUCKDB_LIB_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-cargo install --path . --no-default-features \
-  --features duckdb-prebuilt,openhands-subscription-credentials
-```
+Install a local CLI with subscription credentials enabled using
+`cargo install --path . --features openhands-subscription-credentials`.
 
 For a local subscription-auth smoke test, establish the OpenAI ChatGPT/Codex
 subscription credential with the documented OpenHands SDK browser or device-code
@@ -860,7 +859,7 @@ opensymphony memory init
 ```
 
 This creates `.opensymphony/memory/memory.yaml` and updates `.gitignore` so only
-that shared config is tracked. Capsules, markdown indexes, DuckDB, source
+that shared config is tracked. Capsules, markdown indexes, LadybugDB, source
 snapshots, and runtime logs remain local:
 
 ```text
@@ -868,7 +867,7 @@ snapshots, and runtime logs remain local:
   memory.yaml
   issues/
   indexes/
-  memory.duckdb
+  memory.lbug
 ```
 
 `memory.yaml` contains policy plus learned structure. `memory init` seeds stable
@@ -879,7 +878,7 @@ narrative evidence:
 ```yaml
 memory_root: .opensymphony/memory
 visibility: private
-index_path: .opensymphony/memory/memory.duckdb
+index_path: .opensymphony/memory/memory.lbug
 confidence_threshold: 75
 markdown_indexes: true
 code_intel:
@@ -920,7 +919,7 @@ them can still be parsed when they pass path containment and resource limits.
 
 Private memory should stay out of source control. Commit
 `.opensymphony/memory/memory.yaml` and generated public docs when appropriate;
-do not commit issue capsules, markdown indexes, DuckDB, source snapshots, or
+do not commit issue capsules, markdown indexes, LadybugDB, source snapshots, or
 runtime state.
 
 ## OpenHands PR Review

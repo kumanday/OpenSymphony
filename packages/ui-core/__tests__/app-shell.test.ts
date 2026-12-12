@@ -876,7 +876,7 @@ describe("OpenSymphonyApp mount", () => {
       expect(root.querySelector(".os-graph-hero-panel [data-testid='knowledge-graph-canvas']")).not.toBeNull();
       expect(root.querySelector(".os-graph-hero-panel [data-testid='knowledge-graph-canvas']")?.getAttribute("data-nonblank")).toBe("true");
       expect(fillStyles).toContain("#eef1f4");
-      expect(getContext.mock.calls.some(([contextId]) => String(contextId).startsWith("webgl"))).toBe(true);
+      expect(getContext.mock.calls.some(([contextId]) => contextId === "2d")).toBe(true);
       expect(root.querySelector("[data-testid='knowledge-graph-metrics']")?.textContent).toContain(`${fixtureGraphSnapshot.nodes.length} nodes`);
       const fallbackButtons = Array.from(root.querySelectorAll<HTMLButtonElement>(".os-kg-list [data-kg-node-id]"));
       expect(fallbackButtons.map((button) => button.dataset.kgNodeId).sort()).toEqual(
@@ -1129,8 +1129,10 @@ describe("OpenSymphonyApp mount", () => {
       await flushUntil(() => root.querySelector(".os-kg-list [data-kg-node-id='concept:coe-465']") !== null);
       expect(root.querySelector("[data-testid='knowledge-graph-reset']")).toBeNull();
 
-      // Keyboard focus narrows to the neighborhood; the home button appears.
-      (root.querySelector(".os-kg-list [data-kg-node-id='concept:coe-465']") as HTMLButtonElement).focus();
+      const entity = root.querySelector<HTMLButtonElement>(".os-kg-list [data-kg-node-id='concept:coe-465']")!;
+      entity.focus();
+      expect(root.querySelector("[data-testid='knowledge-graph-reset']")).toBeNull();
+      entity.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true }));
       await flushUntil(() => root.querySelector("[data-testid='knowledge-graph-reset']") !== null);
 
       (root.querySelector("[data-testid='knowledge-graph-reset']") as HTMLButtonElement).click();
@@ -1410,7 +1412,17 @@ describe("OpenSymphonyApp mount", () => {
       root.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       await flushUntil(() => root.querySelector("[data-testid='knowledge-graph-breadcrumb']") === null);
       expect(root.querySelectorAll("[data-testid='knowledge-graph-node-list'] li").length)
-        .toBe(graphVizFixtureSnapshot.nodes.length);
+        .toBe(80);
+      root.querySelector<HTMLButtonElement>("[data-graph-page='80']")!.click();
+      expect(root.querySelectorAll("[data-testid='knowledge-graph-node-list'] li").length)
+        .toBe(graphVizFixtureSnapshot.nodes.length - 80);
+      const search = root.querySelector<HTMLInputElement>("[data-graph-search]")!;
+      search.value = graphVizFixtureSnapshot.nodes[0]!.id;
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+      expect(root.querySelector(".os-kg-list button")?.getAttribute("data-kg-node-id"))
+        .toBe(graphVizFixtureSnapshot.nodes[0]!.id);
+      search.value = "";
+      search.dispatchEvent(new Event("input", { bubbles: true }));
 
       // Community deep links drill straight into the area.
       expect(await handle.openMemoryDeepLink("opensymphony://memory/viz-workbench/communities/area%3Agateway")).toBe(true);
@@ -2167,10 +2179,7 @@ describe("OpenSymphonyApp mount", () => {
       canvas.onpointerup!(pointer("pointerup", target!.x + 24, target!.y + 18));
       expect(onSelectArea).not.toHaveBeenCalled();
 
-      // Option-drag orbits grab the scene: dragging right swings the scene
-      // right (yaw decreases, inverted from the raw delta) while dragging
-      // down tilts it down (pitch follows the raw delta) — tuned by feel,
-      // see the orbit handler comment.
+      // Modifier drags keep the map in the same plane.
       const view = (canvas as HTMLCanvasElement & { __kgDebug?: { camera: { yaw: number; pitch: number } } }).__kgDebug!;
       const before = { ...view.camera };
       const orbitPointer = (type: string, x: number, y: number) =>
@@ -2179,8 +2188,8 @@ describe("OpenSymphonyApp mount", () => {
       canvas.onpointermove!(orbitPointer("pointermove", target!.x + 40, target!.y + 30));
       canvas.onpointerup!(orbitPointer("pointerup", target!.x + 40, target!.y + 30));
       const after = (canvas as HTMLCanvasElement & { __kgDebug?: { camera: { yaw: number; pitch: number } } }).__kgDebug!.camera;
-      expect(after.yaw).toBeLessThan(before.yaw);
-      expect(after.pitch).toBeGreaterThan(before.pitch);
+      expect(after.yaw).toBe(before.yaw);
+      expect(after.pitch).toBe(before.pitch);
     } finally {
       disposeKnowledgeGraphRenderer(root);
       root.remove();
@@ -2371,7 +2380,7 @@ describe("OpenSymphonyApp mount", () => {
     expect(root.querySelector("[data-testid='knowledge-graph-inspector'] dl div")).toBeNull();
     expect(root.querySelector(".os-kg-list [data-kg-node-id='concept:scale-1']")?.getAttribute("aria-current")).toBe("true");
     root.innerHTML = composeView([]);
-    expect(root.querySelector("[data-testid='knowledge-graph-inspector']")?.textContent).toContain("No node selected");
+    expect(root.querySelector("[data-testid='knowledge-graph-inspector']")?.textContent).toContain("Explore by area");
 
     const originalMatchMedia = globalThis.matchMedia;
     const originalRequestAnimationFrame = globalThis.requestAnimationFrame;

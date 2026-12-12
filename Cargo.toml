@@ -8,7 +8,11 @@ authors = ["Leonardo Gonzalez <leonardo.gonzalez@trilogy.com>"]
 readme = "README.md"
 keywords = ["ai", "agents", "orchestration", "linear", "cli"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["docs/specs/task-graph-phases/*.png"]
+exclude = [
+    "docs/specs/task-graph-phases/*.png",
+    "docs/images/graph-v4-*.png",
+    "tools/offline-memory-extract/**",
+]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,9 +25,7 @@ members = ["."]
 resolver = "3"
 
 [features]
-default = ["duckdb-bundled"]
-duckdb-bundled = ["duckdb/bundled"]
-duckdb-prebuilt = []
+default = []
 openhands-subscription-credentials = []
 
 [dependencies]
@@ -37,7 +39,7 @@ chrono.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 lru.workspace = true
-duckdb.workspace = true
+lbug.workspace = true
 flate2.workspace = true
 ftui.workspace = true
 futures-util.workspace = true
@@ -83,7 +85,7 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/kumanday/OpenSymphony"
 rust-version = "1.97.1"
-version = "3.0.0"
+version = "4.0.0"
 
 [workspace.lints.rust]
 rust_2018_idioms = { level = "warn", priority = -1 }
@@ -106,7 +108,7 @@ axum = { version = "0.8", features = ["macros", "ws"] }
 chrono = { version = "0.4", features = ["clock", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 crossterm = "0.29"
-duckdb = { version = "=1.10506.1", default-features = false }
+lbug = { version = "=0.23.1", default-features = false }
 flate2 = "1"
 ftui = { version = "0.2.1", features = ["crossterm"] }
 lru = "0.16"

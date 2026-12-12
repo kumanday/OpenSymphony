@@ -52,10 +52,9 @@ applies to all future reviews.
 
 ## Validation Expectations
 
-- Rust: `cargo check-system-duckdb` / `cargo test-system-duckdb` /
-  `cargo clippy-system-duckdb` (or the `-dev` aliases using
-  `DUCKDB_DOWNLOAD_LIB=1`). Plain `cargo build`/`cargo test` without the
-  DuckDB feature flags is not the supported validation path.
+- Run `cargo fmt --all --check`, `cargo test --locked` and
+  `cargo clippy --locked --all-targets -- -D warnings`. Use the matching
+  LadybugDB library and headers described in `docs/graph-upgrade.md`.
 - Frontend: `npm run type-check` and `npm run test` at the workspace root.
 - Full `cargo test` also runs memory integration tests that require
   `OPENSYMPHONY_MEMORY_ADMIN_TOKEN`; targeted test commands are acceptable

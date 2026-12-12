@@ -53,6 +53,7 @@ pub struct ValidationEvidenceItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValidationStatus {
+    Unknown,
     Pending,
     Running,
     Passed,
@@ -64,6 +65,7 @@ pub enum ValidationStatus {
 impl fmt::Display for ValidationStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
+            Self::Unknown => "unknown",
             Self::Pending => "pending",
             Self::Running => "running",
             Self::Passed => "passed",

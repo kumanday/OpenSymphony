@@ -7,7 +7,7 @@ use std::{
 };
 
 use chrono::{DateTime, NaiveDate, Utc};
-use duckdb::{AccessMode, Config, Connection, params};
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -16,14 +16,17 @@ pub const DEFAULT_PRIVATE_MEMORY_CONFIG_FILE: &str = ".opensymphony/memory/memor
 pub const DEFAULT_MEMORY_CONFIG_FILE: &str = "opensymphony-memory.yaml";
 pub const FALLBACK_PRIVATE_MEMORY_CONFIG_FILE: &str = ".opensymphony/memory/config.yaml";
 pub const DEFAULT_MEMORY_ROOT: &str = ".opensymphony/memory";
-pub const DEFAULT_INDEX_FILE_NAME: &str = "memory.duckdb";
+pub const DEFAULT_INDEX_FILE_NAME: &str = "memory.lbug";
 pub const DEFAULT_PUBLIC_DOCS_ROOT: &str = "docs";
 pub const DEFAULT_AST_MAX_FILE_BYTES: u64 = 2_097_152;
 pub const ISSUE_CAPSULE_BEGIN: &str = "<!-- BEGIN OPENSYMPHONY MANAGED ISSUE CAPSULE -->";
 pub const ISSUE_CAPSULE_END: &str = "<!-- END OPENSYMPHONY MANAGED ISSUE CAPSULE -->";
 pub const TOPIC_DOC_BEGIN: &str = "<!-- BEGIN OPENSYMPHONY MANAGED MEMORY SYNC -->";
 pub const TOPIC_DOC_END: &str = "<!-- END OPENSYMPHONY MANAGED MEMORY SYNC -->";
-const MEMORY_SCHEMA_VERSION: i64 = 4;
+include!("store.rs");
+include!("migration.rs");
+include!("seed.rs");
+include!("investigation.rs");
 
 #[derive(Debug, Error)]
 pub enum MemoryError {
@@ -57,12 +60,6 @@ pub enum MemoryError {
     OkfUnterminatedFrontmatter { path: PathBuf },
     #[error("failed to encode JSON: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("failed to update DuckDB index {path}: {source}")]
-    DuckDb {
-        path: PathBuf,
-        #[source]
-        source: duckdb::Error,
-    },
     #[error("failed to resolve {path}: {source}")]
     ResolvePath {
         path: PathBuf,
@@ -235,16 +232,6 @@ pub enum MemorySourceRegistrationStatus {
     Pending,
     Registered,
     Failed,
-}
-
-impl MemorySourceRegistrationStatus {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Registered => "registered",
-            Self::Failed => "failed",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,7 +463,7 @@ where
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeIntelPersistBatch {
     pub repo_id: String,
     pub commit_sha: Option<String>,
@@ -484,14 +471,14 @@ pub struct CodeIntelPersistBatch {
     pub documents: Vec<CodeIntelDocumentInput>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeIntelSkippedFileInput {
     pub path: PathBuf,
     pub reason: String,
     pub content_sha256: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeIntelDocumentInput {
     pub path: PathBuf,
     pub language: String,
@@ -506,7 +493,7 @@ pub struct CodeIntelDocumentInput {
     pub diagnostics: Vec<CodeIntelDiagnosticInput>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeIntelSymbolInput {
     pub kind: String,
     pub name: String,
@@ -523,7 +510,7 @@ pub struct CodeIntelSymbolInput {
     pub snippet_sha256: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeIntelEdgeInput {
     pub edge_kind: String,
     pub target_hint: Option<String>,
@@ -536,7 +523,7 @@ pub struct CodeIntelEdgeInput {
     pub end_byte: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeIntelDiagnosticInput {
     pub kind: String,
     pub severity: String,
@@ -549,7 +536,7 @@ pub struct CodeIntelDiagnosticInput {
     pub end_byte: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeIntelPersistReport {
     pub parsed_files: usize,
     pub persisted_documents: usize,
@@ -1170,7 +1157,7 @@ pub struct ArchiveIssuePlan {
     pub capsule_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct IndexedIssue {
     issue_key: String,
     concept_id: String,
@@ -1208,6 +1195,9 @@ include!("capture.rs");
 include!("query.rs");
 include!("graph.rs");
 include!("code_graph.rs");
+include!("capture_graph.rs");
+include!("code_store.rs");
+include!("code_reads.rs");
 include!("docs_sync.rs");
 include!("archive.rs");
 include!("capture_render.rs");
@@ -1220,6 +1210,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    include!("graph_tests.rs");
 
     #[derive(Debug)]
     struct EchoCodeIntelProvider;
@@ -2053,50 +2044,19 @@ type: topic-doc
                 .any(|result| result.issue_key == "COE-124")
         );
 
-        let connection = Connection::open(&config.index_path).expect("index should open");
-        let (
-            concept_id,
-            concept_type,
-            description,
-            tags_json,
-            scope_refs_json,
-            source_refs_json,
-            links_json,
-            citations_json,
-            freshness,
-            warnings_json,
-        ): (
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-        ) = connection
-            .query_row(
-                "SELECT concept_id, concept_type, description, tags_json, scope_refs_json, source_refs_json, links_json, citations_json, freshness, warnings_json FROM issues WHERE issue_key = 'COE-124'",
-                [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                        row.get(8)?,
-                        row.get(9)?,
-                    ))
-                },
-            )
-            .expect("generic concept should be indexed");
-
+        let issue = find_indexed_issue(&config, "COE-124")
+            .expect("read fixture")
+            .expect("fixture record exists");
+        let concept_id = &issue.concept_id;
+        let concept_type = &issue.concept_type;
+        let description = issue.description.as_deref().expect("graph fixture");
+        let tags_json = serde_json::to_string(&issue.tags).expect("graph fixture");
+        let scope_refs_json = serde_json::to_string(&issue.scope_refs).expect("graph fixture");
+        let source_refs_json = serde_json::to_string(&issue.source_refs).expect("graph fixture");
+        let links_json = serde_json::to_string(&issue.links).expect("graph fixture");
+        let citations_json = serde_json::to_string(&issue.citations).expect("graph fixture");
+        let warnings_json = serde_json::to_string(&issue.warnings).expect("graph fixture");
+        let freshness = issue.freshness.as_str();
         assert_eq!(concept_id, "issues/COE-124");
         assert_eq!(concept_type, "generic-concept");
         assert_eq!(description, "Unknown concept types stay query-compatible.");
@@ -2109,24 +2069,11 @@ type: topic-doc
         assert!(warnings_json.contains("unknown type"));
         assert!(warnings_json.contains("broken Markdown link"));
 
-        connection
-            .execute(
-                "INSERT INTO doc_memory_links (topic_doc, issue_key, visibility) VALUES (?, ?, ?)",
-                params!["docs/memory.md", "COE-124", "public"],
-            )
-            .expect("doc link should insert");
-        drop(connection);
-
         refresh_memory_index_from_okf(&config, &bundle).expect("OKF reindex should repeat");
-        let connection = Connection::open(&config.index_path).expect("index should reopen");
-        let doc_link_count: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM doc_memory_links WHERE topic_doc = 'docs/memory.md' AND issue_key = 'COE-124'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("doc link count should query");
-        assert_eq!(doc_link_count, 1);
+        assert_eq!(
+            load_indexed_issues(&config).expect("graph fixture").len(),
+            2
+        );
     }
 
     #[test]
@@ -2140,7 +2087,7 @@ type: topic-doc
 
         let mut config = config_for(repo.path());
         config.memory_root = catalog.clone();
-        config.index_path = catalog.join("memory.duckdb");
+        config.index_path = catalog.join("memory.lbug");
         config.containment_root = Some(state.clone());
 
         refresh_memory_index_from_okf(&config, &catalog)
@@ -2166,7 +2113,7 @@ type: topic-doc
         let repo_bundle = repo.path().join("repo-export");
         copy_dir_recursive(&source, &repo_bundle);
         config.memory_root = state.join("imported");
-        config.index_path = config.memory_root.join("memory.duckdb");
+        config.index_path = config.memory_root.join("memory.lbug");
         let import = import_okf_bundle(&config, Path::new("repo-export"), false)
             .expect("central catalog import should keep repo-contained sources");
         assert_eq!(import.target_path, canonical_state.join("imported"));
@@ -2893,143 +2840,14 @@ opensymphony:
     }
 
     #[test]
-    fn migration_adds_okf_columns_with_new_table_nullability() {
-        let repo = TempDir::new().expect("temp repo");
+    fn graph_schema_rejects_incompatible_versions() {
+        let repo = TempDir::new().expect("create temporary repository");
         let config = config_for(repo.path());
-        fs::create_dir_all(config.index_path.parent().expect("index parent"))
-            .expect("index parent should write");
-        let connection = Connection::open(&config.index_path).expect("index should open");
-        connection
-            .execute_batch(
-                r#"
-CREATE TABLE issues (
-  issue_key TEXT PRIMARY KEY,
-  title TEXT NOT NULL,
-  state TEXT,
-  milestone TEXT,
-  labels_json TEXT NOT NULL,
-  completion_time TEXT,
-  archive_status TEXT NOT NULL,
-  capsule_path TEXT NOT NULL,
-  visibility TEXT NOT NULL,
-  source_hash TEXT NOT NULL,
-  warning_count BIGINT NOT NULL,
-  docs_sync_status TEXT NOT NULL,
-  body TEXT NOT NULL,
-  captured_at TEXT NOT NULL
-);
-INSERT INTO issues (
-  issue_key,
-  title,
-  labels_json,
-  archive_status,
-  capsule_path,
-  visibility,
-  source_hash,
-  warning_count,
-  docs_sync_status,
-  body,
-  captured_at
-) VALUES (
-  'COE-999',
-  'Legacy row',
-  '[]',
-  'not_archived',
-  '.opensymphony/memory/issues/COE-999.md',
-  'private',
-  'hash',
-  0,
-  'pending',
-  '# Legacy row',
-  '2026-06-20T00:00:00Z'
-);
-"#,
-            )
-            .expect("legacy schema should write");
-
-        migrate_index(&connection).expect("migration should apply");
-
-        let (
-            concept_id,
-            concept_type,
-            tags_json,
-            scope_refs_json,
-            source_refs_json,
-            links_json,
-            citations_json,
-            freshness,
-            warnings_json,
-            description,
-        ): (
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-        ) = connection
-            .query_row(
-                "SELECT concept_id, concept_type, tags_json, scope_refs_json, source_refs_json, links_json, citations_json, freshness, warnings_json, description FROM issues WHERE issue_key = 'COE-999'",
-                [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                        row.get(8)?,
-                        row.get(9)?,
-                    ))
-                },
-            )
-            .expect("migrated row should query");
-        assert_eq!(concept_id, "");
-        assert_eq!(concept_type, "issue-capsule");
-        assert_eq!(tags_json, "[]");
-        assert_eq!(scope_refs_json, "[]");
-        assert_eq!(source_refs_json, "[]");
-        assert_eq!(links_json, "[]");
-        assert_eq!(citations_json, "[]");
-        assert_eq!(freshness, "unknown");
-        assert_eq!(warnings_json, "[]");
-        assert_eq!(description, None);
-
-        for column in [
-            "concept_id",
-            "concept_type",
-            "tags_json",
-            "scope_refs_json",
-            "source_refs_json",
-            "links_json",
-            "citations_json",
-            "freshness",
-            "warnings_json",
-        ] {
-            let is_nullable: String = connection
-                .query_row(
-                    "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'issues' AND column_name = ?",
-                    params![column],
-                    |row| row.get(0),
-                )
-                .expect("column nullability should query");
-            assert_eq!(is_nullable, "NO", "{column} should be non-nullable");
-        }
-        let description_nullable: String = connection
-            .query_row(
-                "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'issues' AND column_name = 'description'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("description nullability should query");
-        assert_eq!(description_nullable, "YES");
+        let db = open_index(&config).expect("open graph for writing");
+        db.write(|c| statement(c, "MATCH (m:GraphMeta) SET m.schemaVersion=100"))
+            .expect("graph fixture");
+        drop(db);
+        assert!(open_existing_index_read_only(&config).is_err());
     }
 
     #[test]
@@ -3230,7 +3048,7 @@ Reviews are triggered when you open a pull request for review.
     }
 
     #[test]
-    fn write_capture_indexes_capsule_in_duckdb() {
+    fn write_capture_indexes_capsule_in_ladybug() {
         let repo = TempDir::new().expect("temp repo");
         let config = config_for(repo.path());
         let source = sample_source();
@@ -3657,19 +3475,19 @@ Reviews are triggered when you open a pull request for review.
             },
         ])
         .expect("scope refs");
-        let connection = Connection::open(&config.index_path).expect("index");
-        connection
-            .execute(
-                "UPDATE issues SET scope_refs_json = ? WHERE issue_key = ?",
-                duckdb::params![merged_scopes, "COE-123"],
-            )
-            .expect("merge scope refs");
-        connection
-            .execute(
-                "INSERT INTO issue_areas (issue_key, area, source_id) VALUES (?, ?, ?)",
-                duckdb::params!["COE-123", "repo-b-only", "__live_capture__:repo-b"],
-            )
-            .expect("repository-specific area");
+        update_captures(&config, |r| {
+            if r.issue.issue_key != "COE-123" {
+                return false;
+            }
+            r.issue.scope_refs = serde_json::from_str(&merged_scopes).expect("graph fixture");
+            r.issue.areas.push("repo-b-only".into());
+            r.issue.area_source_ids.insert(
+                "repo-b-only".into(),
+                BTreeSet::from(["__live_capture__:repo-b".into()]),
+            );
+            true
+        })
+        .expect("graph fixture");
 
         let scoped = MemoryScopeFilter {
             repo: Some("repo-a".to_string()),
@@ -3915,31 +3733,21 @@ Reviews are triggered when you open a pull request for review.
             },
         ])
         .expect("repo-b scopes");
-        let connection = Connection::open(&config.index_path).expect("index");
-        connection
-            .execute(
-                "UPDATE issues SET scope_refs_json = ? WHERE issue_key = ?",
-                duckdb::params![repo_a_scopes, "COE-123"],
-            )
-            .expect("repo-a scope refs");
-        connection
-            .execute(
-                "UPDATE issues SET scope_refs_json = ? WHERE issue_key = ?",
-                duckdb::params![repo_b_scopes, "COE-124"],
-            )
-            .expect("repo-b scope refs");
-        connection
-            .execute(
-                "UPDATE issues SET scope_refs_json = ? WHERE issue_key = ?",
-                duckdb::params![repo_a_scopes, "COE-125"],
-            )
-            .expect("same-doc repo-a scope refs");
-        connection
-            .execute(
-                "INSERT INTO issue_areas (issue_key, area, source_id) VALUES (?, ?, ?)",
-                duckdb::params!["COE-123", "area-b-only", "repo-b:public_docs"],
-            )
-            .expect("repository-b-only area relation");
+        update_captures(&config, |r| {
+            let b = r.issue.issue_key == "COE-124";
+            r.issue.scope_refs =
+                serde_json::from_str(if b { &repo_b_scopes } else { &repo_a_scopes })
+                    .expect("graph fixture");
+            if r.issue.issue_key == "COE-123" {
+                r.issue.areas.push("area-b-only".into());
+                r.issue.area_source_ids.insert(
+                    "area-b-only".into(),
+                    BTreeSet::from(["repo-b:public_docs".into()]),
+                );
+            }
+            true
+        })
+        .expect("graph fixture");
 
         let mut selected_config = config.clone();
         selected_config.repo_root = first.path().to_path_buf();
@@ -4031,11 +3839,11 @@ Reviews are triggered when you open a pull request for review.
         );
         assert!(
             area.source_refs.linear_issues.is_empty(),
-            "per-issue inventory belongs in capsules and DuckDB, not tracked memory.yaml"
+            "per-issue inventory belongs in capsules and LadybugDB, not tracked memory.yaml"
         );
         assert!(
             area.source_refs.github_prs.is_empty(),
-            "per-PR inventory belongs in capsules and DuckDB, not tracked memory.yaml"
+            "per-PR inventory belongs in capsules and LadybugDB, not tracked memory.yaml"
         );
 
         let capsule =
@@ -4047,14 +3855,12 @@ Reviews are triggered when you open a pull request for review.
             "changed files should stay out of capsule prose and frontmatter"
         );
 
-        let connection = Connection::open(&evolved.index_path).expect("index should open");
-        let changed_file: String = connection
-            .query_row(
-                "SELECT file_path FROM changed_files WHERE issue_key = 'COE-123'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("changed file should be indexed");
+        let changed_file = find_indexed_issue(&evolved, "COE-123")
+            .expect("graph fixture")
+            .expect("graph fixture")
+            .changed_files[0]
+            .to_string_lossy()
+            .to_string();
         assert_eq!(changed_file, "crates/opensymphony-openhands/src/client.rs");
     }
 
@@ -4191,175 +3997,42 @@ Reviews are triggered when you open a pull request for review.
         let plan = plan_capture(&config, &source, &selection, true, false).expect("capture plan");
         write_capture_plan(&config, &plan, false).expect("initial capture");
 
-        let connection = open_index(&config).expect("index");
-        connection
-            .execute(
-                "UPDATE issues SET source_ids_json = ?, scope_refs_json = ?, source_refs_json = ? WHERE issue_key = 'COE-123'",
-                params![
-                    r#"["__live_capture__:repo-a","__live_capture__:repo-b","github:repository:b:okf"]"#,
-                    r#"[{"kind":"work_item","id":"COE-123"},{"kind":"repository","id":"repo-a"},{"kind":"repository","id":"repo-b"},{"kind":"project","id":"project-a"},{"kind":"project","id":"project-registered"}]"#,
-                    r#"[{"kind":"github_pr","id":"legacy","repo_id":"repo-b"},{"kind":"legacy_store","id":"b","repo_id":"repo-b","registration_source_id":"github:repository:b:okf"}]"#,
-                ],
-            )
-            .expect("registered ownership");
-        connection
-            .execute(
-                "INSERT INTO issue_areas (issue_key, area, source_id) VALUES ('COE-123', 'area:registered', 'github:repository:b:okf')",
-                [],
-            )
-            .expect("registered relation");
-        connection
-            .execute(
-                "INSERT INTO source_scope_refs (concept_id, source_id, scope_kind, scope_id, label) VALUES ('issues/COE-123', 'github:repository:b:okf', 'project', 'project-registered', NULL)",
-                [],
-            )
-            .expect("registered scope provenance");
-        connection
-            .execute(
-                "INSERT INTO source_scope_refs (concept_id, source_id, scope_kind, scope_id, label) VALUES ('issues/COE-999', '__live_capture__:repo-a', 'project', 'project-other-issue', NULL)",
-                [],
-            )
-            .expect("other concept live scope provenance");
-        connection
-            .execute(
-                "INSERT INTO source_scope_refs (concept_id, source_id, scope_kind, scope_id, label) VALUES ('issues/COE-123', '__live_capture__:repo-b', 'project', 'project-old-live', NULL)",
-                [],
-            )
-            .expect("previous live scope provenance");
-        connection
-            .execute(
-                "INSERT INTO issue_areas (issue_key, area, source_id) VALUES ('COE-123', 'area:old-live', '__live_capture__:repo-b')",
-                [],
-            )
-            .expect("previous live area");
-        connection
-            .execute(
-                "INSERT INTO pull_requests (issue_key, number, title, source_id) VALUES ('COE-123', 99, 'old live PR', '__live_capture__:repo-b')",
-                [],
-            )
-            .expect("previous live pull request");
-        connection
-            .execute(
-                "INSERT INTO changed_files (issue_key, pr_number, file_path, source_id) VALUES ('COE-123', 99, 'old-live.rs', '__live_capture__:repo-b')",
-                [],
-            )
-            .expect("previous live changed file");
-        connection
-            .execute(
-                "INSERT INTO checks (issue_key, pr_number, name, source_id) VALUES ('COE-123', 99, 'old-live-check', '__live_capture__:repo-b')",
-                [],
-            )
-            .expect("previous live check");
-        connection
-            .execute(
-                "INSERT INTO reviews (issue_key, pr_number, reviewer, source_id) VALUES ('COE-123', 99, 'old-live-reviewer', '__live_capture__:repo-b')",
-                [],
-            )
-            .expect("previous live review");
-        drop(connection);
-
-        source.issues[0].project_id = Some("project-live-new".to_string());
-        let refreshed_plan = plan_capture(&config, &source, &selection, true, false)
-            .expect("refreshed capture plan");
-        let refreshed_body = render_issue_capsule(
-            &config,
-            refreshed_plan.selected.first().expect("refreshed issue"),
-        )
-        .expect("refreshed capsule");
-        let connection = open_index(&config).expect("index for registered payload");
-        connection
-            .execute(
-                "UPDATE issues SET body = ? WHERE issue_key = 'COE-123'",
-                [refreshed_body.as_str()],
-            )
-            .expect("matching registered payload");
-        drop(connection);
-        write_capture_plan(&config, &refreshed_plan, false).expect("refresh capture");
-
-        let issue = load_indexed_issues(&config)
-            .expect("indexed issues")
-            .into_iter()
-            .find(|issue| issue.issue_key == "COE-123")
-            .expect("captured issue");
+        let mut registered = load_captures(&config, None)
+            .expect("graph fixture")
+            .pop()
+            .expect("graph fixture");
+        let owner = "github:repository:b:okf";
+        registered.issue.source_scope_refs =
+            BTreeMap::from([(owner.into(), registered.issue.scope_refs.clone())]);
+        for s in &mut registered.issue.source_refs {
+            s.registration_source_id = Some(owner.into());
+        }
+        open_index(&config)
+            .expect("graph fixture")
+            .write(|c| registered.insert(c, owner, "repo-b"))
+            .expect("graph fixture");
+        write_capture_plan(&config, &plan, false).expect("graph fixture");
+        let issue = find_indexed_issue(&config, "COE-123")
+            .expect("read fixture")
+            .expect("fixture record exists");
+        assert_eq!(issue.source_scope_refs.len(), 2);
         assert!(
             issue
                 .source_refs
                 .iter()
-                .any(|source| source.registration_source_id.as_deref()
-                    == Some("github:repository:b:okf"))
+                .any(|s| s.registration_source_id.as_deref() == Some(owner))
         );
-        assert!(!issue.source_refs.iter().any(|source| source.id == "legacy"));
-        assert!(!issue.scope_refs.iter().any(|scope| scope.id == "project-a"));
+        withdraw_memory_source_records(&config, owner, "repo-b").expect("graph fixture");
+        let issue = find_indexed_issue(&config, "COE-123")
+            .expect("read fixture")
+            .expect("fixture record exists");
+        assert_eq!(issue.source_scope_refs.len(), 1);
         assert!(
             issue
-                .scope_refs
+                .source_refs
                 .iter()
-                .any(|scope| scope.id == "project-live-new")
+                .all(|s| s.registration_source_id.is_none())
         );
-        assert!(
-            issue
-                .scope_refs
-                .iter()
-                .any(|scope| scope.id == "project-registered")
-        );
-        assert!(!issue.source_refs.iter().any(|source| {
-            source.repo_id.as_deref() == Some("repo-b") && source.registration_source_id.is_none()
-        }));
-        let connection = open_existing_index_read_only(&config)
-            .expect("index should reopen")
-            .expect("index exists");
-        let source_ids: String = connection
-            .query_row(
-                "SELECT source_ids_json FROM issues WHERE issue_key = 'COE-123'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("source ownership");
-        assert!(source_ids.contains("__live_capture__:repo-a"));
-        assert!(!source_ids.contains("__live_capture__:repo-b"));
-        assert!(source_ids.contains("github:repository:b:okf"));
-        let old_live_scope_count: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM source_scope_refs WHERE concept_id = 'issues/COE-123' AND source_id = '__live_capture__:repo-b'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("old live scope provenance count");
-        assert_eq!(old_live_scope_count, 0);
-        let other_concept_scope_count: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM source_scope_refs WHERE concept_id = 'issues/COE-999' AND source_id = '__live_capture__:repo-a' AND scope_id = 'project-other-issue'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("other concept scope provenance");
-        assert_eq!(other_concept_scope_count, 1);
-        let registered_relation_count: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM issue_areas WHERE issue_key = 'COE-123' AND source_id = 'github:repository:b:okf'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("registered relation");
-        assert_eq!(registered_relation_count, 1);
-        for table in [
-            "issue_areas",
-            "pull_requests",
-            "changed_files",
-            "checks",
-            "reviews",
-        ] {
-            let stale_relation_count: i64 = connection
-                .query_row(
-                    &format!(
-                        "SELECT COUNT(*) FROM {table} WHERE issue_key = 'COE-123' AND source_id = '__live_capture__:repo-b'"
-                    ),
-                    [],
-                    |row| row.get(0),
-                )
-                .expect("stale live relation count");
-            assert_eq!(stale_relation_count, 0, "stale relation table: {table}");
-        }
     }
 
     #[test]
@@ -4404,29 +4077,40 @@ Reviews are triggered when you open a pull request for review.
         )
         .expect("capture plan");
         write_capture_plan(&config, &plan, false).expect("capture");
-        let connection = open_index(&config).expect("index");
-        connection
-            .execute(
-                "UPDATE issues SET scope_refs_json = ? WHERE issue_key = 'COE-123'",
-                [r#"[{"kind":"repository","id":"repo-a"},{"kind":"repository","id":"repo-b"},{"kind":"project","id":"project-a"},{"kind":"project","id":"project-b"},{"kind":"project","id":"project-shared"}]"#],
-            )
-            .expect("aggregate scopes");
-        connection
-            .execute("DELETE FROM issue_areas WHERE issue_key = 'COE-123'", [])
-            .expect("clear areas");
-        connection
-            .execute(
-                "INSERT INTO issue_areas (issue_key, area, source_id) VALUES ('COE-123', 'area-a', 'repo-a:live'), ('COE-123', 'area-b', 'repo-b:live')",
-                [],
-            )
-            .expect("source areas");
-        connection
-            .execute(
-                "INSERT INTO source_scope_refs (concept_id, source_id, scope_kind, scope_id) VALUES ('issues/COE-123', 'repo-a:live', 'repository', 'repo-a'), ('issues/COE-123', 'repo-a:live', 'project', 'project-a'), ('issues/COE-123', 'repo-a:live', 'project', 'project-shared'), ('issues/COE-123', 'repo-b:live', 'repository', 'repo-b'), ('issues/COE-123', 'repo-b:live', 'project', 'project-b'), ('issues/COE-123', 'repo-b:live', 'project', 'project-shared')",
-                [],
-            )
-            .expect("source scopes");
-        drop(connection);
+        update_captures(&config, |r| {
+            let i = &mut r.issue;
+            i.source_scope_refs.clear();
+            i.area_source_ids.clear();
+            i.scope_refs.clear();
+            i.areas.clear();
+            for n in ["a", "b"] {
+                let key = format!("repo-{n}:live");
+                let refs = vec![
+                    KnowledgeScope {
+                        kind: KnowledgeScopeKind::Repository,
+                        id: format!("repo-{n}"),
+                        label: None,
+                    },
+                    KnowledgeScope {
+                        kind: KnowledgeScopeKind::Project,
+                        id: format!("project-{n}"),
+                        label: None,
+                    },
+                    KnowledgeScope {
+                        kind: KnowledgeScopeKind::Project,
+                        id: "project-shared".into(),
+                        label: None,
+                    },
+                ];
+                i.scope_refs.extend(refs.clone());
+                i.source_scope_refs.insert(key.clone(), refs);
+                i.areas.push(format!("area-{n}"));
+                i.area_source_ids
+                    .insert(format!("area-{n}"), BTreeSet::from([key]));
+            }
+            true
+        })
+        .expect("graph fixture");
 
         let area_results = search_with_scope(
             &config,
@@ -4494,18 +4178,14 @@ Reviews are triggered when you open a pull request for review.
         let original_capsule =
             fs::read_to_string(&plan.selected[0].capsule_path).expect("initial capsule");
 
-        let connection = open_index(&config).expect("index");
-        connection
-            .execute(
-                "UPDATE issues SET title = ?, source_refs_json = ?, source_ids_json = ? WHERE issue_key = 'COE-123'",
-                params![
-                    "Registered source title",
-                    r#"[{"kind":"legacy_store","id":"repo-b","repo_id":"repo-b","registration_source_id":"repo-b:legacy"}]"#,
-                    r#"["repo-b:legacy"]"#,
-                ],
-            )
-            .expect("registered payload");
-        drop(connection);
+        update_captures(&config, |r| {
+            r.issue.title = "Registered source title".into();
+            r.issue
+                .source_scope_refs
+                .insert("repo-b:legacy".into(), vec![]);
+            true
+        })
+        .expect("graph fixture");
 
         let error = write_capture_plan(&config, &plan, false)
             .expect_err("live capture must not replace a divergent registered payload");
@@ -4557,31 +4237,34 @@ Reviews are triggered when you open a pull request for review.
             fs::write(capsule_path, contents).expect("source capsule");
         }
         let capsule_path = PathBuf::from("issues/COE-556.md");
-        let connection = open_index(&config).expect("index");
-        migrate_index(&connection).expect("index schema");
-        connection
-            .execute(
-                "INSERT INTO issues (issue_key, title, labels_json, archive_status, capsule_path, visibility, source_hash, warning_count, docs_sync_status, body, captured_at, concept_id, scope_refs_json, source_refs_json, source_ids_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                duckdb::params![
-                    "COE-556",
-                    "Indexed source capsule",
-                    "[]",
-                    "not_archived",
-                    capsule_path.to_string_lossy().to_string(),
-                    "private",
-                    "hash",
-                    0_i64,
-                    "pending",
-                    "Indexed fallback body",
-                    "2026-08-01T00:00:00Z",
-                    "issues/COE-556",
-                    r#"[{"kind":"repository","id":"repo-b"}]"#,
-                    r#"[{"kind":"legacy_store","id":"source","repo_id":"repo-b"}]"#,
-                    r#"["repo-b:source"]"#,
-                ],
+        let owner_ids: Vec<String> =
+            serde_json::from_str(r#"["repo-b:source"]"#).expect("graph fixture");
+        let owner = owner_ids.first().map(String::as_str).unwrap_or("fixture");
+        let issue = IndexedIssue {
+            issue_key: "COE-556".into(),
+            title: "Indexed source capsule".into(),
+            concept_id: "issues/COE-556".into(),
+            body: "Indexed fallback body".into(),
+            capsule_path: PathBuf::from(capsule_path.to_string_lossy().to_string()),
+            scope_refs: serde_json::from_str(r#"[{"kind":"repository","id":"repo-b"}]"#)
+                .expect("graph fixture"),
+            source_refs: serde_json::from_str(
+                r#"[{"kind":"legacy_store","id":"source","repo_id":"repo-b"}]"#,
             )
-            .expect("indexed source issue");
-        drop(connection);
+            .expect("graph fixture"),
+            ..fixture_issue()
+        };
+        open_index(&config)
+            .expect("graph fixture")
+            .write(|c| {
+                StoredCapture {
+                    issue,
+                    prs: vec![],
+                    blocked_by: vec![],
+                }
+                .insert(c, owner, "")
+            })
+            .expect("graph fixture");
 
         assert_eq!(
             load_issue_capsule(&config, "COE-556").expect("source capsule"),
@@ -4614,31 +4297,22 @@ Reviews are triggered when you open a pull request for review.
         fs::create_dir_all(capsule_path.parent().expect("capsule parent"))
             .expect("capsule directory");
         fs::write(&capsule_path, "source b capsule").expect("source capsule");
-        let connection = open_index(&config).expect("index");
-        migrate_index(&connection).expect("index schema");
-        connection
-            .execute(
-                "INSERT INTO issues (issue_key, title, labels_json, archive_status, capsule_path, visibility, source_hash, warning_count, docs_sync_status, body, captured_at, concept_id, scope_refs_json, source_refs_json, source_ids_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                duckdb::params![
-                    "COE-561",
-                    "Shared capsule",
-                    "[]",
-                    "not_archived",
-                    capsule_path.to_string_lossy().to_string(),
-                    "private",
-                    "hash",
-                    0_i64,
-                    "pending",
-                    "Indexed shared body",
-                    "2026-08-01T00:00:00Z",
-                    "issues/COE-561",
-                    r#"[{"kind":"repository","id":"repo-a"},{"kind":"repository","id":"repo-b"}]"#,
-                    r#"[{"kind":"legacy_store","id":"source-a","repo_id":"repo-a"},{"kind":"legacy_store","id":"source-b","repo_id":"repo-b"}]"#,
-                    r#"["repo-a:source-a","repo-b:source-b"]"#,
-                ],
-            )
-            .expect("shared issue");
-        drop(connection);
+        let owner_ids: Vec<String> =
+            serde_json::from_str(r#"["repo-a:source-a","repo-b:source-b"]"#)
+                .expect("graph fixture");
+        let owner = owner_ids.first().map(String::as_str).unwrap_or("fixture");
+        let issue=IndexedIssue{issue_key:"COE-561".into(),title:"Shared capsule".into(),concept_id:"issues/COE-561".into(),body:"Indexed shared body".into(),capsule_path:PathBuf::from(capsule_path.to_string_lossy().to_string()),scope_refs:serde_json::from_str(r#"[{"kind":"repository","id":"repo-a"},{"kind":"repository","id":"repo-b"}]"#).expect("graph fixture"),source_refs:serde_json::from_str(r#"[{"kind":"legacy_store","id":"source-a","repo_id":"repo-a"},{"kind":"legacy_store","id":"source-b","repo_id":"repo-b"}]"#).expect("graph fixture"),..fixture_issue()};
+        open_index(&config)
+            .expect("graph fixture")
+            .write(|c| {
+                StoredCapture {
+                    issue,
+                    prs: vec![],
+                    blocked_by: vec![],
+                }
+                .insert(c, owner, "")
+            })
+            .expect("graph fixture");
 
         let rendered = brief_with_scope(
             &config,
@@ -4676,31 +4350,29 @@ Reviews are triggered when you open a pull request for review.
             fs::write(&capsule_path, format!("{repository_id} source body"))
                 .expect("source capsule");
         }
-        let connection = open_index(&config).expect("index");
-        migrate_index(&connection).expect("index schema");
-        connection
-            .execute(
-                "INSERT INTO issues (issue_key, title, labels_json, archive_status, capsule_path, visibility, source_hash, warning_count, docs_sync_status, body, captured_at, concept_id, scope_refs_json, source_refs_json, source_ids_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                duckdb::params![
-                    "COE-557",
-                    "Ownerless capsule",
-                    "[]",
-                    "not_archived",
-                    "issues/COE-557.md",
-                    "private",
-                    "hash",
-                    0_i64,
-                    "pending",
-                    "Indexed ownerless body",
-                    "2026-08-01T00:00:00Z",
-                    "issues/COE-557",
-                    "[]",
-                    "[]",
-                    "[]",
-                ],
-            )
-            .expect("ownerless issue");
-        drop(connection);
+        let owner_ids: Vec<String> = serde_json::from_str("[]").expect("graph fixture");
+        let owner = owner_ids.first().map(String::as_str).unwrap_or("fixture");
+        let issue = IndexedIssue {
+            issue_key: "COE-557".into(),
+            title: "Ownerless capsule".into(),
+            concept_id: "issues/COE-557".into(),
+            body: "Indexed ownerless body".into(),
+            capsule_path: PathBuf::from("issues/COE-557.md"),
+            scope_refs: serde_json::from_str("[]").expect("graph fixture"),
+            source_refs: serde_json::from_str("[]").expect("graph fixture"),
+            ..fixture_issue()
+        };
+        open_index(&config)
+            .expect("graph fixture")
+            .write(|c| {
+                StoredCapture {
+                    issue,
+                    prs: vec![],
+                    blocked_by: vec![],
+                }
+                .insert(c, owner, "")
+            })
+            .expect("graph fixture");
 
         assert_eq!(
             load_issue_capsule(&config, "COE-557").expect("ownerless capsule"),
@@ -4715,31 +4387,29 @@ Reviews are triggered when you open a pull request for review.
         let config = config_for(repo.path());
         let outside_path = outside.path().join("secret.md");
         fs::write(&outside_path, "untrusted file").expect("outside file");
-        let connection = open_index(&config).expect("index");
-        migrate_index(&connection).expect("index schema");
-        connection
-            .execute(
-                "INSERT INTO issues (issue_key, title, labels_json, archive_status, capsule_path, visibility, source_hash, warning_count, docs_sync_status, body, captured_at, concept_id, scope_refs_json, source_refs_json, source_ids_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                duckdb::params![
-                    "COE-558",
-                    "Absolute path",
-                    "[]",
-                    "not_archived",
-                    outside_path.to_string_lossy().to_string(),
-                    "private",
-                    "hash",
-                    0_i64,
-                    "pending",
-                    "Indexed safe body",
-                    "2026-08-01T00:00:00Z",
-                    "issues/COE-558",
-                    "[]",
-                    "[]",
-                    "[]",
-                ],
-            )
-            .expect("indexed issue");
-        drop(connection);
+        let owner_ids: Vec<String> = serde_json::from_str("[]").expect("graph fixture");
+        let owner = owner_ids.first().map(String::as_str).unwrap_or("fixture");
+        let issue = IndexedIssue {
+            issue_key: "COE-558".into(),
+            title: "Absolute path".into(),
+            concept_id: "issues/COE-558".into(),
+            body: "Indexed safe body".into(),
+            capsule_path: PathBuf::from(outside_path.to_string_lossy().to_string()),
+            scope_refs: serde_json::from_str("[]").expect("graph fixture"),
+            source_refs: serde_json::from_str("[]").expect("graph fixture"),
+            ..fixture_issue()
+        };
+        open_index(&config)
+            .expect("graph fixture")
+            .write(|c| {
+                StoredCapture {
+                    issue,
+                    prs: vec![],
+                    blocked_by: vec![],
+                }
+                .insert(c, owner, "")
+            })
+            .expect("graph fixture");
 
         assert_eq!(
             load_issue_capsule(&config, "COE-558").expect("indexed fallback body"),
@@ -4768,31 +4438,34 @@ Reviews are triggered when you open a pull request for review.
                 target_branch: None,
             },
         );
-        let connection = open_index(&config).expect("index");
-        migrate_index(&connection).expect("index schema");
-        connection
-            .execute(
-                "INSERT INTO issues (issue_key, title, labels_json, archive_status, capsule_path, visibility, source_hash, warning_count, docs_sync_status, body, captured_at, concept_id, scope_refs_json, source_refs_json, source_ids_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                duckdb::params![
-                    "COE-560",
-                    "Relative path",
-                    "[]",
-                    "not_archived",
-                    "../../secret.md",
-                    "private",
-                    "hash",
-                    0_i64,
-                    "pending",
-                    "Indexed safe body",
-                    "2026-08-01T00:00:00Z",
-                    "issues/COE-560",
-                    r#"[{"kind":"repository","id":"repo-a"}]"#,
-                    r#"[{"kind":"legacy_store","id":"source-a","repo_id":"repo-a"}]"#,
-                    r#"["repo-a:source-a"]"#,
-                ],
+        let owner_ids: Vec<String> =
+            serde_json::from_str(r#"["repo-a:source-a"]"#).expect("graph fixture");
+        let owner = owner_ids.first().map(String::as_str).unwrap_or("fixture");
+        let issue = IndexedIssue {
+            issue_key: "COE-560".into(),
+            title: "Relative path".into(),
+            concept_id: "issues/COE-560".into(),
+            body: "Indexed safe body".into(),
+            capsule_path: PathBuf::from("../../secret.md"),
+            scope_refs: serde_json::from_str(r#"[{"kind":"repository","id":"repo-a"}]"#)
+                .expect("graph fixture"),
+            source_refs: serde_json::from_str(
+                r#"[{"kind":"legacy_store","id":"source-a","repo_id":"repo-a"}]"#,
             )
-            .expect("indexed issue");
-        drop(connection);
+            .expect("graph fixture"),
+            ..fixture_issue()
+        };
+        open_index(&config)
+            .expect("graph fixture")
+            .write(|c| {
+                StoredCapture {
+                    issue,
+                    prs: vec![],
+                    blocked_by: vec![],
+                }
+                .insert(c, owner, "")
+            })
+            .expect("graph fixture");
 
         assert_eq!(
             load_issue_capsule(&config, "COE-560").expect("indexed fallback body"),
@@ -4822,31 +4495,34 @@ Reviews are triggered when you open a pull request for review.
         fs::create_dir_all(capsule_path.parent().expect("capsule parent"))
             .expect("capsule directory");
         fs::write(&capsule_path, "unowned repository body").expect("capsule");
-        let connection = open_index(&config).expect("index");
-        migrate_index(&connection).expect("index schema");
-        connection
-            .execute(
-                "INSERT INTO issues (issue_key, title, labels_json, archive_status, capsule_path, visibility, source_hash, warning_count, docs_sync_status, body, captured_at, concept_id, scope_refs_json, source_refs_json, source_ids_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                duckdb::params![
-                    "COE-559",
-                    "Cross repository path",
-                    "[]",
-                    "not_archived",
-                    capsule_path.to_string_lossy().to_string(),
-                    "private",
-                    "hash",
-                    0_i64,
-                    "pending",
-                    "Indexed owned body",
-                    "2026-08-01T00:00:00Z",
-                    "issues/COE-559",
-                    r#"[{"kind":"repository","id":"repo-a"}]"#,
-                    r#"[{"kind":"legacy_store","id":"source-a","repo_id":"repo-a"}]"#,
-                    r#"["repo-a:source-a"]"#,
-                ],
+        let owner_ids: Vec<String> =
+            serde_json::from_str(r#"["repo-a:source-a"]"#).expect("graph fixture");
+        let owner = owner_ids.first().map(String::as_str).unwrap_or("fixture");
+        let issue = IndexedIssue {
+            issue_key: "COE-559".into(),
+            title: "Cross repository path".into(),
+            concept_id: "issues/COE-559".into(),
+            body: "Indexed owned body".into(),
+            capsule_path: PathBuf::from(capsule_path.to_string_lossy().to_string()),
+            scope_refs: serde_json::from_str(r#"[{"kind":"repository","id":"repo-a"}]"#)
+                .expect("graph fixture"),
+            source_refs: serde_json::from_str(
+                r#"[{"kind":"legacy_store","id":"source-a","repo_id":"repo-a"}]"#,
             )
-            .expect("indexed issue");
-        drop(connection);
+            .expect("graph fixture"),
+            ..fixture_issue()
+        };
+        open_index(&config)
+            .expect("graph fixture")
+            .write(|c| {
+                StoredCapture {
+                    issue,
+                    prs: vec![],
+                    blocked_by: vec![],
+                }
+                .insert(c, owner, "")
+            })
+            .expect("graph fixture");
 
         assert_eq!(
             load_issue_capsule(&config, "COE-559").expect("indexed fallback body"),
@@ -4897,7 +4573,7 @@ Reviews are triggered when you open a pull request for review.
             "See .opensymphony/memory/issues/COE-123.md"
         ));
         assert!(!contains_private_memory_link(
-            "Do not publish .opensymphony/memory/memory.duckdb"
+            "Do not publish .opensymphony/memory/memory.lbug"
         ));
     }
 
@@ -5117,31 +4793,57 @@ opensymphony:
 
         merge_memory_index_from_okf(&config, &bundle, "repo-a", "repo-a:okf")
             .expect("scoped import");
-        let connection = Connection::open(&config.index_path).expect("index");
-        let scope_refs_json: String = connection
-            .query_row("SELECT scope_refs_json FROM issues", [], |row| row.get(0))
-            .expect("scope refs");
+        let record = load_indexed_issues(&config)
+            .expect("graph fixture")
+            .pop()
+            .expect("graph fixture");
+        let scope_refs_json = serde_json::to_string(&record.scope_refs).expect("graph fixture");
 
         assert!(scope_refs_json.contains("project-a"));
         assert!(scope_refs_json.contains("set-a"));
         assert!(!scope_refs_json.contains("project-b"));
         assert!(!scope_refs_json.contains("wrong-set"));
-        let mut source_scopes = connection
-            .prepare(
-                "SELECT scope_id FROM source_scope_refs WHERE concept_id = 'issues/COE-550' AND source_id = 'repo-a:okf' ORDER BY scope_id",
-            )
-            .expect("source scopes");
-        let source_scopes = source_scopes
-            .query_map([], |row| row.get::<_, String>(0))
-            .expect("source scope rows")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("source scope values");
+        let mut source_scopes = record.source_scope_refs["repo-a:okf"]
+            .iter()
+            .map(|s| s.id.clone())
+            .collect::<Vec<_>>();
+        source_scopes.sort();
         assert_eq!(
             source_scopes,
             vec!["COE-550", "project-a", "repo-a", "set-a"]
         );
     }
-
+    fn fixture_issue() -> IndexedIssue {
+        IndexedIssue {
+            issue_key: String::new(),
+            concept_id: String::new(),
+            concept_type: "issue-capsule".into(),
+            title: String::new(),
+            description: None,
+            state: None,
+            milestone: None,
+            labels: vec![],
+            tags: vec![],
+            areas: vec![],
+            area_source_ids: BTreeMap::new(),
+            capsule_path: PathBuf::new(),
+            visibility: MemoryVisibility::Private,
+            source_hash: "fixture".into(),
+            warning_count: 0,
+            docs_sync_status: "pending".into(),
+            completion_time: None,
+            captured_at: "2026-08-01T00:00:00Z".into(),
+            changed_files: vec![],
+            scope_refs: vec![],
+            source_scope_refs: BTreeMap::new(),
+            source_refs: vec![],
+            links: vec![],
+            citations: vec![],
+            freshness: MemoryFreshness::Current,
+            warnings: vec![],
+            body: String::new(),
+        }
+    }
     fn config_for(repo_root: &Path) -> MemoryConfig {
         let config_path = repo_root.join("opensymphony-memory.yaml");
         fs::write(

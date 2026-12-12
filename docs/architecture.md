@@ -1,5 +1,7 @@
 # Architecture
 
+The [v4 graph service](graph-upgrade.md) owns the native memory database. The scheduler supplies dispatch reasons through its snapshots. Concurrent identical task graph reads share one tracker request per client.
+
 ## 1. Objective
 
 Implement the Symphony orchestration model in Rust. The scheduler can use the
@@ -310,7 +312,7 @@ text through the bounded Tree-sitter provider; it does not execute target-repo
 code or accept client filesystem roots. Snapshot membership is immutable by
 repository and commit, while current read-model rows may be marked stale for
 deletions. A single process-wide writer owner serializes index mutations so
-DuckDB reads remain available during gateway jobs. Issue-workspace code remains
+LadybugDB reads remain available during gateway jobs. Issue-workspace code remains
 an overlay concern rather than being folded into the shared baseline.
 
 ### 3.8 Per-instance memory catalog
@@ -319,7 +321,7 @@ Central configuration starts one supervised memory endpoint for the
 orchestrator instance, regardless of inventory size. The catalog keeps
 repository-owned source registrations and normalized scope references beside
 instance-private records. Source registration is keyed by canonical repository
-ID, source kind, and commit generation; reads use the existing DuckDB schema
+ID, source kind, and commit generation; reads use the existing LadybugDB schema
 without migration side effects. Repository-local policy, public docs, OKF, and
 legacy stores remain provenance-bearing sources rather than becoming a second
 authoritative write target.
@@ -338,7 +340,7 @@ authoritative write target.
 - `opensymphony_linear`
   - Linear GraphQL read adapter and guarded archive mutation
 - `opensymphony_memory`
-  - issue capsules, DuckDB memory index, repository code snapshots, docs sync,
+  - issue capsules, LadybugDB memory index, repository code snapshots, docs sync,
     and archive eligibility
 - `opensymphony_code_intel`
   - built-in Tree-sitter parser provider skeletons, starting with Rust source

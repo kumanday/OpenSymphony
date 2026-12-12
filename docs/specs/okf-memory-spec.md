@@ -21,25 +21,26 @@ OKF becomes the portable document contract:
 - Standard Markdown links express graph relationships.
 - Consumers tolerate unknown types, unknown fields, missing optional fields, broken links, and missing indexes.
 
-OpenSymphony keeps its existing operational architecture:
-
-- The memory catalog, DuckDB index, MCP tools, and gateway APIs remain derived service layers.
-- Markdown concepts remain the durable document store.
-- Private memory remains private by default.
-- Scheduler correctness must not depend on memory capture, docs sync, or graph rendering.
+The [LadybugDB reference architecture](ladybug-memory-architecture.md) defines
+the operational store. The memory service commits engineering knowledge and
+its evidence together in LadybugDB. Private OKF bundles preserve portable
+documents and published generations. A complete private recovery set adds
+the source inventory, ownership, revision history and pinned source material
+required for reconstruction. Scheduling remains independent of memory capture,
+docs sync and graph rendering.
 
 ## 2. Goals
 
 1. Produce OKF v0.1-conformant bundles from captured project memory.
 2. Preserve existing issue capsule value: intent, outcome, decisions, validation, review context, risks, documentation impact, and source refs.
 3. Make bundle concepts portable across tools, including agent readers, static sites, Obsidian-like viewers, and hosted OpenSymphony.
-4. Keep the catalog/index/query layer fast while making it rebuildable from OKF documents.
+4. Rebuild the operational graph from a complete private recovery set.
 5. Support private, public, and exported bundle variants without leaking private source material.
 6. Give the graph viewer a stable, standards-shaped corpus to visualize.
 
 ## 3. Non-Goals
 
-- Do not replace the memory MCP server, DuckDB catalog, or retrieval APIs with raw filesystem traversal.
+- Serve memory queries through the scoped graph service. Reserve filesystem traversal for authorized import, verification, export and recovery.
 - Do not create a central taxonomy or registry of all possible concept types.
 - Do not make repository the root memory taxonomy. Repository remains a facet under the OpenSymphony work graph.
 - Do not require every OKF consumer to understand OpenSymphony extension fields.
@@ -74,6 +75,7 @@ Initial concept types:
 | Type | Purpose |
 | --- | --- |
 | `issue-capsule` | Completed Linear issue or sub-issue memory. |
+| `knowledge-claim` | Independently revisable engineering statement, applicability, status and cited evidence. |
 | `milestone-memory-node` | Milestone-level aggregation and navigation. |
 | `project-memory-node` | Project-level aggregation and navigation. |
 | `area-memory-node` | Stable subsystem or topic area. |
@@ -95,7 +97,7 @@ Implementation rules:
 - IDs must be sanitized and remain inside the bundle root.
 - Existing issue identifiers should remain visible in concept IDs.
 - Moving a concept requires link rewriting or redirect metadata.
-- A concept may carry legacy aliases for old capsule paths.
+- A document rename preserves its source identity in the migration manifest.
 
 ### 4.4 Frontmatter
 
@@ -146,11 +148,9 @@ opensymphony:
     status: pending
 ```
 
-Backward compatibility:
-
-- Existing top-level fields such as `issue`, `milestone`, `linear_url`, `areas`, and `source_refs` may remain during migration.
-- New writers should also emit the namespaced form.
-- Round-tripping must preserve unknown keys.
+The offline importer normalizes known capsule fields into the namespaced
+form. Writers emit one representation of each field. Preserve unknown keys
+when round-tripping documents.
 
 ### 4.5 Body
 
@@ -159,6 +159,7 @@ The body remains standard Markdown. Capture should keep structural sections beca
 Issue capsules should continue to include:
 
 - Original intent
+- Engineering handoff
 - Relationships
 - Outcome
 - Decisions and actions
@@ -168,7 +169,9 @@ Issue capsules should continue to include:
 - Documentation impact
 - Citations
 
-Source-backed claims should appear in a `Citations` section. Existing `Source refs` output can be kept during migration, but the OKF export should provide a `Citations` section with numbered Markdown links to Linear, GitHub PRs, merge commits, source snapshots, or mirrored `reference` concepts.
+Use numbered Markdown links under `Citations` for Linear issues, pull requests,
+merge commits, source snapshots or mirrored `reference` concepts. Associate
+each supported statement with its own citations.
 
 ### 4.6 Links
 
@@ -178,7 +181,7 @@ Rules:
 
 - Prefer bundle-relative absolute links such as `/issues/COE-123.md`.
 - Relative Markdown links are allowed.
-- Wiki links may be emitted only as an optional compatibility aid and must not be the only representation of an edge.
+- Convert wiki links to Markdown links during offline import.
 - Broken links are warnings, not conformance failures.
 - Link context can be indexed for graph display, but the link itself remains an untyped relationship unless producer metadata adds a typed edge.
 
@@ -212,6 +215,7 @@ bundle-root/
   projects/
   milestones/
   issues/
+  knowledge/
   areas/
   repositories/
   code/
@@ -224,6 +228,7 @@ Recommended grouping:
 - `projects/` contains project-level navigation concepts.
 - `milestones/` contains milestone nodes.
 - `issues/` contains issue and sub-issue capsules.
+- `knowledge/` contains decisions, findings, recommendations and warnings with stable concept identities.
 - `areas/` contains subsystem topics.
 - `repositories/` contains repository facets.
 - `code/` contains code-intelligence artifacts.
@@ -234,7 +239,7 @@ Private and public bundles should be generated separately. Public bundles must e
 
 ## 6. Producer Responsibilities
 
-Memory capture must:
+Capture commits the graph mutation and records the pending export. The exporter works from a committed generation and must perform these steps.
 
 1. Select the target bundle scope.
 2. Render each selected memory record as one OKF concept.
@@ -243,19 +248,19 @@ Memory capture must:
 5. Use standard Markdown links for concept relationships.
 6. Update the relevant `index.md` files.
 7. Append date-grouped entries to the relevant `log.md` files.
-8. Reindex the catalog from the written concepts.
+8. Verify the export manifest and publish the completed generation atomically.
 9. Record capture warnings without making warnings fatal unless safety requires it.
 
 Docs sync must:
 
-1. Read from OKF concepts or the catalog derived from them.
+1. Read accepted, applicable claim revisions from the authorized graph generation.
 2. Preserve the public/private boundary.
 3. Avoid linking public docs directly to private bundle paths.
 4. Include stable source identifiers such as issue keys, PR URLs, and merge SHAs when appropriate.
 
 Import and backfill must:
 
-1. Accept legacy capsule documents.
+1. Convert legacy capsules once at the offline migration boundary. Routine imports consume the current OKF document contract.
 2. Normalize missing recommended OKF fields when derivable.
 3. Preserve unknown frontmatter.
 4. Report non-conforming documents with actionable diagnostics.
@@ -281,28 +286,25 @@ Consumers should:
 - Extract typed auxiliary edges from OpenSymphony extension metadata.
 - Redact or hide private concepts according to visibility and token scope.
 
-## 8. Catalog And Index Boundary
+## 8. Graph and document boundary
 
-The OKF bundle is durable source material. The catalog is derived.
+LadybugDB owns the live knowledge graph. Preserve concept identity, type,
+description, tags, source ownership, links, citations, author-supplied content,
+timestamps and freshness. Map structured relationships to directed graph
+edges with stable application keys. Keep unknown document metadata for
+round trips. A textual link alone establishes a reference.
 
-The memory catalog may still store:
+Serialize claim revision IDs, evidence locators, validity, review decisions
+and typed relationship keys under `opensymphony`. Use readable Markdown
+links as well. The private export records its source generation. Verify
+that importing into a clean graph reproduces the exported scope, including
+parallel typed relationships. A public bundle has its own visibility
+boundary and must not reveal hidden endpoints.
 
-- concept ID
-- type
-- title
-- description
-- tags
-- timestamp
-- visibility
-- scope refs
-- source refs
-- path or document-store reference
-- extracted links
-- citations
-- body text for lexical search
-- freshness and capture warnings
-
-The catalog must be rebuildable from the bundle plus allowed external source snapshots. Read APIs should not mutate schema state.
+Restore a whole instance from a complete private recovery set. An ordinary
+document import can supply concepts but cannot grant access, overwrite
+ownership, or recreate missing repository snapshots. Read requests never
+perform migrations.
 
 ## 9. CLI And API Surface
 
@@ -312,7 +314,7 @@ Add OKF-aware commands:
 opensymphony memory lint --okf
 opensymphony memory reindex --from-okf
 opensymphony memory export-okf --visibility public
-opensymphony memory export-okf --visibility private --output memory-bundle.zip
+opensymphony memory export-okf --visibility private --output memory-bundle
 opensymphony memory import-okf path/to/bundle
 ```
 
@@ -328,7 +330,7 @@ their canonical path remains inside the repository root. Relative paths are
 resolved from the repository root. The memory MCP admin surface accepts the same
 operation through `memory.lint` with `okf: true` and optional `bundleRoot`.
 
-Existing commands keep their behavior:
+The CLI exposes the following memory operations through the instance service.
 
 ```bash
 opensymphony memory capture COE-123
@@ -375,31 +377,14 @@ order. OpenSymphony derives the date from completion time, then capture time, an
 uses a stable ISO sentinel for malformed legacy timestamps so regeneration does
 not depend on wall-clock time.
 
-## 11. Migration Plan
+## 11. Migration and recovery
 
-### Phase 1: Enrich Existing Documents
-
-- Keep current local memory paths.
-- Add missing recommended OKF fields to issue capsules and milestone nodes.
-- Generate `Citations` sections.
-- Replace wiki-only links with Markdown links while preserving optional wiki aliases.
-- Fix generated `log.md` files to use date headings.
-- Add OKF lint fixtures for current capsule types.
-
-### Phase 2: Introduce Bundle Roots
-
-- Add a bundle-root `index.md` with `okf_version: "0.1"`.
-- Move or mirror concepts into the logical bundle layout.
-- Keep aliases for legacy capsule paths.
-- Make DuckDB reindex from OKF concepts.
-- Add public and private export modes.
-
-### Phase 3: Graph And Hosted Integration
-
-- Expose graph DTOs derived from OKF concepts.
-- Add hosted visibility filtering.
-- Add import/export interoperability tests.
-- Add graph viewer deep links to concept IDs.
+Follow the [one-way upgrade](ladybug-memory-architecture.md#one-way-upgrade).
+Convert the archive offline, including metadata present only in the source
+catalog. Normalize wiki-only links, add available citations and keep unknown
+fields. Validate identity mappings and ownership before activating the new
+graph. Preserve the original archive. Keep the migration utility outside the
+release and retain no legacy database reader in the product.
 
 ## 12. Test Plan
 
@@ -412,7 +397,7 @@ Required tests:
 - Markdown link extraction for absolute, relative, broken, and external links.
 - Unknown frontmatter preservation.
 - Public export redaction.
-- Catalog rebuild from bundle.
+- Graph reconstruction from the complete private recovery set and a separate scoped bundle round trip.
 - MCP and CLI parity for lint, export, import, and reindex.
 - Hosted token scope tests once hosted memory APIs exist.
 
@@ -420,14 +405,12 @@ Required tests:
 
 - A captured issue can be exported as part of an OKF-conformant bundle.
 - `opensymphony memory lint --okf` returns no errors for generated bundles.
-- The catalog can be deleted and rebuilt from the OKF bundle.
+- A fresh LadybugDB instance can restore the verified generation from its complete private recovery set.
 - Public export excludes private concepts and private source material.
-- Existing memory query commands continue to work.
+- CLI, MCP and gateway return the same authorized evidence for the same graph generation.
 - The graph viewer can build nodes and edges from the OKF bundle without OpenSymphony-private parsing rules.
 
-## 14. Open Questions
+## 14. Open questions
 
-1. Should the local document store move to the OKF bundle layout immediately, or should the first release mirror legacy capsules into a generated OKF export?
-2. Should issue capsules use current kebab-case `type` values forever, or should a future major migration switch to more human-readable type strings?
-3. Should redirects for moved concept IDs be stored in frontmatter, a generated redirect concept, or only in the catalog?
-4. How much private source snapshot material should be eligible for private OKF export?
+1. What retention period should private recovery sets use for authorized source snapshots?
+2. Which portable redirects should survive a deliberate concept rename?

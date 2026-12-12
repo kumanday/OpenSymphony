@@ -1,15 +1,18 @@
-use std::{fmt::Write as _, sync::atomic::{AtomicU64, Ordering}};
+use std::{
+    fmt::Write as _,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use crate::opensymphony_gateway_schema::{
     cursor::StreamCursor,
     memory_graph::{
         MemoryBundleList, MemoryBundleSummary, MemoryCommunityList, MemoryCompletedTask,
-        MemoryCompletedTaskSource, MemoryConceptDetail, MemoryFrontmatterView,
-        MemoryGraphCitation, MemoryGraphCommunity, MemoryGraphEdge, MemoryGraphEdgeKind,
-        MemoryGraphFreshness, MemoryGraphLink, MemoryGraphNode, MemoryGraphNodeKind,
-        MemoryGraphNodeMetrics, MemoryGraphSnapshot, MemoryGraphSourceRef,
-        MemoryGraphSnapshotMetrics, MemoryGraphUpdatedEvent, MemoryGraphVisibility,
-        MemorySearchResponse, MemorySearchResult, MemoryTaskPullRequest,
+        MemoryCompletedTaskSource, MemoryConceptDetail, MemoryFrontmatterView, MemoryGraphCitation,
+        MemoryGraphCommunity, MemoryGraphEdge, MemoryGraphEdgeKind, MemoryGraphFreshness,
+        MemoryGraphLink, MemoryGraphNode, MemoryGraphNodeKind, MemoryGraphNodeMetrics,
+        MemoryGraphSnapshot, MemoryGraphSnapshotMetrics, MemoryGraphSourceRef,
+        MemoryGraphUpdatedEvent, MemoryGraphVisibility, MemorySearchResponse, MemorySearchResult,
+        MemoryTaskPullRequest,
     },
     version::SchemaVersion,
 };
@@ -138,6 +141,88 @@ pub fn memory_graph_snapshot_with_options(
         .iter()
         .map(|issue| (issue.concept_id.clone(), concept_node_id(issue)))
         .collect::<BTreeMap<_, _>>();
+    let work_nodes = issues
+        .iter()
+        .map(|i| (i.issue_key.as_str(), concept_node_id(i)))
+        .collect::<BTreeMap<_, _>>();
+    if let Some(db) = open_existing_index_read_only(config)? {
+        for row in db.read("MATCH (a:WorkItem)-[d:DEPENDS_ON]->(b:WorkItem),(a)-[:HAS_CAPTURE]->(v:Capture) WHERE v.active AND d.origin=v.id RETURN DISTINCT a.id,b.id",vec![])?{
+            if let (Some(a),Some(b))=(work_nodes.get(string_col(&row[0])?),work_nodes.get(string_col(&row[1])?)){
+                insert_edge(&mut edges,MemoryGraphEdgeKind::MarkdownLink,a,b,Some("depends on".into()),false);
+            }
+        }
+        if access == MemoryGraphAccess::AllAccessible {
+            let windows = claim_windows(&db)?;
+            let rows=db.read("MATCH (w:WorkItem)-[:REPORTED]->(r:ClaimRevision)-[:SUPPORTED_BY]->(p:Evidence)<-[:HAS_EXCERPT]-(c:Capture) WHERE c.active AND r.owner=c.id AND r.state='accepted' RETURN w.id,r.id,r.payload,p.id,p.locator,r.observed,c.payload",vec![])?;
+            for row in rows {
+                if windows
+                    .get(string_col(&row[1])?)
+                    .is_some_and(|d| *d <= Utc::now())
+                {
+                    continue;
+                }
+                let Some(parent) = work_nodes.get(string_col(&row[0])?) else {
+                    continue;
+                };
+                let source: StoredCapture =
+                    serde_json::from_str(string_col(&row[6])?).map_err(MemoryError::from)?;
+                if source.issue.freshness != MemoryFreshness::Current {
+                    continue;
+                }
+                let claim: Lesson =
+                    serde_json::from_str(string_col(&row[2])?).map_err(MemoryError::from)?;
+                let id = format!("claim:{}", string_col(&row[1])?);
+                let evidence = format!("evidence:{}", string_col(&row[3])?);
+                let mut node = simple_node(
+                    &id,
+                    MemoryGraphNodeKind::Concept,
+                    &redact_for_dto(config, &claim.finding),
+                    Some(bundle_id),
+                );
+                node.frontmatter_summary
+                    .insert("work_item".to_owned(), seed_json!(string_col(&row[0])?));
+                node.concept_type = Some(claim.kind);
+                node.visibility = Some(MemoryGraphVisibility::Private);
+                node.timestamp = Some(string_col(&row[5])?.into());
+                node.body_preview = Some(redact_for_dto(
+                    config,
+                    &format!(
+                        "When {}. {} Next check: {}. Evidence: {}",
+                        claim.applies_when,
+                        claim.why.unwrap_or_default(),
+                        claim.next_check,
+                        string_col(&row[4])?
+                    ),
+                ));
+                insert_node(&mut nodes, node);
+                insert_node(
+                    &mut nodes,
+                    simple_node(
+                        &evidence,
+                        MemoryGraphNodeKind::Citation,
+                        string_col(&row[4])?,
+                        Some(bundle_id),
+                    ),
+                );
+                insert_edge(
+                    &mut edges,
+                    MemoryGraphEdgeKind::Contains,
+                    parent,
+                    &id,
+                    Some("reported".into()),
+                    false,
+                );
+                insert_edge(
+                    &mut edges,
+                    MemoryGraphEdgeKind::SourceSupportedBy,
+                    &id,
+                    &evidence,
+                    Some("supported by".into()),
+                    false,
+                );
+            }
+        }
+    }
     let parsed_concepts = issues
         .iter()
         .map(|issue| (issue.concept_id.clone(), parsed_okf_concept(config, issue)))
@@ -149,7 +234,9 @@ pub fn memory_graph_snapshot_with_options(
         let parsed = parsed_concepts
             .get(&issue.concept_id)
             .and_then(Option::as_ref);
-        let frontmatter = parsed.as_ref().map(|concept| frontmatter_view(config, concept));
+        let frontmatter = parsed
+            .as_ref()
+            .map(|concept| frontmatter_view(config, concept));
         let resource = parsed
             .as_ref()
             .and_then(|concept| concept.frontmatter.resource.as_ref())
@@ -168,18 +255,29 @@ pub fn memory_graph_snapshot_with_options(
                 bundle_id: Some(DEFAULT_MEMORY_GRAPH_BUNDLE_ID.to_string()),
                 concept_id: Some(issue.concept_id.clone()),
                 concept_type: Some(issue.concept_type.clone()),
-                description: issue.description.as_ref().map(|value| redact_for_dto(config, value)),
-                path_display: Some(safe_memory_path(config, &issue.capsule_path, &issue.concept_id)),
+                description: issue
+                    .description
+                    .as_ref()
+                    .map(|value| redact_for_dto(config, value)),
+                path_display: Some(safe_memory_path(
+                    config,
+                    &issue.capsule_path,
+                    &issue.concept_id,
+                )),
                 resource: resource.clone(),
                 tags: issue.tags.clone(),
                 timestamp,
                 visibility: Some(visibility_dto(issue.visibility)),
                 freshness: Some(freshness_dto(issue.freshness)),
                 warning_count: issue.warning_count,
-                frontmatter_summary: frontmatter
-                    .as_ref()
-                    .map(|view| view.primary.clone())
-                    .unwrap_or_default(),
+                frontmatter_summary: {
+                    let mut fields = frontmatter
+                        .as_ref()
+                        .map(|view| view.primary.clone())
+                        .unwrap_or_default();
+                    fields.insert("work_item".to_owned(), seed_json!(&issue.issue_key));
+                    fields
+                },
                 unknown_frontmatter: frontmatter
                     .as_ref()
                     .map(|view| view.unknown.clone())
@@ -193,7 +291,12 @@ pub fn memory_graph_snapshot_with_options(
             let tag_node = format!("tag:{tag}");
             insert_node(
                 &mut nodes,
-                simple_node(&tag_node, MemoryGraphNodeKind::Tag, tag, Some(DEFAULT_MEMORY_GRAPH_BUNDLE_ID)),
+                simple_node(
+                    &tag_node,
+                    MemoryGraphNodeKind::Tag,
+                    tag,
+                    Some(DEFAULT_MEMORY_GRAPH_BUNDLE_ID),
+                ),
             );
             insert_edge(
                 &mut edges,
@@ -248,10 +351,8 @@ pub fn memory_graph_snapshot_with_options(
                     false,
                 );
             } else {
-                let (target_node, unresolved) =
-                    resolve_markdown_link_target(&target, &concept_ids).unwrap_or_else(|| {
-                        (format!("unresolved:{target}"), true)
-                    });
+                let (target_node, unresolved) = resolve_markdown_link_target(&target, &concept_ids)
+                    .unwrap_or_else(|| (format!("unresolved:{target}"), true));
                 insert_edge(
                     &mut edges,
                     MemoryGraphEdgeKind::MarkdownLink,
@@ -365,6 +466,31 @@ pub fn memory_concept_detail(
         .find(|issue| issue_matches_concept(issue, &concept_id))
         .ok_or_else(|| MemoryGraphProjectionError::ConceptNotFound(concept_id.clone()))?;
     let parsed = parsed_okf_concept(config, &issue);
+    let mut source_refs = issue.source_refs.clone();
+    if let Some(db) = open_existing_index_read_only(config)? {
+        for row in db.read("MATCH (v:Capture {workKey:$key})-[:TOUCHED]->(p:CodePath)<-[:VERSION_OF]-(f:FileVersion)<-[:INCLUDES]-(s:Snapshot)<-[:HAS_SNAPSHOT]-(r:Repository) WHERE v.active AND s.id=r.head AND r.id=p.repository RETURN DISTINCT p.repository,p.path ORDER BY p.path LIMIT 40",vec![("key",param(&issue.issue_key))])?{
+            let repo=string_col(&row[0])?;
+            if !repository_scope_matches(&issue.scope_refs,repo){continue}
+            let path=string_col(&row[1])?;
+            if !source_refs.iter().any(|r|r.kind=="path" && r.id==path && r.repo_id.as_deref()==Some(repo)){
+                source_refs.push(MemorySourceRef{kind:"path".into(),id:path.into(),repo_id:Some(repo.into()),url:None,symbol_key:None,registration_source_id:None});
+            }
+        }
+    }
+    let mut body = redact_for_dto(config, &issue.body);
+    if access == MemoryGraphAccess::AllAccessible
+        && let Some(lines) = guidance(
+            config,
+            &MemoryScopeFilter::default(),
+            &BTreeSet::from([issue.issue_key.clone()]),
+        )?
+        .get(&issue.issue_key)
+    {
+        body = format!(
+            "## Reviewed guidance\n\n{}\n\n{body}",
+            redact_for_dto(config, &lines.join("\n"))
+        );
+    }
 
     Ok(MemoryConceptDetail {
         schema_version: SchemaVersion::v1(),
@@ -374,7 +500,7 @@ pub fn memory_concept_detail(
             .as_ref()
             .map(|concept| frontmatter_view(config, concept))
             .unwrap_or_else(|| fallback_frontmatter_view(config, &issue)),
-        body_markdown: redact_for_dto(config, &issue.body),
+        body_markdown: body,
         links: issue
             .links
             .iter()
@@ -392,8 +518,7 @@ pub fn memory_concept_detail(
                 label: citation.label.clone(),
             })
             .collect(),
-        source_refs: issue
-            .source_refs
+        source_refs: source_refs
             .iter()
             .map(|source| MemoryGraphSourceRef {
                 kind: source.kind.clone(),
@@ -449,7 +574,10 @@ pub fn memory_graph_search(
         .iter()
         .map(|issue| (issue.issue_key.clone(), issue))
         .collect::<BTreeMap<_, _>>();
-    let scope = MemoryScopeFilter::default();
+    let scope = MemoryScopeFilter {
+        max_visibility: (access == MemoryGraphAccess::Public).then_some(MemoryVisibility::Public),
+        ..Default::default()
+    };
     let results = search_with_scope(config, query, search_limit, &scope)?
         .into_iter()
         .filter_map(|result| {
@@ -574,7 +702,10 @@ fn accessible_issues(
     config: &MemoryConfig,
     access: MemoryGraphAccess,
 ) -> Result<Vec<IndexedIssue>, MemoryGraphProjectionError> {
-    Ok(filter_issues_for_access(load_indexed_issues(config)?, access))
+    Ok(filter_issues_for_access(
+        load_indexed_issues(config)?,
+        access,
+    ))
 }
 
 fn filter_issues_for_access(
@@ -591,7 +722,9 @@ fn ensure_default_memory_bundle(bundle_id: &str) -> Result<(), MemoryGraphProjec
     if bundle_id == DEFAULT_MEMORY_GRAPH_BUNDLE_ID {
         Ok(())
     } else {
-        Err(MemoryGraphProjectionError::BundleNotFound(bundle_id.to_string()))
+        Err(MemoryGraphProjectionError::BundleNotFound(
+            bundle_id.to_string(),
+        ))
     }
 }
 
@@ -770,9 +903,21 @@ fn insert_directory_nodes(
         let id = format!("directory:{dir}");
         insert_node(
             nodes,
-            simple_node(&id, MemoryGraphNodeKind::Directory, &dir, Some(DEFAULT_MEMORY_GRAPH_BUNDLE_ID)),
+            simple_node(
+                &id,
+                MemoryGraphNodeKind::Directory,
+                &dir,
+                Some(DEFAULT_MEMORY_GRAPH_BUNDLE_ID),
+            ),
         );
-        insert_edge(edges, MemoryGraphEdgeKind::Contains, &parent, &id, None, false);
+        insert_edge(
+            edges,
+            MemoryGraphEdgeKind::Contains,
+            &parent,
+            &id,
+            None,
+            false,
+        );
         parent = id;
     }
     insert_edge(
@@ -846,8 +991,7 @@ fn is_path_token_left_boundary(before: &str) -> bool {
         None => true,
         Some('/') | Some('\\') => true,
         Some(character) => {
-            !(character.is_ascii_alphanumeric()
-                || matches!(character, '-' | '_' | '.'))
+            !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
         }
     }
 }
@@ -874,7 +1018,12 @@ fn parsed_okf_concept(config: &MemoryConfig, issue: &IndexedIssue) -> Option<Okf
         .or_else(|_| path.strip_prefix(config.repo_root.join(DEFAULT_MEMORY_ROOT)))
         .map(Path::to_path_buf)
         .ok()
-        .or_else(|| issue.capsule_path.is_relative().then(|| issue.capsule_path.clone()))
+        .or_else(|| {
+            issue
+                .capsule_path
+                .is_relative()
+                .then(|| issue.capsule_path.clone())
+        })
         .or_else(|| memory_relative_path_from_components(&path))?;
     parse_okf_concept(&config.memory_root, &relative_path, &contents).ok()
 }
@@ -897,9 +1046,15 @@ fn memory_relative_path_from_components(path: &Path) -> Option<PathBuf> {
 
 fn frontmatter_view(config: &MemoryConfig, concept: &OkfConcept) -> MemoryFrontmatterView {
     let mut primary = BTreeMap::new();
-    primary.insert("type".to_string(), json_string(&concept.frontmatter.concept_type));
+    primary.insert(
+        "type".to_string(),
+        json_string(&concept.frontmatter.concept_type),
+    );
     if let Some(title) = &concept.frontmatter.title {
-        primary.insert("title".to_string(), json_string(&redact_for_dto(config, title)));
+        primary.insert(
+            "title".to_string(),
+            json_string(&redact_for_dto(config, title)),
+        );
     }
     if let Some(description) = &concept.frontmatter.description {
         primary.insert(
@@ -953,7 +1108,10 @@ fn frontmatter_view(config: &MemoryConfig, concept: &OkfConcept) -> MemoryFrontm
 fn fallback_frontmatter_view(config: &MemoryConfig, issue: &IndexedIssue) -> MemoryFrontmatterView {
     let mut primary = BTreeMap::new();
     primary.insert("type".to_string(), json_string(&issue.concept_type));
-    primary.insert("title".to_string(), json_string(&redact_for_dto(config, &issue.title)));
+    primary.insert(
+        "title".to_string(),
+        json_string(&redact_for_dto(config, &issue.title)),
+    );
     if let Some(description) = &issue.description {
         primary.insert(
             "description".to_string(),
@@ -1015,7 +1173,9 @@ fn redact_value_for_dto_key(
         return redact_secret_value_shape(value);
     }
     match value {
-        serde_json::Value::String(value) => serde_json::Value::String(redact_for_dto(config, &value)),
+        serde_json::Value::String(value) => {
+            serde_json::Value::String(redact_for_dto(config, &value))
+        }
         serde_json::Value::Array(values) => serde_json::Value::Array(
             values
                 .into_iter()
@@ -1037,12 +1197,9 @@ fn redact_value_for_dto_key(
 
 fn redact_secret_value_shape(value: serde_json::Value) -> serde_json::Value {
     match value {
-        serde_json::Value::Array(values) => serde_json::Value::Array(
-            values
-                .into_iter()
-                .map(redact_secret_value_shape)
-                .collect(),
-        ),
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.into_iter().map(redact_secret_value_shape).collect())
+        }
         serde_json::Value::Object(values) => serde_json::Value::Object(
             values
                 .into_iter()
@@ -1059,18 +1216,21 @@ fn is_secret_like_frontmatter_key(key: &str) -> bool {
     if part_refs.is_empty() || has_non_secret_descriptor(&part_refs) {
         return false;
     }
-    if has_any(&part_refs, &[
-        "secret",
-        "secrets",
-        "password",
-        "passwords",
-        "credential",
-        "credentials",
-        "pwd",
-        "pwds",
-        "jwt",
-        "jwts",
-    ]) {
+    if has_any(
+        &part_refs,
+        &[
+            "secret",
+            "secrets",
+            "password",
+            "passwords",
+            "credential",
+            "credentials",
+            "pwd",
+            "pwds",
+            "jwt",
+            "jwts",
+        ],
+    ) {
         return true;
     }
     if has_any(&part_refs, &["cookie", "cookies"])
@@ -1082,9 +1242,22 @@ fn is_secret_like_frontmatter_key(key: &str) -> bool {
     }
     if has_any(&part_refs, &["token", "tokens"])
         && (part_refs.len() == 1
-            || part_refs
-                .iter()
-                .any(|part| matches!(*part, "auth" | "oauth" | "access" | "refresh" | "session" | "bearer" | "client" | "id" | "api" | "xsrf" | "csrf")))
+            || part_refs.iter().any(|part| {
+                matches!(
+                    *part,
+                    "auth"
+                        | "oauth"
+                        | "access"
+                        | "refresh"
+                        | "session"
+                        | "bearer"
+                        | "client"
+                        | "id"
+                        | "api"
+                        | "xsrf"
+                        | "csrf"
+                )
+            }))
     {
         return true;
     }
@@ -1109,10 +1282,8 @@ fn frontmatter_key_parts(key: &str) -> Vec<String> {
                     || previous.is_ascii_digit()
                     || (previous.is_ascii_uppercase()
                         && next.is_some_and(|next| next.is_ascii_lowercase())));
-            let digit_boundary =
-                character.is_ascii_digit() && previous.is_ascii_alphabetic();
-            let alpha_after_digit =
-                character.is_ascii_alphabetic() && previous.is_ascii_digit();
+            let digit_boundary = character.is_ascii_digit() && previous.is_ascii_alphabetic();
+            let alpha_after_digit = character.is_ascii_alphabetic() && previous.is_ascii_digit();
             if camel_boundary || digit_boundary || alpha_after_digit {
                 segmented.push('_');
             }
@@ -1145,9 +1316,7 @@ fn has_non_secret_descriptor(parts: &[&str]) -> bool {
 }
 
 fn has_adjacent_parts(parts: &[&str], left: &str, right: &str) -> bool {
-    parts
-        .windows(2)
-        .any(|window| window == [left, right])
+    parts.windows(2).any(|window| window == [left, right])
 }
 
 fn has_any(parts: &[&str], candidates: &[&str]) -> bool {
@@ -1162,7 +1331,17 @@ fn has_compound_secret_key(parts: &[&str]) -> bool {
     (compact.ends_with("token")
         && matches!(
             compact.trim_end_matches("token"),
-            "api" | "auth" | "oauth" | "refresh" | "id" | "xsrf" | "csrf" | "bearer" | "access" | "client" | "session"
+            "api"
+                | "auth"
+                | "oauth"
+                | "refresh"
+                | "id"
+                | "xsrf"
+                | "csrf"
+                | "bearer"
+                | "access"
+                | "client"
+                | "session"
         ))
         || (compact.ends_with("key")
             && matches!(
@@ -1179,10 +1358,11 @@ fn json_string(value: &str) -> serde_json::Value {
 }
 
 fn json_object_map<T: Serialize>(value: &T) -> Option<BTreeMap<String, serde_json::Value>> {
-    serde_json::to_value(value)
-        .ok()?
-        .as_object()
-        .map(|map| map.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
+    serde_json::to_value(value).ok()?.as_object().map(|map| {
+        map.iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    })
 }
 
 fn normalize_concept_id(concept_id: &str) -> String {
@@ -1308,9 +1488,7 @@ fn memory_graph_communities_from_issues(
         // the drilled view with almost no surviving edges, because most
         // relationships crossed the primary-community boundary.
         for (id, label) in community_keys(issue) {
-            let (_, node_ids) = communities
-                .entry(id)
-                .or_insert_with(|| (label, Vec::new()));
+            let (_, node_ids) = communities.entry(id).or_insert_with(|| (label, Vec::new()));
             node_ids.push(concept_node_id(issue));
             if options.include_tags {
                 node_ids.extend(issue.tags.iter().map(|tag| format!("tag:{tag}")));
@@ -1325,10 +1503,9 @@ fn memory_graph_communities_from_issues(
             }
             if options.include_source_refs {
                 node_ids.extend(
-                    issue
-                        .source_refs
-                        .iter()
-                        .map(|source_ref| format!("source_ref:{}:{}", source_ref.kind, source_ref.id)),
+                    issue.source_refs.iter().map(|source_ref| {
+                        format!("source_ref:{}:{}", source_ref.kind, source_ref.id)
+                    }),
                 );
             }
         }
@@ -1410,7 +1587,10 @@ fn apply_node_metrics(
     for edge in edges {
         let source_community = community_by_node.get(&edge.source_id);
         let target_community = community_by_node.get(&edge.target_id);
-        if source_community.zip(target_community).is_some_and(|(left, right)| left != right) {
+        if source_community
+            .zip(target_community)
+            .is_some_and(|(left, right)| left != right)
+        {
             *bridge_edges.entry(edge.source_id.clone()).or_default() += 1;
             *bridge_edges.entry(edge.target_id.clone()).or_default() += 1;
         }
@@ -1437,7 +1617,10 @@ fn graph_snapshot_metrics(
     edges: &[MemoryGraphEdge],
 ) -> MemoryGraphSnapshotMetrics {
     let mut semantic_nodes = BTreeSet::<String>::new();
-    for edge in edges.iter().filter(|edge| edge.kind != MemoryGraphEdgeKind::Contains) {
+    for edge in edges
+        .iter()
+        .filter(|edge| edge.kind != MemoryGraphEdgeKind::Contains)
+    {
         semantic_nodes.insert(edge.source_id.clone());
         semantic_nodes.insert(edge.target_id.clone());
     }
@@ -1506,10 +1689,8 @@ mod community_tests {
             issue_with_areas("COE-1", &["architecture", "build"]),
             issue_with_areas("COE-2", &["architecture"]),
         ];
-        let communities = memory_graph_communities_from_issues(
-            &issues,
-            MemoryGraphCommunityOptions::default(),
-        );
+        let communities =
+            memory_graph_communities_from_issues(&issues, MemoryGraphCommunityOptions::default());
         let members = |id: &str| {
             communities
                 .iter()

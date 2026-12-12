@@ -219,14 +219,10 @@ fn area_alias_matches(area: &AreaConfig, value: &str) -> bool {
             let alias_slug = slugify(alias);
             value_slug == alias_slug || value == alias
         })
-        || area
-            .source_refs
-            .linear_labels
-            .iter()
-            .any(|label| {
-                canonical_area_label_slug(label).as_deref() == Some(area.slug.as_str())
-                    || value_slug == slugify(label)
-            })
+        || area.source_refs.linear_labels.iter().any(|label| {
+            canonical_area_label_slug(label).as_deref() == Some(area.slug.as_str())
+                || value_slug == slugify(label)
+        })
 }
 
 fn canonical_area_label_slug(value: &str) -> Option<String> {
@@ -246,7 +242,7 @@ fn area_matches_evidence(
     let evidence = search_tokens(&area_evidence_text(issue, prs));
     let mut candidates = vec![area.slug.clone(), area.title.to_ascii_lowercase()];
     candidates.extend(area.aliases.clone());
-    candidates.extend(area.source_refs.linear_milestones.clone());
+
     candidates.into_iter().any(|candidate| {
         let candidate = candidate.trim().to_ascii_lowercase();
         candidate.len() >= 4 && token_sequence_contains(&evidence, &search_tokens(&candidate))
@@ -275,9 +271,7 @@ fn area_evidence_text(issue: &IssueEvidence, prs: &[PullRequestEvidence]) -> Str
     if let Some(description) = &issue.description {
         parts.push(description.clone());
     }
-    if let Some(milestone) = &issue.milestone {
-        parts.push(milestone.clone());
-    }
+
     if let Some(parent) = &issue.parent
         && let Some(title) = &parent.title
     {
@@ -331,7 +325,10 @@ fn is_generic_milestone(milestone: &str) -> bool {
     slug.is_empty()
         || slug.chars().all(|character| character.is_ascii_digit())
         || slug.len() <= 2
-        || matches!(slug.as_str(), "mvp" | "v1" | "v2" | "m1" | "m2" | "m3" | "m4")
+        || matches!(
+            slug.as_str(),
+            "mvp" | "v1" | "v2" | "m1" | "m2" | "m3" | "m4"
+        )
 }
 
 fn infer_candidate_area_from_narrative(
@@ -346,7 +343,12 @@ fn infer_candidate_area_from_narrative(
                 .iter()
                 .filter_map(|parent| parent.title.as_deref()),
         )
-        .chain(issue.children.iter().filter_map(|child| child.title.as_deref()))
+        .chain(
+            issue
+                .children
+                .iter()
+                .filter_map(|child| child.title.as_deref()),
+        )
         .chain(issue.comments.iter().map(|comment| comment.body.as_str()))
         .chain(prs.iter().map(|pr| pr.title.as_str()))
         .chain(prs.iter().filter_map(|pr| pr.body.as_deref()))
@@ -406,7 +408,9 @@ fn looks_like_issue_key_token(token: &str) -> bool {
     let Some((prefix, suffix)) = token.split_once('-') else {
         return false;
     };
-    prefix.chars().all(|character| character.is_ascii_alphabetic())
+    prefix
+        .chars()
+        .all(|character| character.is_ascii_alphabetic())
         && suffix.chars().all(|character| character.is_ascii_digit())
 }
 
@@ -436,10 +440,7 @@ fn is_area_stopword(token: &str) -> bool {
     )
 }
 
-fn evolve_memory_config(
-    config: &MemoryConfig,
-    plan: &CapturePlan,
-) -> MemoryConfig {
+fn evolve_memory_config(config: &MemoryConfig, plan: &CapturePlan) -> MemoryConfig {
     let mut evolved = config.clone();
     for issue_plan in &plan.selected {
         for area_slug in &issue_plan.areas {
@@ -456,9 +457,6 @@ fn merge_area_evidence(
     issue_plan: &CaptureIssuePlan,
     confidence_threshold: u8,
 ) {
-    if let Some(milestone) = issue_plan.issue.milestone.as_deref().and_then(normalize_optional) {
-        push_unique(&mut area.source_refs.linear_milestones, milestone);
-    }
     for label in normalize_list(issue_plan.issue.labels.clone()) {
         let label_area = canonical_area_label_slug(&label);
         if label_area.as_deref() == Some(area.slug.as_str())
@@ -486,8 +484,7 @@ fn inferred_area_confidence(area: &AreaConfig, issue_plan: &CaptureIssuePlan) ->
         .any(|label| {
             canonical_area_label_slug(label).as_deref() == Some(area.slug.as_str())
                 || (slugify(label) == area.slug && !is_generic_label(label))
-        })
-    {
+        }) {
         90
     } else if issue_plan
         .issue
@@ -633,6 +630,11 @@ fn render_issue_capsule(
     markdown.push_str(&format!("# {issue_key}: {}\n\n", issue_title(&plan.issue)));
     markdown.push_str("## Original intent\n\n");
     markdown.push_str(&render_original_intent(&plan.issue));
+    let handoffs = engineering_handoffs(plan);
+    if !handoffs.is_empty() {
+        markdown.push_str("\n\n## Engineering handoff\n\n");
+        markdown.push_str(&handoffs.join("\n\n"));
+    }
     if let Some(relationships) = render_relationships(&plan.issue) {
         markdown.push_str("\n\n## Relationships\n\n");
         markdown.push_str(&relationships);
@@ -896,12 +898,15 @@ fn render_outcome(plan: &CaptureIssuePlan) -> String {
 fn render_decisions(plan: &CaptureIssuePlan) -> String {
     let mut lines = Vec::new();
     for comment in &plan.issue.comments {
-        if should_copy_comment_summary(&comment.body) {
-            lines.push(format!("- {}", summarize_text(&comment.body, 260)));
+        if !comment.body.contains("## Agent Harness Workpad")
+            && let Some(body) = summary_prose(&comment.body)
+            && should_copy_comment_summary(&body)
+        {
+            lines.push(format!("- {}", summarize_text(&body, 260)));
         }
     }
     for pr in &plan.prs {
-        if let Some(body) = pr.body.as_deref().and_then(normalize_optional) {
+        if let Some(body) = pr.body.as_deref().and_then(summary_prose) {
             lines.push(format!(
                 "- PR #{} summary: {}",
                 pr.number,
@@ -962,7 +967,10 @@ fn review_signal(review: &ReviewEvidence) -> Option<String> {
     let reviewer = review.reviewer.as_deref().unwrap_or("reviewer");
     let state = review.state.as_deref().unwrap_or("reviewed");
     let state_upper = state.trim().to_ascii_uppercase();
-    let summary = review.disposition.as_deref().and_then(review_signal_summary);
+    let summary = review
+        .disposition
+        .as_deref()
+        .and_then(review_signal_summary);
 
     if summary.is_none() && state_upper == "COMMENTED" {
         return None;
@@ -1023,12 +1031,16 @@ fn clean_review_line(raw: &str) -> Option<String> {
         .trim()
         .replace("**", "")
         .replace('`', "");
-    if line.contains("Badge]") && line.contains("</sub>")
+    if line.contains("Badge]")
+        && line.contains("</sub>")
         && let Some(index) = line.rfind("</sub>")
     {
         line = line[index + "</sub>".len()..].trim().to_string();
     }
-    let line = line.trim().trim_start_matches(|ch: char| !ch.is_ascii()).trim();
+    let line = line
+        .trim()
+        .trim_start_matches(|ch: char| !ch.is_ascii())
+        .trim();
     if line.is_empty() || line == "---" || line == "```" {
         None
     } else {
@@ -1077,15 +1089,284 @@ fn render_followups(plan: &CaptureIssuePlan) -> String {
         .issue
         .comments
         .iter()
-        .filter(|comment| {
-            let body = comment.body.to_ascii_lowercase();
-            body.contains("follow-up") || body.contains("follow up") || body.contains("risk")
+        .filter_map(|comment| summary_prose(&comment.body))
+        .filter(|prose| {
+            let body = prose.to_ascii_lowercase();
+            !body.contains("agent harness workpad")
+                && (body.contains("follow-up")
+                    || body.contains("follow up")
+                    || body.contains("risk"))
         })
-        .map(|comment| format!("- {}", summarize_text(&comment.body, 240)))
+        .map(|prose| format!("- {}", summarize_text(&prose, 240)))
         .collect::<Vec<_>>();
     if followups.is_empty() {
-        "- No unresolved follow-ups were identified during capture.".to_string()
+        "- No explicit follow-up supplied. Risk status is unknown.".to_string()
     } else {
         followups.join("\n")
+    }
+}
+
+fn summary_prose(source: &str) -> Option<String> {
+    normalize_optional(&split_handoff(source).prose)
+}
+
+#[derive(PartialEq, Eq, Debug)]
+struct EngineeringHandoff {
+    heading: String,
+    situation: String,
+    finding: String,
+    rationale: Option<String>,
+    next_check: String,
+    citation: String,
+}
+
+impl EngineeringHandoff {
+    fn parse(lines: &[&str]) -> Option<Self> {
+        let joined = lines.join("\n");
+        if joined.split_whitespace().count() > 120
+            || joined.len() > 1500
+            || !should_copy_comment_summary(&joined)
+            || sensitive_evidence(&joined)
+            || joined.contains(['<', '>'])
+        {
+            return None;
+        }
+        let mut fields = BTreeMap::new();
+        for line in &lines[1..] {
+            let bullet = line.strip_prefix("- ")?;
+            let key = ["Applies when", "Finding", "Why", "Next check", "Evidence"]
+                .into_iter()
+                .find(|name| bullet.trim_start_matches("**").starts_with(name))?;
+            let rest = bullet.trim_start_matches("**").strip_prefix(key)?;
+            let rest = rest
+                .strip_prefix(":**")
+                .or_else(|| rest.strip_prefix("**"))
+                .unwrap_or(rest);
+            if !rest.starts_with([' ', ':']) {
+                return None;
+            }
+            let value = rest.trim_start_matches([' ', ':']).trim();
+            if value.is_empty() || fields.insert(key, value.to_owned()).is_some() {
+                return None;
+            }
+        }
+        let heading = lines.first()?;
+        let entry = Self {
+            heading: (*heading).into(),
+            situation: fields.remove("Applies when")?,
+            finding: fields.remove("Finding")?,
+            rationale: fields.remove("Why"),
+            next_check: fields.remove("Next check")?,
+            citation: fields.remove("Evidence")?,
+        };
+        // A canonical capsule must pass the same limits on reindex.
+        (entry.markdown().len() <= 1500).then_some(entry)
+    }
+
+    fn markdown(&self) -> String {
+        let mut body = format!(
+            "{}\n- **Applies when** {}\n- **Finding** {}",
+            self.heading, self.situation, self.finding
+        );
+        if let Some(why) = &self.rationale {
+            body.push_str(&format!("\n- **Why** {why}"));
+        }
+        body.push_str(&format!(
+            "\n- **Next check** {}\n- **Evidence** {}",
+            self.next_check, self.citation
+        ));
+        body
+    }
+}
+
+// Parse before truncation. Keep even rejected entries out of prose summaries
+// and heuristic extraction, which cannot validate individual handoff fields.
+#[derive(Default)]
+struct HandoffSource {
+    entries: Vec<EngineeringHandoff>,
+    prose: String,
+    sections: usize,
+    titles: usize,
+    malformed_heading: bool,
+}
+
+fn split_handoff(source: &str) -> HandoffSource {
+    let mut parsed = HandoffSource::default();
+    let mut active = false;
+    let mut fence: Option<&str> = None;
+    let mut comment = false;
+    let entries = &mut parsed.entries;
+    let mut lines: Vec<&str> = Vec::new();
+    let prose = &mut parsed.prose;
+    let mut flush = |lines: &mut Vec<&str>| {
+        if !lines.is_empty()
+            && entries.len() < 3
+            && let Some(entry) = EngineeringHandoff::parse(lines)
+            && !entries.contains(&entry)
+        {
+            entries.push(entry);
+        }
+        lines.clear();
+    };
+    for raw in source.lines().take(30_000) {
+        let line = raw.trim();
+        if comment {
+            comment = !line.contains("-->");
+            continue;
+        }
+        if let Some(marker) = fence {
+            if line.starts_with(marker) && line.trim_matches(['`', '~']).is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if line.contains("<!--") {
+            comment = !line.contains("-->");
+            continue;
+        }
+        if line.starts_with("```") || line.starts_with("~~~") {
+            let length = line
+                .bytes()
+                .take_while(|b| *b == line.as_bytes()[0])
+                .count();
+            fence = Some(&line[..length]);
+            continue;
+        }
+        if line.starts_with('#') {
+            flush(&mut lines);
+            if line.eq_ignore_ascii_case("### Engineering handoff") {
+                parsed.sections += 1;
+                active = true;
+            } else if active && line.starts_with("#### ") {
+                parsed.titles += 1;
+                lines.push(line);
+            } else {
+                if line
+                    .trim_start_matches('#')
+                    .trim()
+                    .eq_ignore_ascii_case("Engineering handoff")
+                {
+                    parsed.malformed_heading = true;
+                }
+                active = false;
+            }
+        } else if active && !lines.is_empty() && !line.is_empty() {
+            lines.push(line);
+        }
+        if !active && !sensitive_evidence(line) {
+            prose.push_str(raw);
+            prose.push('\n');
+        }
+    }
+    flush(&mut lines);
+    parsed
+}
+
+/// Local pre-publication check. Never echo any part of an untrusted draft.
+pub fn lint_pr_body(body: &str) -> Result<usize, MemoryError> {
+    let invalid = |reason: &str| MemoryError::InvalidInput(reason.into());
+    if body.trim().is_empty() || body.len() > 512 * 1024 || body.lines().count() > 30_000 {
+        return Err(invalid("empty or oversized PR description"));
+    }
+    if contains_private_value(&body.to_ascii_lowercase())
+        || public_export_private_material(body).is_some()
+        || contains_any_ascii_case_insensitive(
+            body,
+            &["## agent harness workpad", "full transcript"],
+        )
+    {
+        return Err(invalid(
+            "remove possible credentials, workpad data or private references before posting",
+        ));
+    }
+    let parsed = split_handoff(body);
+    if parsed.sections > 1 || parsed.malformed_heading {
+        return Err(invalid(
+            "use a single level-three Engineering handoff heading",
+        ));
+    }
+    if parsed.sections == 0 {
+        return Ok(0);
+    }
+    let entries = parsed.entries;
+    if parsed.titles == 0
+        || parsed.titles != entries.len()
+        || entries.iter().any(|entry| {
+            entry.finding.len() < 12
+                || entry
+                    .markdown()
+                    .to_ascii_lowercase()
+                    .contains("linear.app/")
+                || [
+                    &entry.situation,
+                    &entry.finding,
+                    &entry.next_check,
+                    &entry.citation,
+                ]
+                .into_iter()
+                .chain(entry.rationale.iter())
+                .any(|field| !(5..=560).contains(&field.len()))
+        })
+    {
+        return Err(invalid(
+            "use one to three distinct, complete handoffs outside comments and fences, or omit the section. Check field labels, sizes and evidence",
+        ));
+    }
+    Ok(entries.len())
+}
+
+fn engineering_handoffs(plan: &CaptureIssuePlan) -> Vec<String> {
+    let mut entries = Vec::new();
+    for text in plan.issue.comments.iter().map(|c| c.body.as_str()).chain(
+        plan.prs
+            .iter()
+            .filter(|pr| {
+                pr.merge_sha
+                    .as_deref()
+                    .is_some_and(|sha| !sha.trim().is_empty())
+            })
+            .filter_map(|pr| pr.body.as_deref()),
+    ) {
+        for note in split_handoff(text).entries {
+            let entry = note.markdown();
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+            if entries.len() == 3 {
+                return entries;
+            }
+        }
+    }
+    entries
+}
+#[cfg(test)]
+mod handoff_checks {
+    use super::*;
+    #[test]
+    fn long_workpad_preserves_valid_evidence_only() {
+        let entry = "### Engineering handoff\n#### Fallback\n- Applies when reading Rust\n- **Finding** Invalid UTF-8 requires a trace\n- Next check: run fallback tests\n- Evidence: fallback_invalid_utf8";
+        let text = format!(
+            "## Agent Harness Workpad\n```\n{entry}\n```\n{}\n{entry}\n### Notes\n- Secret",
+            "plan ".repeat(450)
+        );
+        let entries = split_handoff(&text).entries;
+        assert_eq!(entries.len(), 1);
+        assert!(
+            compact_capsule_body(&format!(
+                "## Engineering handoff\n{}",
+                entries[0].markdown()
+            ))
+            .contains("fallback_invalid_utf8")
+        );
+        assert!(
+            split_handoff(&entry.replace("fallback_invalid_utf8", "Bearer password"))
+                .entries
+                .is_empty()
+        );
+        assert!(
+            split_handoff(&entry.replace("Evidence", "Proof"))
+                .entries
+                .is_empty()
+        );
     }
 }

@@ -1,0 +1,85 @@
+planningWave: graph-native-intelligence-v4
+tasksDir: docs/tasks
+milestones:
+- 'M4.1: Runtime correctness'
+- 'M4.2: Native graph storage'
+- 'M4.3: Migration and project seeding'
+- 'M4.4: Semantic engineering memory'
+- 'M4.5: Shared canvas engine'
+- 'M4.6: Knowledge and code experiences'
+- 'M4.7: Connected investigations'
+- 'M4.8: Operational intelligence'
+- 'M4.9: Release qualification'
+tasks:
+- id: OSYM-910
+  file: docs/tasks/osym-910-profile-isolation.md
+- id: OSYM-911
+  file: docs/tasks/osym-911-run-selection-lifecycle.md
+- id: OSYM-912
+  file: docs/tasks/osym-912-evidence-based-validation.md
+- id: OSYM-913
+  file: docs/tasks/osym-913-ladybugdb-native-integration.md
+- id: OSYM-914
+  file: docs/tasks/osym-914-typed-graph-schema.md
+- id: OSYM-915
+  file: docs/tasks/osym-915-graph-service-lifecycle.md
+- id: OSYM-916
+  file: docs/tasks/osym-916-code-snapshot-persistence.md
+- id: OSYM-917
+  file: docs/tasks/osym-917-graph-consumer-cutover.md
+- id: OSYM-918
+  file: docs/tasks/osym-918-offline-source-extraction.md
+- id: OSYM-919
+  file: docs/tasks/osym-919-verified-graph-activation.md
+- id: OSYM-920
+  file: docs/tasks/osym-920-archived-evidence-recapture.md
+- id: OSYM-921
+  file: docs/tasks/osym-921-budgeted-knowledge-synthesis.md
+- id: OSYM-922
+  file: docs/tasks/osym-922-seed-review-controls.md
+- id: OSYM-923
+  file: docs/tasks/osym-923-engineering-handoff.md
+- id: OSYM-924
+  file: docs/tasks/osym-924-evidence-verification.md
+- id: OSYM-925
+  file: docs/tasks/osym-925-claim-revision-lifecycle.md
+- id: OSYM-926
+  file: docs/tasks/osym-926-dependency-guidance.md
+- id: OSYM-927
+  file: docs/tasks/osym-927-topic-consolidation-and-feedback.md
+- id: OSYM-928
+  file: docs/tasks/osym-928-shared-scene-and-contracts.md
+- id: OSYM-929
+  file: docs/tasks/osym-929-deterministic-layout-worker.md
+- id: OSYM-930
+  file: docs/tasks/osym-930-html-in-canvas-drawing.md
+- id: OSYM-931
+  file: docs/tasks/osym-931-accessible-graph-interaction.md
+- id: OSYM-932
+  file: docs/tasks/osym-932-knowledge-atlas.md
+- id: OSYM-933
+  file: docs/tasks/osym-933-knowledge-reader.md
+- id: OSYM-934
+  file: docs/tasks/osym-934-code-repository-exploration.md
+- id: OSYM-935
+  file: docs/tasks/osym-935-code-change-investigation.md
+- id: OSYM-936
+  file: docs/tasks/osym-936-evidence-traversal-operations.md
+- id: OSYM-937
+  file: docs/tasks/osym-937-cross-graph-destinations.md
+- id: OSYM-938
+  file: docs/tasks/osym-938-investigation-history.md
+- id: OSYM-939
+  file: docs/tasks/osym-939-bounded-aggregation.md
+- id: OSYM-940
+  file: docs/tasks/osym-940-independent-refresh.md
+- id: OSYM-941
+  file: docs/tasks/osym-941-dispatch-explanation.md
+- id: OSYM-942
+  file: docs/tasks/osym-942-as-of-exploration.md
+- id: OSYM-943
+  file: docs/tasks/osym-943-recovery-and-knowledge-rehearsal.md
+- id: OSYM-944
+  file: docs/tasks/osym-944-integrated-graph-qualification.md
+- id: OSYM-945
+  file: docs/tasks/osym-945-distribution-and-recovery-gate.md

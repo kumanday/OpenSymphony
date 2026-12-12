@@ -366,9 +366,9 @@ fn parent_verification_evidence(
         attempt: 1,
         hierarchy_generation,
         repository_commits: BTreeMap::from([(repository_id, target_commit.to_owned())]),
-        command: "cargo test-system-duckdb --test integration".to_owned(),
+        command: "cargo test --test integration".to_owned(),
         command_hash: crate::opensymphony_orchestrator::parent_command_identity(
-            "cargo test-system-duckdb --test integration",
+            "cargo test --test integration",
         ),
         root: "parent_root".to_owned(),
         repair_repository_id: None,
@@ -3081,7 +3081,7 @@ fn enqueue_successful_parent_completion(
         .expect("parent launch")
         .run
         .clone();
-    let command = "cargo test-system-duckdb --test integration";
+    let command = "cargo test --test integration";
     scheduler
         .worker_mut()
         .updates
@@ -3170,7 +3170,7 @@ fn enqueue_failed_parent_repair_request(
     finished_at: u64,
 ) {
     let run = scheduler.worker().launches[0].run.clone();
-    let command = "cargo test-system-duckdb --test integration";
+    let command = "cargo test --test integration";
     scheduler
         .worker_mut()
         .updates
@@ -3263,7 +3263,7 @@ async fn parent_runtime_command_event_is_persisted_before_worker_completion() {
                     "item": {
                         "id": "command-persist",
                         "type": "commandExecution",
-                        "command": "cargo test-system-duckdb --test integration"
+                        "command": "cargo test --test integration"
                     }
                 }
             })),
@@ -4947,7 +4947,7 @@ async fn eligible_parent_dispatches_once_from_durable_claim_after_restart() {
                     "item": {
                         "id": "command-final",
                         "type": "commandExecution",
-                        "command": "cargo test-system-duckdb --test integration"
+                        "command": "cargo test --test integration"
                     }
                 }
             })),
@@ -4967,7 +4967,7 @@ async fn eligible_parent_dispatches_once_from_durable_claim_after_restart() {
                     "item": {
                         "id": "command-final",
                         "type": "commandExecution",
-                        "command": "cargo test-system-duckdb --test integration",
+                        "command": "cargo test --test integration",
                         "exitCode": 1,
                         "aggregatedOutput": "integration test failed token=secret"
                     }
@@ -10587,6 +10587,11 @@ async fn per_state_capacity_limits_dispatches_even_when_multiple_issues_are_read
         .filter(|execution| execution.status() == SchedulerStatus::Unclaimed)
         .count();
     assert_eq!(running, 1);
+    let snapshot = scheduler.snapshot(ts(101));
+    assert_eq!(
+        snapshot.dispatch_reasons.get("lin-274").map(String::as_str),
+        Some("State capacity full (1/1)")
+    );
     assert_eq!(unclaimed, 1);
 }
 

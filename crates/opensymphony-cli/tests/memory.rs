@@ -7,7 +7,6 @@ use std::{
     thread,
 };
 
-use duckdb::Connection;
 use tempfile::TempDir;
 
 #[test]
@@ -50,7 +49,7 @@ fn memory_capture_write_query_and_sync_docs_are_reviewable() {
     );
     assert!(
         repo.path()
-            .join(".opensymphony/memory/memory.duckdb")
+            .join(".opensymphony/memory/memory.lbug")
             .is_file()
     );
 
@@ -94,7 +93,7 @@ fn memory_capture_write_query_and_sync_docs_are_reviewable() {
 fn memory_reindex_from_okf_preserves_query_commands() {
     let repo = TempDir::new().expect("temp repo should exist");
     write_okf_reindex_fixture(repo.path());
-    let index_path = repo.path().join(".opensymphony/memory/memory.duckdb");
+    let index_path = repo.path().join(".opensymphony/memory/memory.lbug");
     let _ = fs::remove_file(&index_path);
 
     let reindex = run(
@@ -147,7 +146,10 @@ fn memory_reindex_from_okf_preserves_query_commands() {
     assert_success(&sync_docs, "sync-docs after OKF reindex");
     let synced_docs =
         fs::read_to_string(repo.path().join("docs/openhands-runtime.md")).expect("synced docs");
-    assert!(synced_docs.contains("OKF catalog rebuild"));
+    assert!(synced_docs.contains("COE-123"));
+    assert!(synced_docs.contains("Private work item"));
+    assert!(!synced_docs.contains("OKF catalog rebuild"));
+    assert!(!synced_docs.contains("Rebuild catalog rows"));
     assert!(!synced_docs.contains(".opensymphony/memory/issues"));
 
     let help = run(repo.path(), ["memory", "reindex", "--help"]);
@@ -712,7 +714,7 @@ fn memory_init_creates_private_config_and_gitignore_policy() {
     assert!(
         !repo
             .path()
-            .join(".opensymphony/memory/memory.duckdb")
+            .join(".opensymphony/memory/memory.lbug")
             .exists()
     );
 
@@ -951,7 +953,7 @@ fn memory_admin_commands_can_use_mcp_endpoint() {
         r#"{"jsonrpc":"2.0","id":"opensymphony-cli","result":{"findingCount":0,"findings":[]}}"#,
         r#"{"jsonrpc":"2.0","id":"opensymphony-cli","result":{"findingCount":0,"findings":[]}}"#,
         r#"{"jsonrpc":"2.0","id":"opensymphony-cli","result":{"outputPath":"public-okf","visibility":"public","copiedFiles":["issues/COE-123.md"],"skippedPrivateFiles":[],"findingCount":0}}"#,
-        r#"{"jsonrpc":"2.0","id":"opensymphony-cli","result":{"sourcePath":"incoming-okf","targetPath":".opensymphony/memory","copiedFiles":["issues/COE-500.md"],"findingCount":0,"reindex":{"issueCount":1,"warningCount":0,"indexPath":".opensymphony/memory/memory.duckdb","markdownIndexes":[]}}}"#,
+        r#"{"jsonrpc":"2.0","id":"opensymphony-cli","result":{"sourcePath":"incoming-okf","targetPath":".opensymphony/memory","copiedFiles":["issues/COE-500.md"],"findingCount":0,"reindex":{"issueCount":1,"warningCount":0,"indexPath":".opensymphony/memory/memory.lbug","markdownIndexes":[]}}}"#,
     ]);
 
     let output = Command::new(env!("CARGO_BIN_EXE_opensymphony"))
@@ -2136,15 +2138,28 @@ fn write_executable(path: std::path::PathBuf, contents: &str) {
 }
 
 fn archive_status(repo: &std::path::Path, issue_key: &str) -> String {
-    let connection = Connection::open(repo.join(".opensymphony/memory/memory.duckdb"))
-        .expect("memory index should open");
-    connection
-        .query_row(
-            "SELECT archive_status FROM issues WHERE issue_key = ?",
-            [issue_key],
-            |row| row.get::<_, String>(0),
-        )
-        .expect("archive status should exist")
+    let db = lbug::Database::new(
+        repo.join(".opensymphony/memory/memory.lbug"),
+        lbug::SystemConfig::default()
+            .buffer_pool_size(128 << 20)
+            .read_only(true),
+    )
+    .expect("read archive flag");
+    let c = lbug::Connection::new(&db).expect("read archive flag");
+    let mut q = c
+        .prepare("MATCH (v:Capture {workKey:$key}) WHERE v.active RETURN v.archived")
+        .expect("read archive flag");
+    let row = c
+        .execute(&mut q, vec![("key", lbug::Value::String(issue_key.into()))])
+        .expect("read archive flag")
+        .next()
+        .expect("read archive flag")
+        .expect("read archive flag");
+    if matches!(row[0], lbug::Value::Bool(true)) {
+        "archived".into()
+    } else {
+        "not_archived".into()
+    }
 }
 
 struct TinyGraphqlServer {
@@ -2389,4 +2404,65 @@ prs:
       - path: crates/opensymphony-openhands/src/client.rs
         change_kind: modified
 "#
+}
+
+#[test]
+fn pr_lint_is_local_and_never_echoes_private_inputs() {
+    use std::process::Stdio;
+    let repo = TempDir::new().expect("project");
+    let lint = |body: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_opensymphony"))
+            .current_dir(repo.path())
+            .env("OPENSYMPHONY_MEMORY_ENDPOINT", "invalid-no-remote")
+            .args(["memory", "lint", "--pr-body"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(body.as_bytes())
+            .expect("draft");
+        child.wait_with_output().expect("lint")
+    };
+    let body = "### Engineering handoff\n#### Parser\n- Applies when: parsing partial files\n- Finding: Preserve fallback diagnostics\n- Next check: run the parser suite\n- Evidence: tests/parser.rs";
+    assert_success(
+        &lint("## Summary\nRoutine password reset documentation."),
+        "optional",
+    );
+    assert_success(&lint(body), "valid");
+    assert_success(
+        &lint(&format!("```md\n{body}\n```\n{body}")),
+        "ignore fenced example",
+    );
+    for bad in [
+        body.replace("Evidence:", "Proof:"),
+        body.replace("### Engineering", "## Engineering"),
+        format!("{body}\n{body}"),
+        format!("{body}\n<!-- github_pat_do_not_echo -->"),
+        format!("{body}\n## Notes\nAPI_KEY = do_not_echo"),
+        format!("{body}\n## Notes\nlinear:comment:do_not_echo"),
+        format!("{body}\n## Agent Harness Workpad\ndo_not_echo"),
+        body.replace("tests/parser.rs", "/Users/do_not_echo/tmp"),
+        body.replace(
+            "tests/parser.rs",
+            ".opensymphony/memory/issues/do_not_echo.md",
+        ),
+        body.replace("tests/parser.rs", "Bearer do_not_echo"),
+        body.replace(
+            "tests/parser.rs",
+            "https://linear.app/team/issue/do_not_echo",
+        ),
+        body.replace("tests/parser.rs", &"x".repeat(561)),
+    ] {
+        let result = lint(&bad);
+        assert_failure(&result, "invalid draft");
+        for bytes in [&result.stdout, &result.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("do_not_echo"));
+        }
+    }
+    assert_eq!(fs::read_dir(repo.path()).expect("directory").count(), 0);
 }

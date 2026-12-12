@@ -11,6 +11,9 @@ use serde::Deserialize;
 use thiserror::Error;
 use tokio::process::Command;
 
+#[path = "memory_directives.rs"]
+mod memory_directives;
+
 use super::memory_init_summary::memory_init_change_lists;
 use crate::opensymphony_cli::init_repo::{
     self, InitCommandError, ReviewProviderArg, TargetBranch, WORKFLOW_AUTOMATED_REVIEW_HEADING,
@@ -42,6 +45,15 @@ const LEGACY_BRANCH_CONTROL_PHRASES: &[&str] = &[
 
 #[derive(Debug, Args, Clone)]
 pub struct UpdateArgs {
+    #[arg(long, conflicts_with_all = ["target_branch", "code_review"],
+        help = "Install v4 memory and handoff instructions in WORKFLOW.md only, offline")]
+    memory_directives: bool,
+    #[arg(
+        long,
+        requires = "memory_directives",
+        help = "Preview the workflow additions without writing files"
+    )]
+    dry_run: bool,
     #[arg(
         long,
         value_name = "BRANCH",
@@ -66,6 +78,10 @@ impl UpdateArgs {
 
 #[derive(Debug, Error)]
 enum UpdateCommandError {
+    #[error(
+        "cannot upgrade WORKFLOW.md: {0}. Resolve the conflict and preview again with `opensymphony update --memory-directives --dry-run`"
+    )]
+    DirectiveConflict(&'static str),
     #[error("failed to determine the current working directory: {0}")]
     CurrentDir(#[source] io::Error),
     #[error("failed to build the update client: {0}")]
@@ -196,7 +212,7 @@ async fn run_update(args: UpdateArgs) -> Result<(), UpdateCommandError> {
     let current_dir = env::current_dir().map_err(UpdateCommandError::CurrentDir)?;
     println!("Updating OpenSymphony from {}", current_dir.display());
 
-    if args.workflow_settings_mode() {
+    if args.memory_directives || args.workflow_settings_mode() {
         update_workflow_settings(&current_dir, &args)?;
         println!("OpenSymphony workflow settings update complete.");
         return Ok(());
@@ -247,6 +263,9 @@ fn update_workflow_settings(
     }
 
     let workflow_path = current_dir.join("WORKFLOW.md");
+    if args.memory_directives {
+        return memory_directives::upgrade(&workflow_path, args.dry_run);
+    }
     let workflow =
         fs::read_to_string(&workflow_path).map_err(|source| UpdateCommandError::ReadFile {
             path: workflow_path.clone(),

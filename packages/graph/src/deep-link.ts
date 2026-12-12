@@ -88,7 +88,7 @@ export function parseMemoryDeepLink(url: string): MemoryDeepLink | null {
  */
 export function memoryDeepLinkForGraphNode(
   bundleId: string,
-  node: Pick<MemoryGraphNode, "kind" | "id" | "concept_id">,
+  node: Pick<MemoryGraphNode, "kind" | "id" | "concept_id" | "metrics">,
 ): string | null {
   if (node.kind === "concept" && node.concept_id) {
     return formatMemoryDeepLink({ bundleId, conceptId: node.concept_id });
@@ -97,7 +97,7 @@ export function memoryDeepLinkForGraphNode(
     // Server snapshots prefix community graph nodes ("community:area:x")
     // while the community list carries the bare id ("area:x"); links always
     // address the bare community id.
-    return formatMemoryDeepLink({ bundleId, communityId: bareCommunityId(node.id) });
+    return formatMemoryDeepLink({ bundleId, communityId: node.metrics?.community_id ?? bareCommunityId(node.id) });
   }
   if (node.kind === "bundle") {
     return formatMemoryDeepLink({ bundleId });

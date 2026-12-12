@@ -1348,6 +1348,10 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
             return Err(RunCommandError::SchedulerConfig(error));
         }
     };
+    let dispatch_log = gateway_memory_config
+        .as_ref()
+        .filter(|c| c.enabled)
+        .map(|config| tokio::spawn(observe_dispatch(config.clone(), store.subscribe())));
     let startup_terminal_issues = terminal_issue_identifiers(&bootstrap_snapshot);
     let recovered_completed_parent_captures = scheduler.completed_subtree_cleanup_identifiers();
     let mut auto_capture_completed_issues = initial_auto_capture_completed_issues(
@@ -1643,6 +1647,9 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
         }
     }
 
+    if let Some(observer) = dispatch_log {
+        observer.abort();
+    }
     server_task.abort();
     shutdown_task.abort();
     shutdown_memory_server(&mut memory_server).await?;
@@ -1651,6 +1658,71 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
     }
 
     Ok(())
+}
+
+// The scheduler remains the only authority for dispatch. Persist changes
+// off the tick path and never block an attempt on graph availability.
+async fn observe_dispatch(
+    config: crate::opensymphony_memory::MemoryConfig,
+    mut snapshots: tokio::sync::broadcast::Receiver<crate::opensymphony_domain::SnapshotEnvelope>,
+) {
+    use crate::opensymphony_memory::{DispatchObservation, record_dispatch};
+    use tokio::sync::broadcast::error::RecvError;
+    let mut prior = BTreeMap::new();
+    loop {
+        let snapshot = match snapshots.recv().await {
+            Ok(event) => event,
+            Err(RecvError::Closed) => break,
+            Err(RecvError::Lagged(n)) => {
+                warn!(skipped = n, "dispatch history missed snapshots");
+                prior.clear();
+                continue;
+            }
+        };
+        let current: BTreeMap<_, _> = snapshot
+            .snapshot
+            .issues
+            .into_iter()
+            .map(|i| {
+                let decision = DispatchObservation {
+                    issue: i.identifier.clone(),
+                    reason: i.dispatch_reason,
+                    state: format!("{} / {:?}", i.tracker_state, i.runtime_state),
+                    blockers: i.blocked_by,
+                    effective: i.last_event_at,
+                };
+                (i.identifier, decision)
+            })
+            .collect();
+        let changes: Vec<_> = current
+            .iter()
+            .filter_map(|(id, d)| {
+                if prior.get(id).is_some_and(|prev: &DispatchObservation| {
+                    prev.state == d.state && prev.reason == d.reason && prev.blockers == d.blockers
+                }) {
+                    None
+                } else {
+                    Some(d.clone())
+                }
+            })
+            .collect();
+        if !changes.is_empty() {
+            let target = config.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || record_dispatch(
+                    &target,
+                    &changes,
+                    snapshot.published_at
+                ))
+                .await,
+                Ok(Ok(()))
+            ) {
+                warn!("dispatch history unavailable, retrying on next snapshot");
+                continue;
+            }
+        }
+        prior = current;
+    }
 }
 
 async fn shutdown_memory_server(

@@ -225,7 +225,7 @@ function conceptNode(concept: VizConcept, index: number): MemoryGraphNode {
     concept_type: "concept",
     path_display: `${concept.id.replace("concept:", "concepts/")}.md`,
     tags: concept.tags,
-    timestamp: generated_at,
+    timestamp: new Date(Date.parse(generated_at) - (index % 28) * 7 * 86400000).toISOString(),
     visibility: index % 7 === 3 ? "public" : "private",
     freshness: index % 23 === 11 ? "stale" : "current",
     warning_count: index % 29 === 17 ? 1 : 0,
@@ -604,6 +604,18 @@ const codeCommunity = {
   symbol_count: 0,
 };
 
+// Keep the overview aggregate-only and exercise cross-directory links
+// without inflating the file and symbol detail requests.
+const atlasGroups = [
+  { name: "crates", language: "rust", paths: ["memory", "gateway", "domain", "orchestrator", "control", "cli", "workspace", "code-intel"].map(n => "crates/opensymphony-" + n) },
+  { name: "apps", language: "typescript", paths: ["apps/web", "apps/desktop", "apps/desktop/src"] },
+  { name: "tests", language: "rust", paths: ["tests/support", "tests/fixtures", "crates/opensymphony-orchestrator/tests", "packages/ui-core/__tests__"] },
+  { name: "tools", language: "python", paths: ["tools/offline-memory-extract", "scripts/validation", "scripts/linear"] },
+];
+const atlasCommunities = atlasGroups.map(({name,paths}) => ({
+  id: `dir:${name}`, label: name, symbol_count: 0, node_ids: [`community:${name}`,...paths.map(path => "directory:" + path)],
+}));
+
 export const codeGraphFixtureSnapshots: CodeGraphSnapshot[] = [
   {
     schema_version: codeGraphSchemaVersion,
@@ -614,12 +626,25 @@ export const codeGraphFixtureSnapshots: CodeGraphSnapshot[] = [
       codeNode("community:packages", "community", "packages", "typescript", "current", 0, "dir:packages"),
       codeNode("directory:packages/graph", "directory", "packages/graph", null, "current", 1, "dir:packages"),
       codeNode("directory:packages/ui-core", "directory", "packages/ui-core", null, "stale", 1, "dir:packages"),
+      ...atlasGroups.flatMap(({name,language,paths}) => [
+        codeNode("community:"+name, "community", name, language, "current", paths.length, "dir:"+name),
+        ...paths.map(path => codeNode("directory:"+path, "directory", path, language, "current", 1, "dir:"+name)),
+      ]),
     ],
     edges: [
       codeEdge("atlas:community-graph", "contains", "community:packages", "directory:packages/graph", "exact"),
       codeEdge("atlas:community-ui", "contains", "community:packages", "directory:packages/ui-core", "syntactic"),
+      ...atlasGroups.flatMap(({name,paths}) => paths.map(path =>
+        codeEdge("atlas:"+path,"contains","community:"+name,"directory:"+path,"exact"))),
+      ...[
+        ["apps/desktop","packages/ui-core"],["apps/web","packages/ui-core"],
+        ["packages/ui-core","packages/graph"],["crates/opensymphony-gateway","crates/opensymphony-memory"],
+        ["crates/opensymphony-memory","crates/opensymphony-code-intel"],
+        ["crates/opensymphony-orchestrator/tests","crates/opensymphony-orchestrator"],
+        ["packages/ui-core/__tests__","packages/ui-core"],
+      ].map(([from,to]) => codeEdge(`ref:${from}:${to}`,"references","directory:"+from,"directory:"+to,"syntactic")),
     ],
-    communities: [codeCommunity],
+    communities: [codeCommunity,...atlasCommunities],
     truncation: { nodes_dropped: 13, edges_dropped: 18, reason: "directory aggregation" },
     filters_applied: ["aggregate:directory"],
     generated_at: "2026-07-04T00:00:00Z",

@@ -9,6 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../../package-lock.json");
     println!("cargo:rerun-if-changed=../../../packages/api-client/src");
     println!("cargo:rerun-if-changed=../../../packages/gateway-schema/src");
+    println!("cargo:rerun-if-changed=../../../packages/graph/src");
     println!("cargo:rerun-if-changed=../../../packages/state/src");
     println!("cargo:rerun-if-changed=../../../packages/ui-core/src");
 

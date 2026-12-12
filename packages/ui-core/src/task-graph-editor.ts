@@ -49,13 +49,9 @@ export function buildRuntimeOverlay(
     badges.push("retry");
   }
 
-  // Validation status is inferred from run outcome when not explicit.
-  let validationStatus: TaskGraphRuntimeOverlay["validation_status"] = "unknown";
-  if (status === "released" && releaseReason === "completed") {
-    validationStatus = "passed";
-  } else if (status === "released" && releaseReason && releaseReason !== "completed" && releaseReason !== "tracker_terminal") {
-    validationStatus = "failed";
-  }
+  // Execution completion alone cannot attest to validation.
+  const check = node.runtime_overlay?.validation_status;
+  const validationStatus = check === "passed" || check === "failed" || check === "pending" ? check : "unknown";
   if (validationStatus !== "unknown") badges.push("validation");
 
   return {

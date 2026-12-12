@@ -374,15 +374,16 @@ describe("live refresh vs. user navigation", () => {
     const transport = buildGatedTransport();
     const { root, handle } = await mountApp(transport);
 
+    const staleFile = root.querySelector<HTMLElement>("[data-testid='changed-file-item'][data-path='src/other.ts']");
+    expect(staleFile).not.toBeNull();
     // Freeze RUN-B's detail read so opening node-b hangs mid-flight.
     transport.gateRunDetailFor("RUN-B");
     root.querySelector<HTMLElement>("[data-node-id='node-b']")!.click();
     await flushUntil(() => transport.runDetailGateHits >= 1);
 
-    // While RUN-B is loading, RUN-A's changed files are still on screen;
-    // clicking one used to bump the shared epoch and abort the open.
-    const staleFile = root.querySelector<HTMLElement>("[data-testid='changed-file-item'][data-path='src/other.ts']");
-    expect(staleFile).not.toBeNull();
+    // The previous run is removed synchronously. Even a queued click
+    // against its detached button cannot cancel the new detail request.
+    expect(root.contains(staleFile)).toBe(false);
     staleFile!.click();
     await flushAsync();
 

@@ -210,7 +210,7 @@ pub struct MemoryGraphNodeMetrics {
 }
 
 /// One page of completed tasks projected from the memory catalog (primary
-/// source: DuckDB issue capsules) merged with orchestrator-known completed
+/// source: LadybugDB issue capsules) merged with orchestrator-known completed
 /// issues that have not been captured yet. Serves the task graph's
 /// "Completed" pane without touching the Linear API.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

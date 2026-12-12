@@ -14,22 +14,10 @@ acceleration path, or a future managed installer/update path.
 
 ## Current decision
 
-Keep `cargo install opensymphony` turnkey for normal users. The CLI package uses
-bundled DuckDB by default so first-time users do not need to install a native
-DuckDB library or configure dynamic loader paths. OpenSymphony 2.11.0 and newer
-require Rust 1.97.1; older CLI installations can cross that toolchain boundary
-with `rustup update stable` followed by
-`cargo +stable install opensymphony --locked`.
-
-Keep system-linked or downloaded DuckDB as an optimization path:
-
-- OpenSymphony contributors on the macOS/Homebrew development host use the
-  system-linked repository aliases documented in [Development Guide](DEVELOPMENT.md).
-- Power users may opt into system-linked DuckDB when they are willing to manage
-  the native library and runtime loader path themselves.
-- Downloaded prebuilt DuckDB remains the portable fallback for contributors who
-  do not have the expected system library.
-- Release-sensitive validation still includes the default bundled path.
+The root CLI statically links LadybugDB. The workspace selects native release
+`0.23.1` to match its Rust bindings. Keep the library, headers and dependency
+lockfile together for repeatable builds. The [upgrade guide](graph-upgrade.md)
+covers the separate offline extraction tool and the cutover procedure.
 
 The CLI also exposes `opensymphony app`, with visible alias
 `opensymphony desktop`, as a lazy desktop launcher. It verifies a cached desktop
@@ -110,23 +98,11 @@ root defaults to `~/.opensymphony/desktop`, while `--install-path <dir>` and
 beneath it. Interactive update prompts default to yes; non-TTY runs do not
 prompt and update by default unless `--no-update` is supplied.
 
-Do not make downloaded prebuilt DuckDB the default `cargo install` path until a
-managed installer or equivalent runtime-library strategy owns native library
-placement, loader configuration, health checks, and rollback.
-
 ## Why a managed installer exists
 
-The downloaded prebuilt DuckDB mode reduces compile time, but it introduces a
-runtime packaging concern. Cargo can compile against a downloaded native
-library, yet a binary installed by Cargo is only the executable. It does not
-also install `libduckdb` into a stable application-owned runtime location, and
-it does not by itself guarantee that the OS dynamic loader can find the
-library.
-
-That makes raw `cargo install` a poor place to own native runtime distribution.
-A managed installer can make the dependency graph explicit and can install,
-verify, update, and remove native runtime assets alongside OpenSymphony
-components.
+The installer verifies platform artifacts, installs optional components and
+coordinates updates with offline graph backups. Distribution tests must
+exercise the packaged executable on clean hosts.
 
 ## Future product shape
 
@@ -141,7 +117,7 @@ The installer should let the user select components:
 | Desktop client | Tauri shell and shared frontend for local or hosted profiles | Desktop webview/runtime requirements |
 | Web app server | Gateway-served browser client or local static web server | None beyond the OpenSymphony host if bundled there |
 | Orchestrator host | `opensymphony run`, gateway, workspace manager, OpenHands supervisor | Rust executable, OpenHands tooling, optional managed Python/uv |
-| Memory server | Local memory MCP server and DuckDB-backed index | DuckDB native runtime |
+| Memory server | Local memory MCP server and LadybugDB-backed index | LadybugDB native runtime |
 | OpenHands tooling | Pinned local agent-server bundle | Python/uv and pinned OpenHands server assets |
 
 The desktop and web clients must remain clients. They can start or connect to a
@@ -160,33 +136,14 @@ architecture:
 - The web client connects to a configured gateway URL.
 - The memory server is part of the host/runtime component, not the UI-only
   components.
-- DuckDB is a memory-server dependency and should be absent from UI-only
+- LadybugDB is a memory-server dependency and should be absent from UI-only
   installs unless the selected profile also installs a local host.
 
-## DuckDB distribution requirements
+## Native graph distribution requirements
 
-A managed installer that chooses non-bundled DuckDB must own all of the
-following:
-
-- Select the exact DuckDB runtime version compatible with the OpenSymphony
-  build.
-- Install the native library into an application-owned location.
-- Configure the executable so the OS dynamic loader can find that library.
-- Verify the memory database can be opened before reporting success.
-- Detect a missing or incompatible DuckDB runtime during `doctor`.
-- Update DuckDB and OpenSymphony together or refuse an unsafe partial update.
-- Roll back both executable and native runtime assets after a failed update.
-- Avoid exposing the memory database or admin token through client-only
-  components.
-
-The installer may use different platform mechanisms:
-
-- macOS: signed `.app`, `.pkg`, or command-line package with notarization,
-  stable library placement, and rpath or loader-path configuration.
-- Windows: signed installer or MSIX with `duckdb.dll` placed beside the
-  executable or in an application-owned runtime directory.
-- Linux: signed archive, AppImage, `.deb`, `.rpm`, or tarball with an explicit
-  library directory and wrapper or rpath strategy.
+Verify the platform archive digest, OpenSSL linkage, cold start and memory
+commands on a clean host for each supported architecture. Retain a versioned
+backup for a restore rehearsal. Ship the offline extractor separately.
 
 ## Update strategy
 
@@ -203,10 +160,8 @@ A future managed update path should be staged:
    managed.
 3. For installer-managed installs, update the selected components and their
    native dependencies together.
-4. For Cargo-managed installs, keep using the bundled default unless the user
-   explicitly selected a power-user system-linked build.
-5. Only after the managed path is proven should non-bundled DuckDB become a
-   default for normal user installs.
+4. For Cargo-managed installations, keep the native release pinned to the Rust
+   binding and verify the newly installed binary before switching instances.
 
 This staging matters because existing users run the updater from the version
 they already have. They cannot rely on new updater behavior until they first
@@ -232,36 +187,9 @@ it should not pretend that local process execution has hosted isolation.
 
 ## Current landing guidance
 
-For normal users:
-
-- Keep the default bundled DuckDB path.
-- Install with `cargo install opensymphony`.
-- Update with `opensymphony update`.
-- Do not require a system DuckDB package.
-
-For power users who want faster native builds and accept manual setup:
-
-- Install DuckDB through the platform package manager or from DuckDB release
-  artifacts.
-- On Homebrew, use `brew install duckdb` and `brew pin duckdb`. Homebrew does
-  not currently provide a versioned `duckdb@...` formula.
-- Build OpenSymphony with `--no-default-features --features duckdb-prebuilt`.
-- Set `DUCKDB_LIB_DIR` and `DUCKDB_INCLUDE_DIR` at build time.
-- Keep the matching library directory on the OS runtime loader path when
-  running the installed binary.
-- Update by repeating the same Cargo install command before running
-  `opensymphony update` for target-repo template refresh.
-- Verify `opensymphony memory status` or a focused memory command before using
-  the build for real work.
-
-For OpenSymphony contributors:
-
-- Prefer the system-linked repository aliases for iterative checks on the
-  macOS/Homebrew host.
-- Use the downloaded prebuilt aliases as the portable fallback.
-- Run default bundled validation before release-sensitive or packaging changes.
-- Do not use a shared target directory across independent agent workspaces
-  unless the task explicitly accepts that isolation tradeoff.
+Run the default build, test and lint checks. Check the CLI and desktop versions
+together with the desktop release dry run. Record installed bytes and native
+linkage, then verify a clean archive import and graph reopen.
 
 ## Open questions
 
@@ -274,5 +202,5 @@ For OpenSymphony contributors:
   manager that originally installed OpenSymphony?
 - Should the memory server eventually ship as a separately versioned local
   service when hosted mode is not selected?
-- Which health check should be the release gate for managed DuckDB runtime
+- Which health check should be the release gate for managed LadybugDB runtime
   compatibility?

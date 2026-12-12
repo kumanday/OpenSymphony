@@ -2329,6 +2329,79 @@ where
                 )
             })
             .collect();
+        // Explain the scheduling constraints observed at this snapshot.
+        // This projection never claims a slot or changes queue order.
+        for item in &snapshot.issues {
+            let key = item.issue.id.as_str();
+            let state = normalized_state_name(&item.issue.state.name);
+            let reason = match item.runtime.state {
+                SchedulerStatus::Running => "Running".to_owned(),
+                SchedulerStatus::Claimed => "Worker slot reserved".to_owned(),
+                SchedulerStatus::Released => item
+                    .runtime
+                    .release_reason
+                    .as_ref()
+                    .map_or_else(|| "Released".to_owned(), |r| format!("Released ({r:?})")),
+                _ if item.issue.state.category != IssueStateCategory::Active => {
+                    "Tracker state is outside the active set".to_owned()
+                }
+                _ if item
+                    .issue
+                    .repository_binding
+                    .as_ref()
+                    .is_some_and(|b| b.resolved_binding().is_none()) =>
+                {
+                    "Resolve repository binding".to_owned()
+                }
+                _ if let Some(reason) = snapshot
+                    .hierarchy
+                    .get(key)
+                    .and_then(|h| h.blocked_reason.as_ref()) =>
+                {
+                    format!("Parent integration pending ({reason})")
+                }
+                _ if item.issue.blocked_by.iter().any(|b| {
+                    b.state
+                        .as_deref()
+                        .is_none_or(|s| !matches_state_name(s, &self.config.terminal_states))
+                }) =>
+                {
+                    "Waiting for dependency completion".to_owned()
+                }
+                _ if item
+                    .issue
+                    .sub_issues
+                    .iter()
+                    .any(|s| !matches_state_name(&s.state, &self.config.terminal_states)) =>
+                {
+                    "Waiting for child issues".to_owned()
+                }
+                _ if let Some(retry) = item.retry.as_ref().filter(|r| r.due_at > generated_at) => {
+                    format!(
+                        "Retry in {}s ({:?})",
+                        (retry.due_at.as_u64() - generated_at.as_u64()).div_ceil(1000),
+                        retry.reason
+                    )
+                }
+                _ if self.worker_metadata.len() >= self.config.max_concurrent_agents as usize => {
+                    format!(
+                        "Agent capacity full ({}/{})",
+                        self.worker_metadata.len(),
+                        self.config.max_concurrent_agents
+                    )
+                }
+                _ if let Some(limit) =
+                    state_limit_for(&self.config.max_concurrent_agents_by_state, &state)
+                        .filter(|limit| {
+                            self.running_count_for_normalized_state(&state) >= *limit as usize
+                        }) =>
+                {
+                    format!("State capacity full ({limit}/{limit})")
+                }
+                _ => "Awaiting scheduler evaluation".to_owned(),
+            };
+            snapshot.dispatch_reasons.insert(key.to_owned(), reason);
+        }
         snapshot
     }
 

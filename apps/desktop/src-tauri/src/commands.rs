@@ -1023,6 +1023,60 @@ pub async fn dashboard_snapshot(
     gateway_get_json(state, "/api/v1/dashboard/snapshot").await
 }
 
+/// The webview never receives the operator credential. Only the explicitly
+/// pinned loopback instance can accept a local administration request.
+#[command]
+pub async fn memory_administration(
+    state: tauri::State<'_, RwLock<GatewayConnection>>,
+    request: serde_json::Value,
+) -> CommandResult<serde_json::Value> {
+    let denied = || DesktopError::Gateway {
+        message: "Local memory administration is unavailable".into(),
+    };
+    let base = state.read().await.base_url.clone();
+    let pin = std::env::var("OPENSYMPHONY_GRAPH_ADMIN_URL")
+        .unwrap_or_else(|_| DEFAULT_GATEWAY_HTTP_URL.to_owned());
+    let url = url::Url::parse(&pin).map_err(|_| denied())?;
+    if base.trim_end_matches('/') != pin.trim_end_matches('/')
+        || !matches!(url.scheme(), "http" | "https")
+        || url.host_str() != Some("127.0.0.1")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(denied());
+    }
+    let token = std::env::var("OPENSYMPHONY_MEMORY_ADMIN_TOKEN")
+        .ok()
+        .filter(|v| v.len() >= 24)
+        .ok_or_else(denied)?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| denied())?;
+    let response = client
+        .post(
+            url.join("/api/v1/memory/administration")
+                .map_err(|_| denied())?,
+        )
+        .bearer_auth(token)
+        .json(&request)
+        .send()
+        .await
+        .map_err(|_| denied())?
+        .error_for_status()
+        .map_err(|_| denied())?;
+    let value = response.json().await.map_err(|_| denied())?;
+    if state.read().await.base_url != base {
+        return Err(denied());
+    }
+    Ok(value)
+}
+
 /// List memory graph bundles through the active gateway.
 #[command]
 pub async fn memory_bundles(
@@ -1778,6 +1832,7 @@ mod tests {
             harness_profiles: vec![HarnessProfileCapability {
                 harness: "acp".into(),
                 profile_id: "local-acp".into(),
+                operations: Vec::new(),
                 preflight_ready: true,
                 unavailable_reason: None,
             }],
@@ -1803,9 +1858,11 @@ mod tests {
                 request.push_str(&line);
             }
             assert!(request.starts_with("GET /api/v1/capabilities "));
-            assert!(request
-                .to_ascii_lowercase()
-                .contains("authorization: bearer test-token"));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer test-token")
+            );
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
         let state = RwLock::new(GatewayConnection {
