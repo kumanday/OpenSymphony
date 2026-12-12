@@ -34,6 +34,18 @@ struct OfflineArchive {
     records: Vec<ImportRecord>,
     snapshots: Vec<ImportedSnapshot>,
 }
+// A terminal envelope can add a run-qualified repository scope alongside
+// the canonical one. Its suffix is provenance, never another repository.
+fn repository_scope_for(id: &str, repository: &str) -> bool {
+    id == repository
+        || id
+            .strip_prefix(repository)
+            .and_then(|s| s.strip_prefix('@'))
+            .is_some_and(|run| {
+                !run.is_empty() && !run.contains('@') && !run.contains(char::is_whitespace)
+            })
+}
+
 fn migration_sources(root: &Path) -> Result<OfflineArchive, MemoryError> {
     let manifest = root.join("manifest.json");
     if root.is_symlink() || manifest.is_symlink() {
@@ -95,9 +107,14 @@ fn migration_sources(root: &Path) -> Result<OfflineArchive, MemoryError> {
                 .source_scope_refs
                 .keys()
                 .any(|owner| owner != &record.owner)
-            || issue.scope_refs.iter().any(|scope| {
-                scope.kind == KnowledgeScopeKind::Repository && scope.id != record.repository
-            })
+            || issue
+                .scope_refs
+                .iter()
+                .chain(issue.source_scope_refs.values().flatten())
+                .any(|scope| {
+                    scope.kind == KnowledgeScopeKind::Repository
+                        && !repository_scope_for(&scope.id, &record.repository)
+                })
             || issue.source_refs.iter().any(|r| {
                 r.repo_id
                     .as_ref()

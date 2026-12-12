@@ -133,7 +133,25 @@ fn graph_transaction_rollback_and_archive_integrity() {
     let config = config_for(tmp.path());
     let root = tmp.path().join("archive");
     fs::create_dir(&root).expect("graph fixture");
-    let records=seed_json!([{"owner":"archive","repository":"github:team/app","archived":true,"capture":archived_capture("TEAM-1")}]).to_string();
+    let mut item = archived_capture("TEAM-1");
+    for id in ["github:team/app", "github:team/app@run-27"] {
+        item.issue.scope_refs.push(KnowledgeScope {
+            kind: KnowledgeScopeKind::Repository,
+            id: id.into(),
+            label: None,
+        });
+    }
+    item.issue
+        .source_scope_refs
+        .insert("archive".into(), item.issue.scope_refs.clone());
+    for invalid in [
+        "github:team/app-other@run-27",
+        "github:team/app@",
+        "github:team/other@run-27",
+    ] {
+        assert!(!repository_scope_for(invalid, "github:team/app"));
+    }
+    let records=seed_json!([{"owner":"archive","repository":"github:team/app","archived":true,"capture":item}]).to_string();
     let manifest = seed_json!({"version":1,"repository":"github:team/app","issues":1,"files":{"records.json":sha256_hex(&records)}});
     fs::write(root.join("manifest.json"), manifest.to_string()).expect("graph fixture");
     fs::write(root.join("records.json"), b"[]").expect("graph fixture");
@@ -147,6 +165,11 @@ fn graph_transaction_rollback_and_archive_integrity() {
         );
     }
     assert!(migrate_graph(&config, &root, "activate").is_err());
+    let restored = load_captures(&config, Some("TEAM-1")).expect("restored");
+    assert_eq!(
+        restored[0].issue.source_scope_refs["archive"][1].id,
+        "github:team/app@run-27"
+    );
     let db = open_index(&config).expect("open graph for writing");
     let failed: Result<(), MemoryError> = db.write(|c| {
         archived_capture("TEAM-2").insert(c, "archive", "github:team/app")?;

@@ -134,15 +134,16 @@ def extract(db, output, repository, source_repo):
                 scopes.append(dict(kind="repository", id=repository))
             if not any(s["kind"] == "work_item" for s in scopes):
                 scopes.append(dict(kind="work_item", id=key))
-            # Apply only the explicitly confirmed repository alias.
-            for scope in scopes:
-                if scope["kind"] == "repository" and scope["id"] == source_repo:
-                    scope["id"] = repository
+            # Preserve immutable run envelopes when mapping an explicit alias.
             source_scopes = scope_index.get(concept, {owner: scopes})
-            for refs in source_scopes.values():
-                for scope in refs:
-                    if scope["kind"] == "repository" and scope["id"] == source_repo:
-                        scope["id"] = repository
+            if source_repo and source_repo != repository:
+                for refs in [scopes, *source_scopes.values()]:
+                    for scope in refs:
+                        if scope["kind"] != "repository":
+                            continue
+                        name = scope["id"]
+                        if name == source_repo or name.startswith(source_repo + "@"):
+                            scope["id"] = repository + name[len(source_repo):]
             if len(owners) > 1 and set(owners) != set(source_scopes):
                 raise ValueError(f"Unverified source ownership on {key}")
             if len(owners) > 1:
