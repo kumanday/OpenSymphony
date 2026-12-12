@@ -80,6 +80,32 @@ reviewer accuracy, transfer to real downstream tasks or model benefit.
 The [pilot protocol](specs/semantic-project-memory.md) calls for independent
 historical questions and blind human scoring.
 
+## Adoption across repositories
+
+Build the CLI and supply a local checkout of the matching
+[template](https://github.com/kumanday/OpenSymphony-template/pull/9). Use
+Python 3.11 or later, Git and the DuckDB CLI on the offline test host.
+
+```sh
+OPENSYMPHONY_TEMPLATE_DIR=/path/to/OpenSymphony-template \
+  python3 -B tools/offline-memory-extract/test_adoption.py -v
+python3 -B tools/offline-memory-extract/test_seed.py
+```
+
+The first suite initializes a disposable repository through a loopback
+template server. It checks the selected branch, unchanged repeat upgrade,
+private files, workpad and merged PR fields, retrieval through a saved
+dependency and public topic output. A second repository has a customized
+workflow and a checkpointed DuckDB fixture. Preview and repeated application
+preserve the project steps. The four migration phases recover the archived
+issue in LadybugDB and leave the original checksum unchanged.
+
+The recovery suite substitutes a GitHub CLI fixture and runs without a
+Linear credential. It tests late structured entries, rejected sensitive
+content, missing links, review gating and retrieval after approval. These
+tests use synthetic workpads and provider responses. They make no live
+tracker writes or claims about production adoption.
+
 ## Local verification
 
 Run these from the repository root with the pinned native dependency.
@@ -115,12 +141,13 @@ still fail functional assertions.
 
 | Check | Local result |
 | --- | --- |
-| Rust with locked dependencies | 2,273 passed, 11 ignored, zero failures |
+| Rust with locked dependencies | 2,278 passed, 11 ignored, zero failures |
 | Formatting and all-target Clippy | Passed with warnings denied |
 | Desktop Tauri release tests | 42 unit and 5 integration tests passed |
 | Type checking, web and desktop builds | Passed |
 | Jest with Chromium | 770 passed in 45 suites |
-| Synthetic recovery and provider fixtures | All four passed with the release CLI |
+| Synthetic recovery and provider fixtures | Four passed with the local v4 CLI |
+| Fresh and existing project adoption | Both disposable repository tests passed |
 | Manifest | 36 tasks in nine milestones and 16 dependency waves |
 | Installer | Version 4.0.0, fresh cache and second verification passed on macOS arm64 |
 
