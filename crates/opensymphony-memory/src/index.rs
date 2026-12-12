@@ -938,26 +938,29 @@ fn refresh_memory_index_from_okf_inner(
         // Local captures store the entire Markdown under a hash of the
         // source evidence. OKF instead keys on the Markdown digest. Carry
         // over an exact observation only for the same owner and bytes.
-        let mut observations = BTreeMap::new();
+        let mut originals = BTreeMap::new();
         for row in run_query(
             c,
             "MATCH (v:Capture {owner:$owner}) WHERE v.active RETURN v.payload,v.observed",
             vec![("owner", param(owner))],
         )? {
             let prior: StoredCapture = serde_json::from_str(string_col(&row[0])?)?;
-            let issue = prior.issue;
-            let at = string_col(&row[1])?.to_owned();
-            observations.insert((issue.issue_key.clone(), issue.source_hash), at.clone());
-            if rebuilding_local {
-                observations.insert((issue.issue_key, sha256_hex(&issue.body)), at);
-            }
+            originals.insert(
+                prior.issue.issue_key.clone(),
+                (prior, string_col(&row[1])?.to_owned()),
+            );
         }
         for record in &mut records {
-            let issue = &mut record.issue;
-            if let Some(at) =
-                observations.get(&(issue.issue_key.clone(), issue.source_hash.clone()))
-            {
-                issue.captured_at = at.clone();
+            let Some((prior, at)) = originals.remove(&record.issue.issue_key) else {
+                continue;
+            };
+            if rebuilding_local && sha256_hex(&prior.issue.body) == record.issue.source_hash {
+                // This is the original live Markdown, byte for byte. Keep
+                // the source identity, claim edges and richer PR evidence.
+                *record = prior;
+                record.issue.captured_at = at;
+            } else if prior.issue.source_hash == record.issue.source_hash {
+                record.issue.captured_at = at;
             }
         }
         for mut src in sources {

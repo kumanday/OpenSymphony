@@ -1262,6 +1262,28 @@ fn okf_completion_does_not_backdate_observation() {
     };
     let plan = plan_capture(&cfg, &input, &selection, true, false).expect("capture");
     write_capture_plan(&cfg, &plan, false).expect("write");
+    let original = load_captures(&cfg, Some("COE-123"))
+        .expect("source")
+        .pop()
+        .expect("capture");
+    let id = keyed_id(&[
+        &live_capture_owner(None),
+        &original.issue.concept_id,
+        &original.issue.source_hash,
+    ]);
+    let excerpt = SourceExcerpt {
+        locator: "https://github.com/team/app/pull/3".into(),
+        revision: "head".into(),
+        origin: "fixture".into(),
+        context: Default::default(),
+        text: "Warning: Retain reconnect diagnostics until the handshake completes".into(),
+    };
+    let note = local_findings(&excerpt).pop().expect("note");
+    let revision = open_index(&cfg)
+        .expect("write")
+        .write(|c| record_lesson(c, &id, &excerpt, &note))
+        .expect("proposal");
+    review_guidance(&cfg, "accept", Some(&revision), None).expect("accept");
     let observed = load_captures(&cfg, Some("COE-123")).expect("capture")[0]
         .issue
         .captured_at
@@ -1269,6 +1291,12 @@ fn okf_completion_does_not_backdate_observation() {
     for _ in 0..2 {
         refresh_memory_index_from_okf(&cfg, &cfg.memory_root).expect("reindex");
         let capture = &load_captures(&cfg, Some("COE-123")).expect("capture")[0].issue;
+        assert_eq!(capture.source_hash, original.issue.source_hash);
+        assert!(
+            brief(&cfg, "COE-123")
+                .expect("brief")
+                .contains(&note.finding)
+        );
         assert_eq!(capture.captured_at, observed);
         assert_eq!(
             capture
@@ -1281,6 +1309,7 @@ fn okf_completion_does_not_backdate_observation() {
             graph_history(&cfg, "COE-123", completed + chrono::Duration::days(1)).expect("history");
         assert_eq!(history, seed_json!([]));
     }
+    review_guidance(&cfg, "retire", Some(&revision), None).expect("review after reindex");
     let before = Utc::now();
     let destination = TempDir::new().expect("destination");
     let cfg = config_for(destination.path());
