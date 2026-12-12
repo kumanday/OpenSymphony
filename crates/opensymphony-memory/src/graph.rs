@@ -179,6 +179,8 @@ pub fn memory_graph_snapshot_with_options(
                     &redact_for_dto(config, &claim.finding),
                     Some(bundle_id),
                 );
+                node.frontmatter_summary
+                    .insert("work_item".to_owned(), seed_json!(string_col(&row[0])?));
                 node.concept_type = Some(claim.kind);
                 node.visibility = Some(MemoryGraphVisibility::Private);
                 node.timestamp = Some(string_col(&row[5])?.into());
@@ -268,10 +270,14 @@ pub fn memory_graph_snapshot_with_options(
                 visibility: Some(visibility_dto(issue.visibility)),
                 freshness: Some(freshness_dto(issue.freshness)),
                 warning_count: issue.warning_count,
-                frontmatter_summary: frontmatter
-                    .as_ref()
-                    .map(|view| view.primary.clone())
-                    .unwrap_or_default(),
+                frontmatter_summary: {
+                    let mut fields = frontmatter
+                        .as_ref()
+                        .map(|view| view.primary.clone())
+                        .unwrap_or_default();
+                    fields.insert("work_item".to_owned(), seed_json!(&issue.issue_key));
+                    fields
+                },
                 unknown_frontmatter: frontmatter
                     .as_ref()
                     .map(|view| view.unknown.clone())

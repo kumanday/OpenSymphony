@@ -22,6 +22,9 @@ pub(super) struct GraphAdmin {
 #[serde(deny_unknown_fields)]
 pub(super) struct Command {
     action: String,
+    issue: Option<String>,
+    path: Option<String>,
+    as_of: Option<chrono::DateTime<chrono::Utc>>,
     repository: Option<String>,
     job: Option<String>,
     revision: Option<String>,
@@ -108,6 +111,12 @@ async fn apply(
     command: Command,
 ) -> Result<Value, MemoryError> {
     match command.action.as_str() {
+        "investigate" => crate::opensymphony_memory::graph_investigation(
+            &config,
+            command.issue.as_deref(),
+            command.repository.as_deref().zip(command.path.as_deref()),
+            command.as_of.unwrap_or_else(chrono::Utc::now),
+        ),
         "list" => {
             let mut claims = review_guidance(&config, "list", None, None)?;
             let rows = claims.as_array_mut().ok_or_else(invalid)?;

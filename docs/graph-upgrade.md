@@ -270,3 +270,19 @@ documentation sync. Selecting an issue for sync rebuilds the affected
 topics from all active contributors. Private capsules supply only their
 issue identifier and leading PR number to public summaries. Private
 topics can include current accepted guidance.
+
+### Investigate as of a date
+
+`opensymphony memory history TEAM-17 --as-of 2026-12-01T23:59:59Z`
+returns observations in chronological order. With local administration
+configured, choose **Trace project history** on a task, memory concept or
+code file. The file lookup follows the repository and path together. The
+reader shows up to 12 tasks and the latest 80 observations for each. Choose
+a cutoff and a comparison date to mark newer events. A recorded symbol
+lists the observed revision. Opening a link takes you to the current graph.
+
+Dispatch history observes published control-plane transitions. A gap in
+the subscriber stream triggers a warning and a fresh comparison on the
+next snapshot. An observation can postdate the underlying merge, activity
+or symbol snapshot. A changed test file identifies an investigation target.
+It supplies no execution result.

@@ -1228,15 +1228,42 @@ pub fn graph_history(
         }
         Ok(())
     };
+    for row in db.read(
+        "MATCH (o:Observation)-[:EXPLAINS]->(:WorkItem {id:$key}) RETURN o.observed,o.payload",
+        vec![("key", param(&key))],
+    )? {
+        add(
+            string_col(&row[0])?,
+            "dispatch",
+            serde_json::from_str(string_col(&row[1])?)?,
+        )?;
+    }
     for row in db.read("MATCH (:WorkItem {id:$key})-[:HAS_CAPTURE]->(c:Capture)<-[:OWNS]-(s:Source) RETURN c.id,c.observed,c.payload,s.repository",vec![("key",param(&key))])?{
         let capture:StoredCapture=serde_json::from_str(string_col(&row[2])?)?;
         let id=string_col(&row[0])?;
-        add(string_col(&row[1])?,"capture",seed_json!({"capture":id,"completed":capture.issue.completion_time,"title":capture.issue.title,"repository":string_col(&row[3])?}))?;
+        let at=string_col(&row[1])?.parse::<DateTime<Utc>>().map_err(|_| graph_error("invalid observation timestamp"))?;
+        if at > as_of {continue}
+        add(string_col(&row[1])?,"capture",seed_json!({"capture":id,"concept":capture.issue.concept_id,"completed":capture.issue.completion_time,"title":capture.issue.title,"repository":string_col(&row[3])?}))?;
+        for pr in &capture.prs {
+            add(string_col(&row[1])?,"pull_request",seed_json!({"number":pr.number,"repository":string_col(&row[3])?,"sha":pr.merge_sha,"merged":pr.merged_at}))?;
+        }
+        for file in db.read("MATCH (v:Capture {id:$id})-[:TOUCHED]->(p:CodePath)
+            RETURN DISTINCT p.repository,p.path,p.id ORDER BY p.path",vec![("id",param(id))])?{
+            let path=string_col(&file[1])?;
+            add(string_col(&row[1])?,if test_artifact(path) {"test_file"} else {"file"},seed_json!({"path":path,"repository":string_col(&file[0])?}))?;
+        }
+        for sym in db.read("MATCH (v:Capture {id:$id})-[:TOUCHED]->(p:CodePath)<-[:VERSION_OF]-(f:FileVersion)<-[:INCLUDES]-(s:Snapshot),
+            (f)-[:DECLARES]->(a:SymbolVersion)
+            WHERE s.repository=p.repository AND a.repository=p.repository
+            RETURN DISTINCT p.repository,p.path,s.observed,s.revision,a.symbolKey,a.name ORDER BY s.observed DESC,p.path,a.symbolKey",vec![("id",param(id))])?{
+            let seen=string_col(&sym[2])?.parse::<DateTime<Utc>>().map_err(|_|graph_error("invalid snapshot time"))?;
+            add(&at.max(seen).to_rfc3339(),"symbol",seed_json!({"repository":string_col(&sym[0])?,"path":string_col(&sym[1])?,"snapshotObserved":seen,"sha":string_col(&sym[3])?,"symbol":string_col(&sym[4])?,"name":string_col(&sym[5])?}))?;
+        }
         for item in db.read("MATCH (v:Capture {id:$id})-[:HAS_EXCERPT]->(p:Evidence)<-[:SUPPORTED_BY]-(r:ClaimRevision) WHERE r.owner=v.id RETURN r.id,r.observed,r.statement,p.locator,p.revision",vec![("id",param(id))])?{
             let revision=string_col(&item[0])?;
             add(string_col(&item[1])?,"proposed",seed_json!({"revision":revision,"finding":string_col(&item[2])?,"source":string_col(&item[3])?,"sha":string_col(&item[4])?}))?;
-            for action in db.read("MATCH (o:Observation {entity:$revision}) WHERE o.category='review' RETURN o.observed,o.payload",vec![("revision",param(revision))])?{
-                add(string_col(&action[0])?,"review",serde_json::from_str(string_col(&action[1])?)?)?;
+            for action in db.read("MATCH (o:Observation {entity:$revision}) WHERE o.category='review' OR o.category='feedback' RETURN o.observed,o.payload,o.category",vec![("revision",param(revision))])?{
+                add(string_col(&action[0])?,string_col(&action[2])?,serde_json::from_str(string_col(&action[1])?)?)?;
             }
         }
     }

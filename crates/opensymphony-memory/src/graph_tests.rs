@@ -558,3 +558,45 @@ fn graph_dependency_delta_is_scoped_and_bounded() {
             < 800
     );
 }
+
+#[test]
+fn graph_dispatch_and_test_evidence_respect_observation_cutoff() {
+    let tmp = TempDir::new().expect("temp");
+    let cfg = config_for(tmp.path());
+    let db = open_index(&cfg).expect("graph");
+    let mut src = archived_capture("WORK-2");
+    src.issue.changed_files.push("tests/parser.rs".into());
+    db.write(|c| src.insert(c, "owner", "github:team/app"))
+        .expect("write");
+    let start = "2026-09-10T00:00:00Z"
+        .parse::<DateTime<Utc>>()
+        .expect("date");
+    let d = DispatchObservation {
+        issue: "WORK-2".into(),
+        reason: Some("at_capacity".into()),
+        state: "pending".into(),
+        blockers: vec![],
+        effective: start - chrono::Duration::hours(1),
+    };
+    for _ in 0..2 {
+        record_dispatch(&cfg, std::slice::from_ref(&d), start).expect("dispatch");
+    }
+    let history = graph_history(&cfg, "WORK-2", start).expect("history");
+    assert_eq!(
+        history
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter(|v| v["kind"] == "dispatch")
+            .count(),
+        1
+    );
+    let prior =
+        graph_history(&cfg, "WORK-2", start - chrono::Duration::seconds(1)).expect("history");
+    assert!(!prior.to_string().contains("at_capacity"));
+    let related = |repo| {
+        graph_investigation(&cfg, None, Some((repo, "tests/parser.rs")), start).expect("related")
+    };
+    assert!(related("github:team/app").to_string().contains("test_file"));
+    assert_eq!(related("github:team/other")["items"], seed_json!([]));
+}

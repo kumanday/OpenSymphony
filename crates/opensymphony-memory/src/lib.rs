@@ -26,6 +26,7 @@ pub const TOPIC_DOC_END: &str = "<!-- END OPENSYMPHONY MANAGED MEMORY SYNC -->";
 include!("store.rs");
 include!("migration.rs");
 include!("seed.rs");
+include!("investigation.rs");
 
 #[derive(Debug, Error)]
 pub enum MemoryError {
