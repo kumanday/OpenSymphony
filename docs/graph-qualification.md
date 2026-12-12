@@ -10,10 +10,12 @@ work below. Keep the release gate open.
 ## What the rehearsal established
 
 A read-only export of the OpenSymphony project archive produced 25 digested
-files. The destination was disposable. Import, verification and activation
-ran against the same manifest, followed by a fresh process and two offline
-seed batches. The original database SHA-256 still matched both exports after
-testing. Temporary copies were removed.
+files. The [recovery drill](../tools/offline-memory-extract/rehearse.py)
+used a disposable Git checkout and the original object store for read access.
+The importer was killed twice before activation. Import, verification and
+activation then ran against the same manifest, followed by two offline
+seed batches and checkpoint verification. The original database SHA-256
+matched the export after testing.
 
 | Measure | Local observation |
 | --- | ---: |
@@ -43,63 +45,125 @@ and downstream value.
 
 ## Implementation coverage
 
-The [task checklist](graph-acceptance.md) maps each case to its verification.
+The [acceptance record](graph-acceptance.md) maps each of the 36 work items
+to its closest regression or rehearsal. The following distinctions matter
+when interpreting the checks.
 
-| Work items | Available locally | Remaining work for acceptance |
+| Scope | What the implementation verifies | Additional release evidence |
 | --- | --- | --- |
-| 910–912 | Profile and layout generation guards, selection invalidation, unconfirmed-run action gating, unknown validation status when no checks were observed | Prove revision-matched command evidence across each harness and all reconnect races |
-| 913–917 | LadybugDB binding, native schema, shared instance handle, serialized transactions, capture and source ownership, file membership, call and hint edges, CLI, MCP and gateway reads | Some code reads materialize a revision in memory. Measure bounded service queries, remote generation publication, sustained concurrent writes and all sibling-source combinations |
-| 918–919 | Separate read-only extractor, checksums, staged import, verified identities and files, fail-if-present activation | Multi-owner archives need owner-specific extraction. Test crash, disk exhaustion, backup restore, reconciliation after new writes and source-registration history |
-| 920–922 | Stored links and summaries, local Git, opt-in GitHub reads, bounded discovery, profile reservations, CLI jobs and review | Direct archive-aware Linear enrichment, desktop job management, live in-flight cancellation, billing reconciliation and live-provider qualification |
-| 923–927 | Parsed handoff nodes, quote checks, review transitions, observation log, scoped context, graph results and private docs | Full claim conflict and expiry rules, evidence authority by review disposition, usage feedback, automatic affected-topic regeneration and held-out utility evaluation |
-| 928–931 | Shared Canvas 2D scene, stable layout, pooled interactive HTML, native and overlay paint, spatial lookup, keyboard exploration, selection and camera controls | Broader accessibility checks, platform pointer and font parity, automatic paint-failure recovery and scale measurements |
-| 932–935 | Search, paging, area drill, reader, connected records, timeline highlights, code modes, confidence and snapshot comparison | Complete facet and date histogram UX, richer on-map callouts, test impact and accepted-decision annotations in code diffs |
-| 936–938 | Repository-qualified file evidence, cross-surface links, bounded paths on the visible projection, inspection history with query, dates, scroll and camera | Server-side traversal across multiple projections, precise historical symbol destinations and focus restoration through late asynchronous detail loads |
-| 939–942 | Label cap, community counts, shared in-flight tracker scans, independent refresh, scheduler snapshot reasons, local capture and review history | High-degree aggregation budgets, persisted scheduler decisions, unified historical replay and comparison across all three views |
-| 943–945 | Disposable archive rehearsal, browser checks on both paint paths and release-version dry run | Signed packaged installs, complete recovery drill, release footprint and latency measurements, held-out evaluation and cross-platform approval |
+| 910–912 | Profile and layout generation guards, selection invalidation, action gating, unknown validation without observed checks | Record revision-matched command outcomes from each live harness before reporting a passing result |
+| 913–917 | One LadybugDB engine, typed edges, serialized writers, generation-fenced read cache, native snapshot summaries and directory reads | Load-test sustained concurrent writes and full-revision detail queries on large repositories |
+| 918–919 | Offline multi-owner inventory, verified staged import, exclusive activation, checkpoint and restore | Rehearse low disk space and abrupt host loss on each shipping filesystem |
+| 920–922 | Optional read-only Linear and GitHub enrichment, local Git, extraction limits, timeout reservations, CLI and desktop controls | Validate enterprise provider policy and live metering separately from loopback tests |
+| 923–927 | Structured dependency handoffs, scoped refresh, disputes, expiry, replacements, topic rebuild and feedback | Blindly evaluate held-out historical tasks before adopting an extraction policy |
+| 928–935 | Shared Canvas 2D projection, native and overlay HTML, accessible controls, facets, dates, symbol detail, coverage and diff views | Check assistive technology, fonts and native pointer behavior on each shipping platform |
+| 936–938 | Bounded visible paths and private task-to-file-to-symbol traversal, dated evidence and investigation history | A historical entry opens the current destination. Check the recorded revision before assuming the current symbol is equivalent |
+| 939–942 | Community pages, label budget, shared requests, scheduler reasons, observation history and date comparisons | History records published changes and can have gaps if an observer falls behind |
+| 943–945 | Destructive fault tests confined to disposable copies, retrieval corpus, browser measurements and local installer checks | Distribution signing, platform matrix and production approval remain release gates |
 
-## Local test results
+## Retrieval exercise
 
-| Check | Result |
+`graph_private_transfer_corpus` builds independent synthetic predecessor and
+consumer pairs and a separate architecture set in a temporary LadybugDB
+database. The baseline has no accepted claims. It must withhold all
+20 candidate actions. After fixture review the first guidance entry must
+contain the expected action and a test locator. Each architecture query
+must return the expected rationale and PR locator in the first hit.
+Public search must return none of the private advice.
+
+All 20 dependency checks and 10 architecture checks passed. The exercise
+exposed a search tie between an exact subject and unrelated words in
+separate clauses. Phrase matches now win those ties. No model calls were
+made. This is deterministic retrieval coverage. It cannot establish
+reviewer accuracy, transfer to real downstream tasks or model benefit.
+The [pilot protocol](specs/semantic-project-memory.md) calls for independent
+historical questions and blind human scoring.
+
+## Local verification
+
+Run these from the repository root with the pinned native dependency.
+Use a dedicated checkout and private export for the recovery drill.
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --no-fail-fast -- --test-threads=2
+cargo build --locked
+python3 -B tools/offline-memory-extract/test_seed.py
+python3 -B tools/offline-memory-extract/rehearse.py target/debug/opensymphony "$ARCHIVE" kumanday/OpenSymphony
+npm run type-check
+npm test -- --runInBand --silent --detectOpenHandles
+node scripts/validation/graph-browser.mjs
+node scripts/validation/graph-browser.mjs --webkit
+npm run package:release --workspace=@opensymphony/desktop -- --dry-run
+```
+
+The browser exercise uses the built desktop `?fixtures` workbench at
+1440 × 940 and both device scales. Chromium checks native HTML drawing,
+forced overlay and injected paint failures. WebKit uses the overlay.
+Selection measures input to the next frame callback over 40 selections.
+Pan measures synchronous pointer handling over 32 samples. It excludes
+display presentation. Shared CI runners report latency separately and
+still fail functional assertions.
+
+[Knowledge map](images/graph-v4-knowledge.png) ·
+[Evidence trace](images/graph-v4-investigation.png) ·
+[Code map](images/graph-v4-code.png)
+
+## Measurements
+
+| Check | Local result |
 | --- | --- |
-| Rust, locked dependencies, two test threads | 2,250 passed, 11 ignored, zero failures across 38 result summaries |
-| Rust formatting and all-target Clippy | Passed with warnings denied |
-| TypeScript and web and desktop builds | Passed |
-| Jest with Chromium selected explicitly | 764 passed in 43 suites |
-| Offline GitHub and HTTP extraction fixtures | Two passed |
-| Desktop packaging | Version and command dry run passed |
-| Planning manifest | 36 tasks in nine milestones and 16 dependency waves |
+| Rust with locked dependencies | 2,259 passed, 11 ignored, zero failures |
+| Formatting and all-target Clippy | Passed with warnings denied |
+| Desktop Tauri release tests | 42 unit and 5 integration tests passed |
+| Type checking, web and desktop builds | Passed |
+| Jest with Chromium | 769 passed in 45 suites |
+| Synthetic recovery and provider fixtures | All three passed with the release CLI |
+| Manifest | 36 tasks in nine milestones and 16 dependency waves |
+| Installer | Version 4.0.0, fresh cache and second verification passed on macOS arm64 |
 
-A four-thread run failed the ACP unprompted-session retry assertion once.
-The isolated rerun, a two-thread library rerun and the final full two-thread
-run all passed. The cause of the intermittent result remains unconfirmed.
+The ACP evidence-flood test hit its prompt timeout once under parallel build
+load. It passed in the subsequent two-thread full run. The cause is
+unconfirmed. The working tree's native library was the 0.23.1 static archive
+with matching headers and OpenSSL. The packaged CLI dependency tree,
+linked libraries and lockfiles showed no DuckDB runtime. The Cargo source
+package includes the graph schema and excludes the offline extractor and
+proof images. The desktop was packaged and installed with a local ad hoc
+signature. These results establish neither distribution trust nor a signed
+end-user launch.
 
-## Verification procedure
+The fixture run used 88 knowledge nodes and 25 code nodes. Across device
+scales 1 and 2, the largest measured times in milliseconds were as follows.
 
-- Run `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings` and
-  `cargo test --locked --no-fail-fast -- --test-threads=2`. The native Rust
-  regression cases cover source withdrawal, conflict, scoped path retrieval,
-  rollback, archive corruption, review and history. Engine-specific SQL tests
-  were removed during the swap. The replacement cases cover selected
-  observable behavior. Full equivalence with all former storage tests remains
-  to be established.
-- Run `python3 tools/offline-memory-extract/test_seed.py` after building the
-  CLI. A local GitHub CLI fixture exercises a linked PR, missing-link discovery
-  and rejection of a similarly numbered issue. A loopback HTTP fixture checks
-  preview, one accepted proposal, a failed response, reservation retention,
-  resume, historical cutoff and retirement.
-- Run `npm run type-check` and `npm test -- --runInBand --silent --detectOpenHandles`
-  with the installed Chromium path. Check the shared desktop workbench in
-  Chromium at 1440 × 940. The default selected `drawable` and `&nohic` selected
-  `overlay`. Both rendered the 88-node knowledge fixture and three-node code
-  overview, drilled to 16 knowledge records, cleared the seven old area
-  buttons and followed a connection in the inspector. The fixture checks use
-  built web assets. They do not exercise the packaged Tauri webview.
-- Run `npm run package:release --workspace=@opensymphony/desktop -- --dry-run`.
-  The local result selected 4.0.0 for macOS arm64. `cargo tree --locked
-  --edges normal` included `lbug 0.23.1` and excluded DuckDB. `otool -L` on
-  the development executable showed system libraries only. `cargo package
-  --allow-dirty --list` included the schema and excluded the offline extractor.
-  The development executable used locally supplied native headers, a static
-  LadybugDB archive and OpenSSL. No signed release or size comparison was
-  produced.
+| Browser | First usable map | Selection p95 | Pan handler p95 |
+| --- | ---: | ---: | ---: |
+| Chromium | 88.6 | 17.4 | 1.5 |
+| WebKit | 98 | 34 | 2 |
+| Budget | 500 | 100 | 33 |
+
+### Release CLI comparison
+
+The [probe](../scripts/validation/graph-footprint.py) ran three times per
+binary on one machine using temporary Git repositories. The table uses the
+median of those runs. Each command sample contains 30 subprocesses after
+the first invocation. The server starts with a new memory configuration.
+Health readiness includes loopback polling. Resident set size was sampled
+one second after readiness. Peak refers to the same short server lifetime.
+
+| Measure | v3 at `eec821a8` | v4 |
+| --- | ---: | ---: |
+| Executable bytes | 93,280,544 | 77,477,008 |
+| Gzip bytes at level 6 | 29,255,640 | 25,530,628 |
+| Help median / p95 in ms | 19.35 / 20.97 | 11.34 / 12.21 |
+| Memory status median / p95 in ms | 19.63 / 21.67 | 11.76 / 12.69 |
+| First healthy response in ms | 142.46 | 285.23 |
+| Idle and peak RSS in KiB | 59,984 | 96,160 |
+
+The v4 executable was 16.9% smaller. The new server needed about 143 ms
+more to become healthy and retained about 35 MiB more memory. Keep both
+costs visible in the release decision. The initial clean target builds took
+13 min 57 s for v3 and 8 min 10 s for a development revision of v4.
+They ran concurrently with different job limits, bundled DuckDB source and
+a prebuilt LadybugDB archive. Those times do not support a controlled
+build-speed comparison.
