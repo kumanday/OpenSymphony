@@ -335,10 +335,46 @@ pub fn review_guidance(
     id: Option<&str>,
     replaces: Option<&str>,
 ) -> Result<SeedJson, MemoryError> {
+    review_guidance_until(config, action, id, replaces, None)
+}
+
+fn claim_windows(db: &GraphHandle) -> Result<BTreeMap<String, DateTime<Utc>>, MemoryError> {
+    db.read(
+        "MATCH (o:Observation {category:'valid_until'}) RETURN o.entity,o.payload",
+        vec![],
+    )?
+    .iter()
+    .map(|r| {
+        Ok((
+            string_col(&r[0])?.to_owned(),
+            serde_json::from_str(string_col(&r[1])?)?,
+        ))
+    })
+    .collect()
+}
+
+pub fn review_guidance_until(
+    config: &MemoryConfig,
+    action: &str,
+    id: Option<&str>,
+    replaces: Option<&str>,
+    expires: Option<DateTime<Utc>>,
+) -> Result<SeedJson, MemoryError> {
+    if expires.is_some_and(|d| d <= Utc::now())
+        || (expires.is_some() && !matches!(action, "accept" | "resolve" | "renew"))
+    {
+        return Err(graph_error(
+            "use a future expiration when accepting, resolving or renewing",
+        ));
+    }
+    if replaces.is_some() && action != "accept" {
+        return Err(graph_error("only accept may replace a revision"));
+    }
     if action == "list" {
         let Some(db) = open_existing_index_read_only(config)? else {
             return Ok(seed_json!([]));
         };
+        let windows = claim_windows(&db)?;
         let rows=db.read("MATCH (w:WorkItem)-[:REPORTED]->(a:ClaimRevision)-[:SUPPORTED_BY]->(p:Evidence)<-[:HAS_EXCERPT]-(v:Capture) WHERE a.owner=v.id
             RETURN a.id,a.state,w.id,a.payload,p.locator,p.revision,a.observed,v.active,p.payload ORDER BY a.observed DESC",vec![])?;
         let mut out = vec![];
@@ -351,35 +387,60 @@ pub fn review_guidance(
             }
             let lesson: Lesson = serde_json::from_str(string_col(&r[3])?)?;
             let excerpt: SourceExcerpt = serde_json::from_str(string_col(&r[8])?)?;
-            out.push(seed_json!({"revision":string_col(&r[0])?,"state":string_col(&r[1])?,"issue":string_col(&r[2])?,"lesson":lesson,"source":string_col(&r[4])?,"sha":string_col(&r[5])?,"observed":string_col(&r[6])?,"active":r[7]==Param::Bool(true),"evidence":excerpt}));
+            let revision = string_col(&r[0])?;
+            let until = windows.get(revision);
+            let mut status = string_col(&r[1])?;
+            if status == "accepted" && until.is_some_and(|d| *d <= Utc::now()) {
+                status = "expired";
+            }
+            out.push(seed_json!({"revision":revision,"expires":until,"state":status,"issue":string_col(&r[2])?,"lesson":lesson,"source":string_col(&r[4])?,"sha":string_col(&r[5])?,"observed":string_col(&r[6])?,"active":r[7]==Param::Bool(true),"evidence":excerpt}));
         }
         return Ok(seed_json!(out));
     }
     let id = id.ok_or_else(|| graph_error("specify a claim revision"))?;
-    let (before, after) = match action {
-        "accept" => ("pending", "accepted"),
-        "reject" => ("pending", "rejected"),
-        "retire" => ("accepted", "retired"),
-        _ => return Err(graph_error("unknown review action")),
-    };
     let db = open_index(config)?;
     db.write(|c|{
-        let rows=run_query(c,"MATCH (l:Claim)-[:HAS_REVISION]->(a:ClaimRevision {id:$id})-[:SUPPORTED_BY]->(p:Evidence)<-[:HAS_EXCERPT]-(v:Capture)
-            WHERE v.active AND a.owner=v.id AND a.state=$before RETURN a.payload,p.payload,l.id,v.workKey",vec![("id",param(id)),("before",param(before))])?;
-        let r=rows.first().ok_or_else(||graph_error("revision unavailable or invalid review transition"))?;
-        validate_lesson(&serde_json::from_str(string_col(&r[0])?)?,&serde_json::from_str(string_col(&r[1])?)?)?;
-        if action=="accept"{
-            let active=run_query(c,"MATCH (:Claim {id:$key})-[:HAS_REVISION]->(a:ClaimRevision) WHERE a.state='accepted' RETURN a.id",vec![("key",r[2].clone())])?;
-            let current=active.first().map(|r|string_col(&r[0])).transpose()?;
-            if current!=replaces{return Err(graph_error("explicitly identify the current revision with --replaces"))}
-            if let Some(old)=current{
-                run_query(c,"MATCH (a:ClaimRevision {id:$id}),(b:ClaimRevision {id:$old}) SET b.state='superseded' MERGE (a)-[:SUPERSEDES]->(b)",vec![("id",param(id)),("old",param(old))])?;
-                put_observation(c,&keyed_id(&[old,id]),"review",old,&seed_json!({"state":"superseded","by":id}))?;
+        let args=||vec![("id",param(id))];
+        let row=run_query(c,"MATCH (l:Claim)-[:HAS_REVISION]->(a:ClaimRevision {id:$id})-[:SUPPORTED_BY]->(p:Evidence)<-[:HAS_EXCERPT]-(v:Capture)
+            WHERE v.active AND a.owner=v.id RETURN a.payload,p.payload,l.id,v.workKey,a.state,v.owner,v.payload,p.repository",args())?
+            .pop().ok_or_else(||graph_error("revision unavailable"))?;
+        let lesson:Lesson=serde_json::from_str(string_col(&row[0])?)?;
+        let before=string_col(&row[4])?;
+        let after=match (action,before) {
+            ("accept","pending")|("resolve","disputed")|("renew","accepted")=> "accepted",
+            ("reject","pending")=>"rejected",
+            ("retire","accepted"|"disputed")=>"retired",
+            ("dispute","accepted")=>"disputed",
+            _=>return Err(graph_error("invalid review transition")),
+        };
+        let now=Utc::now().to_rfc3339();
+        if after=="accepted"{
+            validate_lesson(&lesson,&serde_json::from_str(string_col(&row[1])?)?)?;
+            let source:StoredCapture=serde_json::from_str(string_col(&row[6])?)?;
+            if source.issue.freshness==MemoryFreshness::Stale{return Err(graph_error("refresh stale evidence before review"))}
+            if action=="accept"{
+                let active=run_query(c,"MATCH (:Claim {id:$key})-[:HAS_REVISION]->(a:ClaimRevision) WHERE a.state='accepted' OR a.state='disputed' RETURN a.id",vec![("key",row[2].clone())])?;
+                if active.iter().any(|r|string_col(&r[0]).ok()!=replaces){return Err(graph_error("identify the prior revision with --replaces"))}
+                if let Some(old)=replaces{
+                    let prior=run_query(c,"MATCH (b:ClaimRevision {id:$old})-[:SUPPORTED_BY]->(p:Evidence)<-[:HAS_EXCERPT]-(v:Capture)
+                        WHERE v.id=b.owner AND v.owner=$owner AND v.workKey=$issue AND p.repository=$repo AND (b.state='accepted' OR b.state='disputed') RETURN b.payload",
+                        vec![("old",param(old)),("owner",row[5].clone()),("issue",row[3].clone()),("repo",row[7].clone())])?.pop().ok_or_else(||graph_error("replacement must share owner, repository and issue"))?;
+                    if serde_json::from_str::<Lesson>(string_col(&prior[0])?)?.kind!=lesson.kind {
+                        return Err(graph_error("incompatible claim kinds"))
+                    }
+                    run_query(c,"MATCH (a:ClaimRevision {id:$id}),(b:ClaimRevision {id:$old}) SET b.state='superseded' MERGE (a)-[:SUPERSEDES]->(b)",vec![("id",param(id)),("old",param(old))])?;
+                    put_observation(c,&keyed_id(&[old,id]),"review",old,&seed_json!({"state":"superseded","by":id}))?;
+                }
+            }
+            if let Some(date)=expires {
+                put_observation(c,&keyed_id(&[id,"valid_until"]),"valid_until",id,&date)?;
+            }else if action=="renew"{
+                return Err(graph_error("provide --expires to renew a claim"))
             }
         }
         run_query(c,"MATCH (a:ClaimRevision {id:$id}) SET a.state=$after",vec![("id",param(id)),("after",param(after))])?;
-        let result=seed_json!({"revision":id,"state":after,"issue":string_col(&r[3])?});
-        put_observation(c,&keyed_id(&[id,after]),"review",id,&result)?;
+        let result=seed_json!({"revision":id,"state":after,"issue":string_col(&row[3])?,"action":action,"replaces":replaces,"expires":expires});
+        put_observation(c,&keyed_id(&[id,after,&now]),"review",id,&result)?;
         Ok(result)
     })
 }
@@ -398,10 +459,17 @@ fn guidance(
     let Some(db) = open_existing_index_read_only(config)? else {
         return Ok(result);
     };
+    let windows = claim_windows(&db)?;
     let rows=db.read("MATCH (w:WorkItem)-[:REPORTED]->(a:ClaimRevision)-[:SUPPORTED_BY]->(p:Evidence)<-[:HAS_EXCERPT]-(v:Capture)
         WHERE v.active AND a.owner=v.id AND a.state='accepted' AND w.id IN $keys RETURN w.id,a.payload,p.locator,p.revision,v.payload,a.id ORDER BY a.observed DESC",
         vec![("keys",Param::List(lbug::LogicalType::String,keys.iter().map(param).collect()))])?;
     for row in rows {
+        if windows
+            .get(string_col(&row[5])?)
+            .is_some_and(|d| *d <= Utc::now())
+        {
+            continue;
+        }
         let capture: StoredCapture = serde_json::from_str(string_col(&row[4])?)?;
         if !indexed_issue_matches_scope(config, &capture.issue, scope)
             || capture.issue.freshness != MemoryFreshness::Current

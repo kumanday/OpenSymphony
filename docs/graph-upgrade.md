@@ -177,7 +177,12 @@ merge, test results and the current implementation before accepting guidance.
 
 Use `review reject ID` for an unsupported proposal, `review retire ID` for an
 obsolete accepted statement and `review accept NEW --replaces OLD` for an
-explicit replacement of the same claim. History uses observation times,
+explicit replacement of the same claim. `review dispute ID` immediately removes guidance from default context and
+the graph. Use `review resolve ID` to reinstate it or retire the disputed
+claim. Accept with `--expires RFC3339` to limit its validity. Expired guidance
+requires `review renew ID --expires RFC3339` after checking applicability.
+Replacement must match owner, repository, issue and statement kind.
+History uses observation times,
 so recovering an old PR today cannot add advice to yesterday's view.
 Private reviewed guidance appears in current authorized briefs, search,
 private topic sync and the full-access graph. Withdrawal removes source-backed

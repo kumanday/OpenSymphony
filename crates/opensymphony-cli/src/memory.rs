@@ -168,11 +168,13 @@ enum MemoryCommand {
     },
     #[command(about = "Inspect, accept, reject or retire recovered lessons on the local instance")]
     Review {
-        #[arg(value_parser=["list","accept","reject","retire"])]
+        #[arg(value_parser=["list","accept","reject","retire","resolve","dispute","renew"])]
         action: String,
         revision: Option<String>,
         #[arg(long)]
         replaces: Option<String>,
+        #[arg(long)]
+        expires: Option<chrono::DateTime<Utc>>,
     },
     #[command(about = "Validate, stage or activate an offline memory archive")]
     Migrate {
@@ -1547,6 +1549,7 @@ async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
             action,
             revision,
             replaces,
+            expires,
         } => {
             if env::var_os("OPENSYMPHONY_MEMORY_ENDPOINT").is_some() {
                 return Err(MemoryError::InvalidInput(
@@ -1561,11 +1564,12 @@ async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
             };
             println!(
                 "{}",
-                crate::opensymphony_memory::review_guidance(
+                crate::opensymphony_memory::review_guidance_until(
                     &config,
                     &action,
                     revision.as_deref(),
-                    replaces.as_deref()
+                    replaces.as_deref(),
+                    expires
                 )?
             );
             Ok(())

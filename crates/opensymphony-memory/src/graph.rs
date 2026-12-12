@@ -152,8 +152,15 @@ pub fn memory_graph_snapshot_with_options(
             }
         }
         if access == MemoryGraphAccess::AllAccessible {
+            let windows = claim_windows(&db)?;
             let rows=db.read("MATCH (w:WorkItem)-[:REPORTED]->(r:ClaimRevision)-[:SUPPORTED_BY]->(p:Evidence)<-[:HAS_EXCERPT]-(c:Capture) WHERE c.active AND r.owner=c.id AND r.state='accepted' RETURN w.id,r.id,r.payload,p.id,p.locator,r.observed,c.payload",vec![])?;
             for row in rows {
+                if windows
+                    .get(string_col(&row[1])?)
+                    .is_some_and(|d| *d <= Utc::now())
+                {
+                    continue;
+                }
                 let Some(parent) = work_nodes.get(string_col(&row[0])?) else {
                     continue;
                 };

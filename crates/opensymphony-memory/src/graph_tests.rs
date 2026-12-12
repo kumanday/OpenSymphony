@@ -412,3 +412,85 @@ fn graph_seed_does_not_turn_unresolved_review_or_test_names_into_decisions() {
     };
     assert!(validate_lesson(&unsupported, &excerpt).is_err());
 }
+
+#[test]
+fn graph_claim_replacement_retains_history_and_withholds_expired_guidance() {
+    let root = TempDir::new().expect("repo");
+    let cfg = config_for(root.path());
+    let db = open_index(&cfg).expect("graph");
+    let source = archived_capture("ISS-4");
+    db.write(|c| source.insert(c, "team", "github:team/app"))
+        .expect("insert");
+    let capture = keyed_id(&["team", &source.issue.concept_id, &source.issue.source_hash]);
+    let make = |finding: &str| {
+        let excerpt = SourceExcerpt {
+            locator: "https://github.com/team/app/pull/27".into(),
+            revision: "fixture".into(),
+            text: finding.to_string(),
+            origin: "fixture".into(),
+            context: Default::default(),
+        };
+        let lesson = Lesson {
+            kind: "decision".into(),
+            applies_when: "changing the provider".into(),
+            finding: finding.into(),
+            why: None,
+            next_check: "run provider tests".into(),
+            quote: finding.into(),
+        };
+        db.write(|c| record_lesson(c, &capture, &excerpt, &lesson))
+            .expect("record")
+    };
+    let a = make("Emit the diagnostic before fallback.");
+    let b = make("Preserve the complete diagnostic in the fallback.");
+    review_guidance(&cfg, "accept", Some(&a), None).expect("accept");
+    review_guidance(&cfg, "dispute", Some(&a), None).expect("dispute");
+    assert!(
+        !brief(&cfg, "ISS-4")
+            .expect("brief")
+            .contains("Emit the diagnostic")
+    );
+    assert!(review_guidance(&cfg, "accept", Some(&b), None).is_err());
+    review_guidance_until(
+        &cfg,
+        "accept",
+        Some(&b),
+        Some(&a),
+        Some(Utc::now() + chrono::Duration::days(7)),
+    )
+    .expect("replace");
+    assert!(
+        brief(&cfg, "ISS-4")
+            .expect("brief")
+            .contains("complete diagnostic")
+    );
+    assert_eq!(
+        review_guidance(&cfg, "list", Some(&a), None).expect("old")[0]["state"],
+        "superseded"
+    );
+    db.write(|c| {
+        put_observation(
+            c,
+            &keyed_id(&[&b, "valid_until"]),
+            "valid_until",
+            &b,
+            &(Utc::now() - chrono::Duration::days(1)),
+        )
+    })
+    .expect("advance clock");
+    assert!(
+        !brief(&cfg, "ISS-4")
+            .expect("brief")
+            .contains("Reviewed guidance")
+    );
+    assert_eq!(
+        review_guidance(&cfg, "list", Some(&b), None).expect("new")[0]["state"],
+        "expired"
+    );
+    assert!(
+        graph_history(&cfg, "ISS-4", Utc::now())
+            .expect("history")
+            .to_string()
+            .contains("superseded")
+    );
+}
