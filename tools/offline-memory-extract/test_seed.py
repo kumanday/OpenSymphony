@@ -162,6 +162,21 @@ else:
             self.assertIn(b"Reviewed guidance", invoke("brief", "APP-1"))
             self.assertEqual([event["kind"] for event in call(
                 "history", "APP-1", "--as-of", "2024-02-01T00:00:00Z")], ["capture"])
+            before=call("checkpoint","backup","safe")
+            self.assertEqual(call("checkpoint","verify","safe"),before)
+            restore=root/"recovery"
+            restore.mkdir()
+            def restored(*args):
+                return subprocess.check_output([binary,"memory",*args],cwd=restore,env=env,stderr=subprocess.PIPE)
+            restored("init")
+            self.assertEqual(json.loads(restored("checkpoint","restore","../safe")),before)
+            self.assertIn(b"Reviewed guidance",restored("brief","APP-1"))
+            with self.assertRaises(subprocess.CalledProcessError):
+                restored("checkpoint","restore","../safe")
+            with (root/"safe"/"graph.lbug").open("ab") as f:
+                f.write(b"damaged")
+            with self.assertRaises(subprocess.CalledProcessError):
+                restored("checkpoint","verify","../safe")
             call("review", "retire", revision)
             self.assertNotIn(b"Reviewed guidance", invoke("brief", "APP-1"))
             server.shutdown()

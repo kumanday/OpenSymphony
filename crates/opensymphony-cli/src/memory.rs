@@ -127,6 +127,12 @@ pub struct MemoryArgs {
 
 #[derive(Debug, Subcommand)]
 enum MemoryCommand {
+    #[command(about = "Back up, verify or restore an offline LadybugDB graph")]
+    Checkpoint {
+        #[arg(value_parser=["backup","verify","restore"])]
+        action: String,
+        directory: PathBuf,
+    },
     #[command(about = "Inspect capture and claim history at an observation time")]
     History {
         issue: String,
@@ -1601,6 +1607,20 @@ async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
             );
             Ok(())
         }
+        MemoryCommand::Checkpoint { action, directory } => {
+            if env::var_os("OPENSYMPHONY_MEMORY_ENDPOINT").is_some() {
+                return Err(MemoryError::InvalidInput(
+                    "checkpoints require an offline instance".into(),
+                ));
+            }
+            let config = load_memory_config(&repo_root, config_path.as_deref())?;
+            let _lock = acquire_memory_writer_lock(&config)?;
+            println!(
+                "{}",
+                crate::opensymphony_memory::graph_checkpoint(&config, &action, &directory)?
+            );
+            Ok(())
+        }
         MemoryCommand::Migrate { action, bundle } => {
             if env::var_os("OPENSYMPHONY_MEMORY_ENDPOINT").is_some() {
                 return Err(MemoryError::InvalidInput(
@@ -1719,6 +1739,7 @@ fn memory_command_writes(command: &MemoryCommand) -> bool {
             | MemoryCommand::Seed { .. }
             | MemoryCommand::Review { .. }
             | MemoryCommand::Migrate { .. }
+            | MemoryCommand::Checkpoint { .. }
             | MemoryCommand::Import(_)
             | MemoryCommand::SyncDocs(_)
             | MemoryCommand::Reindex(_)

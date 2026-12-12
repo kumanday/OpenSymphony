@@ -184,7 +184,11 @@ pub fn migrate_graph(
     }
     let mut stage = config.clone();
     let final_path = &config.index_path;
-    if final_path.extension() != Some(OsStr::new("lbug"))
+    if final_path
+        .with_extension("lbug.wal")
+        .try_exists()
+        .map_err(graph_error)?
+        || final_path.extension() != Some(OsStr::new("lbug"))
         || final_path.exists()
         || final_path.is_symlink()
     {
@@ -199,7 +203,10 @@ pub fn migrate_graph(
             .unwrap_or(&config.repo_root),
         final_path,
     )?;
-    stage.index_path = final_path.with_extension(format!("{}.staged", &manifest[..16]));
+    stage.index_path = final_path.with_extension(format!("{manifest}.staged"));
+    if stage.index_path.is_symlink() {
+        return Err(graph_error("refuse staged symlink"));
+    }
     if action == "import" {
         let db = open_index(&stage)?;
         for batch in records.chunks(32) {
@@ -231,6 +238,16 @@ pub fn migrate_graph(
             data.persist(&db)?;
         }
         statement(&db.session()?, "CHECKPOINT")?;
+    }
+    if stage
+        .index_path
+        .with_extension("staged.wal")
+        .metadata()
+        .is_ok_and(|m| m.len() > 0)
+    {
+        return Err(graph_error(
+            "staged log needs replay. Repeat import before activation",
+        ));
     }
     let db = open_existing_index_read_only(&stage)?
         .ok_or_else(|| graph_error("run import for this manifest first"))?;
@@ -328,10 +345,145 @@ pub fn migrate_graph(
         "import" | "verify" => {}
         "activate" => {
             // A link atomically installs the checkpoint without replacing a concurrent winner.
+            fs::File::open(&stage.index_path)
+                .and_then(|f| f.sync_all())
+                .map_err(graph_error)?;
             fs::hard_link(&stage.index_path, final_path).map_err(graph_error)?;
             fs::remove_file(&stage.index_path).map_err(graph_error)?;
         }
         _ => return Err(graph_error("invalid migration action")),
     }
     Ok(summary)
+}
+
+/// A checkpoint is a private, single-file LadybugDB graph plus an external
+/// digest. Callers must hold the same instance lock as capture and indexing.
+#[derive(Serialize, Deserialize)]
+struct GraphCheckpoint {
+    schema: u32,
+    generation: u64,
+    sha256: String,
+    bytes: u64,
+}
+fn checkpoint_hash(path: &Path) -> Result<(String, u64), MemoryError> {
+    if path.is_symlink() || !path.is_file() {
+        return Err(graph_error("checkpoint must be a regular file"));
+    }
+    let mut file = fs::File::open(path).map_err(graph_error)?;
+    let mut hash = Sha256::new();
+    let bytes = io::copy(&mut file, &mut hash).map_err(graph_error)?;
+    Ok((format!("{:x}", hash.finalize()), bytes))
+}
+fn verify_checkpoint(config: &MemoryConfig, root: &Path) -> Result<GraphCheckpoint, MemoryError> {
+    let manifest = root.join("checkpoint.json");
+    if root.is_symlink() || manifest.is_symlink() {
+        return Err(graph_error("symlinked checkpoint refused"));
+    }
+    let receipt: GraphCheckpoint = serde_json::from_str(&read_to_string(&manifest)?)?;
+    let mut probe = config.clone();
+    probe.index_path = root.join("graph.lbug");
+    if receipt.schema != 1
+        || root
+            .join("graph.lbug.wal")
+            .try_exists()
+            .map_err(graph_error)?
+        || checkpoint_hash(&probe.index_path)? != (receipt.sha256.clone(), receipt.bytes)
+        || memory_generation(&probe)? != receipt.generation
+    {
+        return Err(graph_error("checkpoint digest or generation mismatch"));
+    }
+    Ok(receipt)
+}
+pub fn graph_checkpoint(
+    config: &MemoryConfig,
+    action: &str,
+    root: &Path,
+) -> Result<serde_json::Value, MemoryError> {
+    let target = &config.index_path;
+    if target.extension() != Some(OsStr::new("lbug")) {
+        return Err(graph_error("checkpoint needs a .lbug instance"));
+    }
+    let safe_root = config
+        .containment_root
+        .as_deref()
+        .unwrap_or(&config.repo_root);
+    ensure_repo_contained(safe_root, target)?;
+    let receipt = match action {
+        "backup" => {
+            if !target.is_file() || target.is_symlink() || root.exists() || root.is_symlink() {
+                return Err(graph_error(
+                    "backup requires an existing graph and new destination",
+                ));
+            }
+            let parent = root
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let temp = tempfile::Builder::new()
+                .prefix(".graph-checkpoint-")
+                .tempdir_in(parent)
+                .map_err(graph_error)?;
+            let graph = temp.path().join("graph.lbug");
+            let db = open_index(config)?;
+            let guard = db.0.writer.lock().map_err(graph_error)?;
+            statement(&db.session()?, "CHECKPOINT")?;
+            let generation = memory_generation(config)?;
+            let (sha256, bytes) = checkpoint_hash(target)?;
+            fs::copy(target, &graph).map_err(graph_error)?;
+            fs::File::open(&graph)
+                .and_then(|f| f.sync_all())
+                .map_err(graph_error)?;
+            drop(guard);
+            let manifest = temp.path().join("checkpoint.json");
+            fs::write(
+                &manifest,
+                serde_json::to_vec(&GraphCheckpoint {
+                    schema: 1,
+                    generation,
+                    sha256,
+                    bytes,
+                })?,
+            )
+            .map_err(graph_error)?;
+            fs::File::open(&manifest)
+                .and_then(|f| f.sync_all())
+                .map_err(graph_error)?;
+            let result = verify_checkpoint(config, temp.path())?;
+            if root.exists() || root.is_symlink() {
+                return Err(graph_error("checkpoint destination exists"));
+            }
+            fs::rename(temp.path(), root).map_err(graph_error)?;
+            result
+        }
+        "verify" => verify_checkpoint(config, root)?,
+        "restore" => {
+            let receipt = verify_checkpoint(config, root)?;
+            if target.exists()
+                || target.is_symlink()
+                || target
+                    .with_extension("lbug.wal")
+                    .try_exists()
+                    .map_err(graph_error)?
+            {
+                return Err(graph_error(
+                    "restore refused to overwrite graph or recovery log",
+                ));
+            }
+            let parent = target
+                .parent()
+                .ok_or_else(|| graph_error("missing graph parent"))?;
+            create_dir_all(parent)?;
+            let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(graph_error)?;
+            let mut source = fs::File::open(root.join("graph.lbug")).map_err(graph_error)?;
+            io::copy(&mut source, temp.as_file_mut()).map_err(graph_error)?;
+            temp.as_file().sync_all().map_err(graph_error)?;
+            if checkpoint_hash(temp.path())? != (receipt.sha256.clone(), receipt.bytes) {
+                return Err(graph_error("restore verification failed"));
+            }
+            temp.persist_noclobber(target).map_err(graph_error)?;
+            receipt
+        }
+        _ => return Err(graph_error("unknown checkpoint action")),
+    };
+    Ok(serde_json::to_value(receipt)?)
 }

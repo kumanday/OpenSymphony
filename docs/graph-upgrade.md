@@ -81,6 +81,22 @@ and backup together. After accepting v4 writes, stop the writer, preserve
 the complete new instance and reconcile those changes before any rollback.
 An OKF export alone does not contain all review and code history.
 
+## Recover a v4 checkpoint
+
+Stop the memory server. Back up configuration, Markdown, source repositories
+and the graph together. Use a private directory outside the active instance.
+
+```sh
+opensymphony memory checkpoint backup /private/recovery/v4
+opensymphony memory checkpoint verify /private/recovery/v4
+# In an initialized copy with a new graph destination
+opensymphony memory checkpoint restore /private/recovery/v4
+```
+
+Compare the returned SHA-256 and generation with the receipt kept at backup
+time. Restore refuses an existing graph or recovery log. Keep the original
+and restored projects separate until reconciling writes made after backup.
+
 ## Capture guidance during work
 
 A completion comment or PR can include up to three entries in this format.
