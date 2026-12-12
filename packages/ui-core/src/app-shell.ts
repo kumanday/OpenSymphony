@@ -35,6 +35,8 @@ import type {
 } from "@opensymphony/gateway-schema";
 import {
   applyCodeGraphFilters,
+  applyGraphFilters,
+  type GraphFilters,
   cachedConceptDetail,
   codeEdgeVisualStyle,
   codeGraphLayoutKindForMode,
@@ -3890,6 +3892,46 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
    * the inspector so the graph stage, the entities, and the selected
    * capsule all share the fold.
    */
+  private knowledgeFacets(): string {
+    const { filters, mode } = this.state.knowledgeGraph;
+    const base = currentGraphSnapshot(this.state.knowledgeGraph);
+    if (!base) return "";
+    const choices = (key: "nodeKinds" | "visibility" | "freshness" | "tags" | "warning", name: string) => {
+      const counts = new Map<string, number>();
+      // Omit this facet's own constraint to show alternatives in the same scope.
+      const candidate = applyGraphFilters(base, { ...filters, [key]: key === "warning" ? "all" : [] });
+      for (const n of candidate.nodes) {
+        const values = key === "tags" ? n.tags : [key === "nodeKinds" ? n.kind :
+          key === "warning" ? n.warning_count ? "with_warnings" : "without_warnings" : n[key]];
+        for (const value of new Set(values)) if (value) counts.set(value, (counts.get(value) ?? 0) + 1);
+      }
+      const active = key === "warning" ? filters.warning : filters[key][0];
+      if (active && active !== "all" && !counts.has(active)) counts.set(active, 0);
+      return `<label>${name}<select data-atlas-filter="${key}"><option value="">All</option>${
+        [...counts].sort(([a],[b]) => a.localeCompare(b)).map(([value,n]) =>
+          `<option value="${escapeAttr(value)}" ${value === active ? "selected" : ""}>${escapeHtml(value.replaceAll("_"," "))} · ${n}</option>`).join("")}</select></label>`;
+    };
+    const count = [filters.nodeKinds, filters.visibility, filters.freshness, filters.tags].filter(f => f.length).length + Number(filters.warning !== "all");
+    const months = new Map<string,number>();
+    if (mode === "timeline") for (const node of applyGraphFilters(base, filters).nodes) {
+      if (!node.timestamp || !Number.isFinite(Date.parse(node.timestamp))) continue;
+      const month = new Date(node.timestamp).toISOString().slice(0,7);
+      months.set(month, (months.get(month) ?? 0) + 1);
+    }
+    const peak = Math.max(1, ...months.values());
+    const histogram = [...months].sort().slice(-24).map(([month,n]) => {
+      const end = new Date(Date.parse(month+"-01T00:00:00Z"));
+      end.setUTCMonth(end.getUTCMonth()+1,0);
+      return `<button type="button" title="${month} · ${n} records" aria-label="Through ${month}, ${n} records in month"
+        data-month-end="${end.toISOString().slice(0,10)}" style="--bar:${Math.max(6,100*n/peak)}%"></button>`;
+    }).join("");
+    return `<details class="os-facets" ${count ? "open" : ""}>
+        <summary>Filters${count ? ` · ${count}` : ""}</summary>
+        <div>${choices("nodeKinds","Type")}${choices("freshness","Freshness")}${choices("visibility","Visibility")}
+        ${choices("warning","Warnings")}${choices("tags","Tag")}<button type="button" data-clear-facets>Reset</button></div>
+      </details>${histogram ? `<div class="os-month-bars" aria-label="Monthly records">${histogram}</div>` : ""}`;
+  }
+
   private nodeReader<T extends { id: string; label: string; kind: string; path_display?: string | null }>(
     surface: "code" | "knowledge", nodes: T[], render: (visible: T[]) => string,
   ): string {
@@ -3908,6 +3950,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     this.graphMatches[surface] = filtering ? new Set(found.map((n) => n.id)) : undefined;
     const offset = Math.min(this.graphOffsets[surface], Math.floor(Math.max(0, found.length - 1) / 80) * 80);
     return `<div class="os-node-search">
+        ${surface === "knowledge" ? this.knowledgeFacets() : ""}
         ${timeline ? `<label>Highlight records dated through <input data-graph-through type="date" value="${escapeAttr(this.throughDate)}"></label>` : ""}
         <input type="search" data-graph-search aria-label="Search visible ${surface} records" value="${escapeAttr(query)}" placeholder="Find a name, path or keyword">
         <div><span aria-live="polite">${found.length ? `${offset + 1}–${Math.min(offset + 80, found.length)} of ${found.length}` : "No matches"}</span>
@@ -3924,6 +3967,29 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       this.anchors[surface] = trace.dataset.traceStart ?? null;
       this.render();
     };
+    const filter = (filters: Partial<GraphFilters>) => {
+      this.rememberInvestigation();
+      this.state.knowledgeGraph = graphReducer(this.state.knowledgeGraph, { type: "FILTERS_SET", filters });
+      this.graphOffsets.knowledge = 0;
+      this.invalidateKnowledgeGraphLayout();
+      this.render();
+    };
+    this.options.root.querySelectorAll<HTMLSelectElement>("[data-atlas-filter]").forEach((select) => {
+      select.onchange = () => {
+        const key = select.dataset.atlasFilter!;
+        filter({ [key]: key === "warning" ? select.value || "all" : select.value ? [select.value] : [] });
+      };
+    });
+    const clear = this.options.root.querySelector<HTMLButtonElement>("[data-clear-facets]");
+    if (clear) clear.onclick = () => filter({ nodeKinds: [], visibility: [], freshness: [], tags: [], warning: "all" });
+    this.options.root.querySelectorAll<HTMLButtonElement>("[data-month-end]").forEach((button) => {
+      button.onclick = () => {
+        this.rememberInvestigation();
+        this.throughDate = button.dataset.monthEnd!;
+        this.graphOffsets.knowledge = 0;
+        this.render();
+      };
+    });
     const date = this.options.root.querySelector<HTMLInputElement>("[data-graph-through]");
     if (date) date.onchange = () => {
       this.throughDate = date.value;
@@ -7779,6 +7845,13 @@ function appShellStyles(): string {
     [data-seed] { border-radius: 5px; padding: 5px 9px; background: transparent; border: 1px solid #7897ab91; color: inherit; font-size: 12px; margin: 4px 0; }
     [data-seed="accept"], [data-seed="run"] { background: #095571; color: white; }
     .os-node-search { position: sticky; top: 0; z-index: 2; background: inherit; padding: 3px 0 8px; display: grid; gap: 6px; }
+    .os-facets { font-size: 12px; margin-bottom: 6px; }
+    .os-facets summary { cursor: pointer; font-weight: 600; padding-block: 4px; }
+    .os-facets > div { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px; align-items: end; margin-block: 6px; }
+    .os-facets select { width: 100%; height: 28px; background: transparent; color: inherit; border: 1px solid #879eac90; border-radius: 5px; }
+    .os-node-search .os-month-bars { gap: 2px; margin: 6px 0; }
+    .os-node-search .os-month-bars button { padding: 0; flex: 1; border-radius: 2px; background: linear-gradient(to top, #358b8a var(--bar), #879eac20 var(--bar)); }
+    .os-month-bars button:hover { outline: 2px solid #358b8a; }
     .os-node-search input { width: 100%; padding: 8px; border: 1px solid #879eac90; background: transparent; color: inherit; border-radius: 7px; }
     .os-node-search span { margin-right: auto; }
     .os-neighbors { display: grid; gap: 4px; margin: 10px 0; }

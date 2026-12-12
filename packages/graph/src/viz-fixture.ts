@@ -225,7 +225,7 @@ function conceptNode(concept: VizConcept, index: number): MemoryGraphNode {
     concept_type: "concept",
     path_display: `${concept.id.replace("concept:", "concepts/")}.md`,
     tags: concept.tags,
-    timestamp: generated_at,
+    timestamp: new Date(Date.parse(generated_at) - (index % 28) * 7 * 86400000).toISOString(),
     visibility: index % 7 === 3 ? "public" : "private",
     freshness: index % 23 === 11 ? "stale" : "current",
     warning_count: index % 29 === 17 ? 1 : 0,

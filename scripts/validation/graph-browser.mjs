@@ -73,6 +73,11 @@ try {
       if (mode === "auto" && stats.api === "function") assert.equal(stats.backend, "drawable");
       if (stats.ready > 500 || pan > 33) errors.push({surface,mode,scale,ready:stats.ready,pan});
       if (surface === "knowledge") {
+        await page.locator("[data-camera=fit]").first().click();
+        await page.locator(".os-facets summary").click();
+        await page.locator("[data-atlas-filter=freshness]").selectOption("stale");
+        await page.waitForFunction(() => document.querySelectorAll(".os-kg-list button").length === 3);
+        await page.locator("[data-clear-facets]").click();
         await page.locator(".os-kg-area-label:visible").first().click();
         await page.getByTestId("knowledge-graph-breadcrumb").waitFor();
         const search = page.locator("[data-graph-search]");
@@ -81,7 +86,7 @@ try {
         assert.ok(await page.locator(".os-kg-list button:focus").count());
         const selection = await page.evaluate(async () => {
           const times = [];
-          for (let i = 0; i < 16; ++i) {
+          for (let i = 0; i < 40; ++i) {
             const row = document.querySelectorAll(".os-kg-list button")[i % 2];
             const start = performance.now();
             row.click();
