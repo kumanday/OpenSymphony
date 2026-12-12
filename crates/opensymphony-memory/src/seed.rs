@@ -58,6 +58,8 @@ struct SeedJob {
     reserved_micros: u64,
     profile: String,
     github: bool,
+    #[serde(default)]
+    linear: bool,
     repository: String,
     receipts: BTreeMap<String, String>,
 }
@@ -357,11 +359,20 @@ async fn gh_evidence(repo: &str, args: &[&str]) -> Option<SeedJson> {
     serde_json::from_slice(&result.stdout).ok()
 }
 
+/// Historical evidence discovery is read-only. The CLI owns tracker
+/// configuration and API authentication. Missing tracker access is a gap.
+#[async_trait::async_trait]
+pub trait SeedTracker: Sync {
+    async fn attachments(&self, issue: &str, project_ids: &BTreeSet<String>)
+    -> Option<Vec<String>>;
+}
+
 async fn recover_evidence(
     config: &MemoryConfig,
     repository: &str,
     capture: &StoredCapture,
     github: bool,
+    tracker: Option<&dyn SeedTracker>,
 ) -> Result<(Vec<SourceExcerpt>, Vec<String>), MemoryError> {
     let slug = github_slug(repository)?;
     let mut gaps = vec![];
@@ -380,6 +391,39 @@ async fn recover_evidence(
             continue;
         }
         pulls.insert(pr.number, pr.clone());
+    }
+    if let Some(tracker) = tracker {
+        let projects = capture
+            .issue
+            .scope_refs
+            .iter()
+            .filter(|r| r.kind == KnowledgeScopeKind::Project)
+            .map(|r| r.id.clone())
+            .collect();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tracker.attachments(issue, &projects),
+        )
+        .await;
+        if let Ok(Some(urls)) = result {
+            let prefix = format!("https://github.com/{slug}/pull/").to_ascii_lowercase();
+            for url in urls.into_iter().take(32) {
+                let normalized = url.trim_end_matches('/').to_ascii_lowercase();
+                if let Some(number) = normalized
+                    .strip_prefix(&prefix)
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .filter(|n| *n > 0)
+                {
+                    pulls.entry(number).or_insert(PullRequestEvidence {
+                        number,
+                        url: Some(url),
+                        ..Default::default()
+                    });
+                }
+            }
+        } else {
+            gaps.push("Linear archive lookup unavailable or out of scope".to_string());
+        }
     }
     if github
         && pulls.is_empty()
@@ -667,6 +711,7 @@ pub struct SeedRequest<'a> {
     pub repository: Option<&'a str>,
     pub issues: &'a [String],
     pub github: bool,
+    pub tracker: Option<&'a dyn SeedTracker>,
     pub batch: usize,
     pub profile: Option<ExtractionProfile>,
 }
@@ -729,11 +774,12 @@ pub async fn seed_memory(
             repo,
             &digest,
             &req.github.to_string(),
+            &req.tracker.is_some().to_string(),
             &serde_json::to_string(&captures)?,
         ]);
         if req.action == "preview" {
             return Ok(
-                seed_json!({"job":id,"captures":captures.len(),"archived":archived,"without_pr":without_pr,"github":req.github,"request_reservation_micros":price,"max_requests":profile.map(|p|p.max_requests.min(p.budget_micros/price.max(1))).unwrap_or(0)}),
+                seed_json!({"job":id,"captures":captures.len(),"archived":archived,"without_pr":without_pr,"github":req.github,"linear":req.tracker.is_some(),"request_reservation_micros":price,"max_requests":profile.map(|p|p.max_requests.min(p.budget_micros/price.max(1))).unwrap_or(0)}),
             );
         }
         if !db
@@ -753,6 +799,7 @@ pub async fn seed_memory(
             captures,
             profile: digest.clone(),
             github: req.github,
+            linear: req.tracker.is_some(),
             ..Default::default()
         }
     } else {
@@ -779,10 +826,13 @@ pub async fn seed_memory(
                 save_job(&db, &job)?;
                 return Ok(seed_json!(job));
             }
-            "resume" if digest == job.profile && req.github == job.github => {}
+            "resume"
+                if digest == job.profile
+                    && req.github == job.github
+                    && req.tracker.is_some() == job.linear => {}
             _ => {
                 return Err(graph_error(
-                    "resume with the original extraction profile and GitHub setting",
+                    "resume with the original extraction profile and provider settings",
                 ));
             }
         }
@@ -805,7 +855,8 @@ pub async fn seed_memory(
             save_job(&db, &job)?;
             continue;
         };
-        let (excerpts, gaps) = recover_evidence(config, &job.repository, &item, job.github).await?;
+        let (excerpts, gaps) =
+            recover_evidence(config, &job.repository, &item, job.github, req.tracker).await?;
         let key = &item.issue.issue_key;
         if !gaps.is_empty() {
             job.receipts.insert(format!("{key}:gaps"), gaps.join(", "));

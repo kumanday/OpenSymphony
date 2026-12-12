@@ -145,7 +145,11 @@ PRs, mismatched repositories, missing commits and model failures.
 
 The default pass reads stored PR summaries and, when the checkout's origin
 matches, local merge messages and file statistics. It needs no Linear session
-and never changes issue state. `--github` enables read-only GitHub CLI
+and never changes issue state. `--linear` uses the configured Linear
+client to look up historical attachments by identifier, including archived
+issues. The issue and project must match. Access failure leaves saved links
+and GitHub discovery available. Combine with `--github` to inspect the PRs.
+`--github` enables read-only GitHub CLI
 enrichment for linked PRs, or bounded discovery by issue key when links are
 missing. Discovery checks exact issue mentions. At most eight PRs per issue
 are processed. A PR number is meaningful only in the requested repository.

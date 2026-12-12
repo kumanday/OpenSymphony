@@ -116,9 +116,10 @@ else:
         body="Warning: Keep the author and reviewer evidence separate",title="PR summary")))
 """)
             gh.chmod(0o700)
-            result = json.loads(run("seed", "run", "--github", "--repository", "github:team/app"))
+            result = json.loads(run("seed", "run", "--github", "--linear", "--repository", "github:team/app"))
             self.assertEqual(result["state"], "complete")
             self.assertEqual(result["requests"], 0)
+            self.assertIn("Linear archive lookup unavailable",str(result["receipts"]))
             self.assertEqual(len(json.loads(run("review", "list"))), 3)
             self.assertEqual(json.loads(run("review", "list", "APP-2"))[0]["source"],
                              "https://github.com/team/app/pull/2")

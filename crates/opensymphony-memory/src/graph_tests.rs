@@ -39,6 +39,7 @@ async fn graph_seed_works_without_linear_and_rejects_unreviewed_or_revoked_advic
         repository: Some("github:team/app"),
         issues: &[],
         github: false,
+        tracker: None,
         batch: 1,
         profile: None,
     };

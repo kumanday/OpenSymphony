@@ -153,6 +153,11 @@ enum MemoryCommand {
         issues: Vec<String>,
         #[arg(long)]
         github: bool,
+        #[arg(
+            long,
+            help = "Read Linear issue attachments by identifier, including archived issues"
+        )]
+        linear: bool,
         #[arg(long, default_value_t = 10)]
         batch: usize,
         #[arg(
@@ -1571,6 +1576,7 @@ async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
             repository,
             issues,
             github,
+            linear,
             batch,
             profile,
         } => {
@@ -1592,7 +1598,20 @@ async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
                     Ok(serde_json::from_slice(&bytes)?)
                 })
                 .transpose()?;
+            let tracker = linear.then(|| {
+                ArchiveTracker(
+                    linear_client_from_workflow_with_config(
+                        &repo_root,
+                        None,
+                        selected_central_config.as_deref(),
+                    )
+                    .ok(),
+                )
+            });
             let request = crate::opensymphony_memory::SeedRequest {
+                tracker: tracker
+                    .as_ref()
+                    .map(|t| t as &dyn crate::opensymphony_memory::SeedTracker),
                 action: &action,
                 job: job.as_deref(),
                 repository: repository.as_deref(),
@@ -9136,6 +9155,31 @@ fn linear_client_from_resolved_workflow(
     linear_config.terminal_states = resolved.config.tracker.terminal_states.clone();
     LinearClient::new(linear_config)
         .map_err(|error| MemoryError::Linear(format!("invalid Linear config: {error}")))
+}
+
+struct ArchiveTracker(Option<LinearClient>);
+#[async_trait::async_trait]
+impl crate::opensymphony_memory::SeedTracker for ArchiveTracker {
+    async fn attachments(&self, key: &str, projects: &BTreeSet<String>) -> Option<Vec<String>> {
+        let issue = self
+            .0
+            .as_ref()?
+            .issues_by_identifiers(&[key])
+            .await
+            .ok()?
+            .pop()?;
+        if !issue.identifier.eq_ignore_ascii_case(key)
+            || (!projects.is_empty()
+                && !issue
+                    .project_id
+                    .iter()
+                    .chain(issue.project_slug.iter())
+                    .any(|id| projects.contains(id)))
+        {
+            return None;
+        }
+        Some(issue.pr_urls.into_iter().chain(issue.pr_url).collect())
+    }
 }
 
 async fn load_linear_source(
