@@ -335,6 +335,12 @@ Upgrades from a CLI older than 2.11 must first satisfy the Rust 1.97.1 minimum;
 the one-time `cargo +stable` recovery command is documented in
 [Operations](operations.md).
 
+Use `opensymphony update --memory-directives --dry-run` to preview the
+v4 prompt and workpad additions. Apply them with `opensymphony update
+--memory-directives`. This offline mode changes only `WORKFLOW.md` and
+requires both repository markers. Run it separately from other flags.
+See [workflow upgrades and conflicts](graph-upgrade.md#upgrade-the-instructions-in-each-checkout).
+
 When `--target-branch` or `--code-review` is present, `update` uses workflow
 settings mode instead of the normal maintenance path. It requires `WORKFLOW.md`
 and `config.yaml`, patches the managed workflow markers, rewrites known legacy
@@ -381,8 +387,9 @@ Core bootstrap payload:
 
 ## Refreshing Template Skills
 
-Without workflow-setting flags, `opensymphony update` only refreshes
-template-managed files under `.agents/skills/`.
+Plain `opensymphony update` checks the CLI release, refreshes template-managed
+files under `.agents/skills/` and ensures the memory configuration and
+runtime ignore rules exist.
 
 It does not:
 

@@ -27,6 +27,15 @@ Related specifications:
 - [Knowledge Graph Specification](specs/llm-wiki-graph-view-spec.md) describes
   the client-side graph explorer for those bundles.
 
+Upgrade existing agent prompts with `opensymphony update --memory-directives
+--dry-run` followed by `opensymphony update --memory-directives`. See
+[workflow migration](graph-upgrade.md#upgrade-the-instructions-in-each-checkout)
+and the [handoff format](graph-upgrade.md#capture-guidance-during-work).
+Handoffs link the capture to a graph node through `OFFERS`. The fields map to
+`situation`, `finding`, optional `rationale`, `nextCheck` and `citation`.
+The title identifies the entry in Markdown. Recovered PR proposals require
+review before entering dependent-task guidance.
+
 ## Rationale and Model
 
 Linear remains OpenSymphony's short-term planning and coordination surface, but

@@ -21,6 +21,42 @@ matching static library and headers and `OPENSSL_DIR` to the matching OpenSSL
 prefix. Build the root binary with `cargo build --locked`. Keep application
 credentials out of the build.
 
+## Upgrade the instructions in each checkout
+
+The graph migration moves evidence. The workflow update teaches agents when
+to use it and what to capture. Run both in the destination copy before
+dispatching work. In a multi-repository installation, run the workflow
+update in each initialized project with the v4 CLI.
+
+```sh
+opensymphony update --memory-directives --dry-run
+opensymphony update --memory-directives
+git diff -- WORKFLOW.md
+opensymphony update --memory-directives --dry-run
+```
+
+This offline option requires `WORKFLOW.md` and `config.yaml`. It adds a
+versioned prompt block and, for a standard workpad, an optional handoff
+section before Notes. A custom workflow without a workpad receives the
+standalone instructions. The stock planning and file discovery steps refer
+to the new block. Edited steps, YAML, target branch and review settings stay
+in place. A second run reports that the instructions are present. The command
+does not load the store, install a binary, contact GitHub or refresh skills.
+
+Keep custom directions outside the managed section. If a handoff already
+exists, reconcile its wording with the [bundled instructions](../crates/opensymphony-cli/src/memory_directives.md).
+Resolve incomplete or edited markers, duplicate headings and merge conflicts
+in the working copy. Preview again. Preserve custom guidance before removing
+any overlap. Keep the workflow change in a separate commit for rollback.
+
+Compare your [memory skill](../.agents/skills/opensymphony-memory/SKILL.md)
+and [PR template](../.github/pull_request_template.md) with the v4 handoff
+format. Port just the relevant parts if customized. Plain `opensymphony update`
+refreshes template-managed skills and can replace local edits. It leaves the
+workflow and PR template alone. A new `opensymphony init` fetches the template
+repository's `main` branch. Coordinate the template and CLI release so that
+the matching template is on `main` before directing new users to initialize.
+
 ## Upgrade a copy first
 
 1. Stop writers. Back up the complete instance, including configuration,
@@ -105,7 +141,17 @@ and restored projects separate until reconciling writes made after backup.
 
 ## Capture guidance during work
 
-A completion comment or PR can include up to three entries in this format.
+Before planning, read direct predecessors. Check the source against the
+working revision, then record which plan step or test changes. Refresh context
+after scope changes, on resume and during review. Record a decision or warning
+when it becomes useful, update the evidence as tests change and remove advice
+invalidated by review.
+
+Use one section in the active workpad. In the merged PR description keep only
+findings that can be verified from shareable repository evidence. Do not
+paste tracker comments, local paths, logs, personal data or credentials.
+Capture filters run after publication. Review the description before posting.
+The workpad and merged PRs together contribute up to three distinct entries.
 
 ```md
 ### Engineering handoff
@@ -117,10 +163,13 @@ A completion comment or PR can include up to three entries in this format.
 - Evidence: the fallback trace test and the PR that changed the provider.
 ```
 
-Replace the example evidence with the exact test, path, revision or review
-reference. Omit the entry for routine work. The parser reads this section
-before comment summarization, skips fences and rejects missing fields or
-oversized entries. It stores the author's note separately from reviewed
+Replace the example evidence with a real citation. Leave routine work empty.
+Use a title and single-line bullets exactly as shown. Omit `Why` if unknown.
+Keep each entry within 120 words and 1,500 UTF-8 bytes including formatting.
+For historical extraction use plain text without angle brackets, a finding
+of at least 12 characters and at least five characters for each other field.
+Keep each field within 560 bytes. The parser skips HTML comments and fenced
+examples and rejects incomplete or sensitive entries before summarization. It stores the author's note separately from reviewed
 guidance. Search and briefs use the compact capsule. Context prefers explicit
 includes and blocking predecessors, omits the current issue and adds at most
 800 UTF-8 bytes of reviewed guidance across the selected briefs. A saved
@@ -179,6 +228,14 @@ limit. Existing claims, decisions, usage and reservations remain intact.
 A recovered PR can use remaining budget. Changed evidence for a PR that
 already has a receipt goes through local rules without another model call.
 The local review panel exposes Retry for eligible local jobs.
+
+For an archived issue with saved PR links, run `opensymphony memory seed run
+--repository github:team/project --issue APP-123 --github` without Linear.
+A structured handoff with a merge commit supplies the situation, finding,
+reason and next check. Review the cited test or revision in the excerpt.
+The seed creates a pending proposal. Inspect it before accepting. Verify the
+result with `opensymphony memory context --issue APP-124 --include APP-123`.
+A historical proposal and the original author handoff have separate lifecycles.
 
 The default pass reads stored PR summaries and, when the checkout's origin
 matches, local merge messages. It needs no Linear session

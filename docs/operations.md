@@ -219,6 +219,9 @@ workflow state manually.
 The v4 memory engine uses the LadybugDB library pinned by the workspace.
 Read the [upgrade guide](graph-upgrade.md) before starting an existing
 instance. Back up the capsule tree, configuration and checkpoint together.
+Preview the agent workflow upgrade separately with `opensymphony update
+--memory-directives --dry-run`. Apply with `opensymphony update
+--memory-directives` in each existing project before dispatching v4 work.
 
 ## 3. Recommended validation commands
 

@@ -176,7 +176,10 @@ enum MemoryCommand {
         #[arg(long)]
         expires: Option<chrono::DateTime<Utc>>,
     },
-    #[command(about = "Validate, stage or activate an offline memory archive")]
+    #[command(
+        about = "Validate, stage or activate an offline memory archive",
+        after_help = "Workflow upgrade is separate. Preview with `opensymphony update --memory-directives --dry-run`, then apply with `opensymphony update --memory-directives` in each project before dispatch."
+    )]
     Migrate {
         #[arg(value_parser=["preflight","import","verify","activate"])]
         action: String,

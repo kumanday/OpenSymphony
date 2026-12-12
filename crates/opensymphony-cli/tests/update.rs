@@ -734,3 +734,102 @@ fn write_executable(path: PathBuf, contents: &str) {
         fs::set_permissions(&path, permissions).expect("executable should be executable");
     }
 }
+
+#[tokio::test]
+async fn offline_memory_directives_preserve_custom_workflows_and_refuse_conflicts() {
+    let repo = TempDir::new().expect("project");
+    let root = repo.path();
+    let workflow = root.join("WORKFLOW.md");
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_opensymphony"));
+        cmd.arg("update")
+            .args(args)
+            .current_dir(root)
+            .env("PATH", "")
+            .env("OPENSYMPHONY_UPDATE_CRATE_METADATA_URL", "invalid")
+            .env("OPENSYMPHONY_TEMPLATE_BASE_URL", "invalid");
+        async move { cmd.output().await }
+    };
+    let apply = ["--memory-directives"];
+    let original = "---\r\ntracker:\r\n  project_slug: team\r\n---\r\nCustom {{ issue.identifier }}\r\nTarget branch: `release/stable`\r\nActive review provider: `none`\r\n## Agent Harness Workpad\r\n### Custom tests\r\n- retain this check\r\n### Notes\r\nNo trailing newline";
+    fs::write(&workflow, original).expect("custom workflow");
+    assert!(!run(&apply).await.expect("missing config").status.success());
+    fs::write(root.join("config.yaml"), "memory: {}\n").expect("config");
+    assert!(
+        !run(&["--dry-run"])
+            .await
+            .expect("without opt-in")
+            .status
+            .success()
+    );
+    assert!(
+        !run(&["--memory-directives", "--code-review", "none"])
+            .await
+            .expect("conflict")
+            .status
+            .success()
+    );
+    let preview = run(&["--memory-directives", "--dry-run"])
+        .await
+        .expect("preview");
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let output = String::from_utf8_lossy(&preview.stdout);
+    assert!(output.contains("### Engineering handoff") && !output.contains("retain this check"));
+    assert_eq!(fs::read_to_string(&workflow).expect("read"), original);
+    let result = run(&apply).await.expect("apply");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let updated = fs::read_to_string(&workflow).expect("read");
+    assert!(updated.starts_with("---\r\ntracker:\r\n  project_slug: team\r\n---\r\n"));
+    assert!(updated.contains(
+        &original
+            [original.find("Custom").expect("start")..original.find("### Notes").expect("end")]
+    ));
+    assert!(updated.ends_with("### Notes\r\nNo trailing newline"));
+    assert!(!updated.replace("\r\n", "").contains('\n'));
+    assert_eq!(updated.matches("opensymphony:memory:v4:start").count(), 1);
+    assert_eq!(updated.matches("### Engineering handoff").count(), 2); // inline instructions and template
+    assert!(run(&apply).await.expect("repeat").status.success());
+    assert_eq!(fs::read_to_string(&workflow).expect("read"), updated);
+    assert!(!root.join(".opensymphony").exists() && !root.join(".agents").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("config.yaml")).expect("config"),
+        "memory: {}\n"
+    );
+    for conflict in [
+        updated.replace("direct dependency", "local custom"),
+        updated.replace("<!-- opensymphony:memory:v4:end -->", ""),
+        format!("{updated}\r\n<!-- opensymphony:memory:v4:start -->"),
+        format!("{original}\r\n### Engineering handoff"),
+        format!("{original}\r\n### Notes"),
+        original.replace("### Notes", "## Other\r\n### Notes"),
+        format!("{original}\r\n<<<<<<< HEAD"),
+        "---\ntracker: [\n---\nPrompt".into(),
+    ] {
+        fs::write(&workflow, &conflict).expect("conflict");
+        let result = run(&apply).await.expect("conflict");
+        assert!(
+            !result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert_eq!(fs::read_to_string(&workflow).expect("read"), conflict);
+    }
+    #[cfg(unix)]
+    {
+        let outside = TempDir::new().expect("outside");
+        let file = outside.path().join("workflow");
+        fs::write(&file, original).expect("outside workflow");
+        fs::remove_file(&workflow).expect("remove fixture");
+        std::os::unix::fs::symlink(&file, &workflow).expect("link");
+        assert!(!run(&apply).await.expect("symlink").status.success());
+        assert_eq!(fs::read_to_string(file).expect("read"), original);
+    }
+}

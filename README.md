@@ -330,6 +330,9 @@ Version 4 stores project memory, evidence, reviewed guidance and code snapshots
 in LadybugDB. Read the [migration and recapture guide](docs/graph-upgrade.md)
 before opening an existing project. The offline extractor runs on a frozen
 v3 archive. The v4 binary uses only the native graph engine.
+Preview the agent workflow upgrade separately with `opensymphony update
+--memory-directives --dry-run`. Apply with `opensymphony update
+--memory-directives` in each existing project before dispatching v4 work.
 
 ## Architecture
 
