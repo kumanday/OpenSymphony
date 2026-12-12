@@ -802,6 +802,8 @@ function detachCanvasHandlers(canvas: HTMLCanvasElement): void {
   canvas.onpointermove = null;
   canvas.onpointerup = null;
   canvas.onpointerleave = null;
+  canvas.onpointercancel = null;
+  canvas.onlostpointercapture = null;
   canvas.ondblclick = null;
   canvas.onkeydown = null;
   canvas.oncontextmenu = null;
@@ -828,6 +830,17 @@ function attachCanvasHandlers(
     });
     startAnimation(canvas, root, stage, state);
   };
+  const touches = new Map<number, { x: number; y: number }>();
+  canvas.style.touchAction = "none";
+  const resetPointer = () => {
+    state.pointer = { mode: "idle", nodeId: null, lastX: 0, lastY: 0, moved: false };
+    delete canvas.dataset.kgPointer;
+    canvas.style.cursor = "grab";
+  };
+  canvas.onpointercancel = () => { touches.clear(); resetPointer(); };
+  canvas.onlostpointercapture = (event) => {
+    if (touches.delete(event.pointerId)) resetPointer();
+  };
   canvas.onpointerdown = (event) => {
     if (event.target && event.target !== canvas) return;
     try {
@@ -839,6 +852,16 @@ function attachCanvasHandlers(
     const viewport = canvasViewport(stage);
     const scene = state.lastScene ?? rebuildScene(state, viewport);
     const point = canvasPointFromEvent(canvas, event);
+    if (event.pointerType === "touch") {
+      touches.set(event.pointerId, point);
+      if (touches.size > 1) {
+        state.pointer.moved = true;
+        state.pointer.mode = "pan";
+        state.pointer.nodeId = null;
+        canvas.dataset.kgPointer = "pinch";
+        return;
+      }
+    }
     const nodeId = event.button === 0 && !event.altKey && !event.metaKey
       ? hitTestScene(scene, point.x, point.y)
       : null;
@@ -856,6 +879,24 @@ function attachCanvasHandlers(
   canvas.onpointermove = (event) => {
     if (event.target && event.target !== canvas) return;
     const viewport = canvasViewport(stage);
+    if (event.pointerType === "touch") {
+      const previous = touches.get(event.pointerId);
+      if (!previous) return;
+      const point = canvasPointFromEvent(canvas, event);
+      touches.set(event.pointerId, point);
+      if (touches.size >= 2) {
+        const other = Array.from(touches).find(([id]) => id !== event.pointerId)?.[1];
+        if (!other || touches.size > 2) return;
+        const distance = (p: typeof point) => Math.max(1, Math.hypot(p.x - other.x, p.y - other.y));
+        const camera = dollyCamera(state.camera, distance(previous) / distance(point), {
+          viewport, screenX: (previous.x + other.x) / 2, screenY: (previous.y + other.y) / 2,
+        });
+        state.camera = panCamera(camera, viewport, (point.x - previous.x) / 2, (point.y - previous.y) / 2);
+        state.options.view.camera = state.goal = state.camera;
+        drawFrame(canvas, root, stage, state);
+        return;
+      }
+    }
     if (state.pointer.mode === "idle") {
       const scene = state.lastScene ?? rebuildScene(state, viewport);
       const point = canvasPointFromEvent(canvas, event);
@@ -905,10 +946,19 @@ function attachCanvasHandlers(
     } catch {
       // Matching guard for synthetic pointers; see onpointerdown.
     }
+    if (event.pointerType === "touch") {
+      if (!touches.delete(event.pointerId)) return;
+      const remaining = touches.values().next().value;
+      if (remaining) {
+        const rect = canvas.getBoundingClientRect();
+        state.pointer = { mode: "pan", moved: true, nodeId: null,
+          lastX: rect.left + remaining.x, lastY: rect.top + remaining.y };
+        canvas.dataset.kgPointer = "pan";
+        return;
+      }
+    }
     const { mode, nodeId, moved } = state.pointer;
-    state.pointer = { mode: "idle", nodeId: null, lastX: 0, lastY: 0, moved: false };
-    delete canvas.dataset.kgPointer;
-    canvas.style.cursor = "grab";
+    resetPointer();
     if (!moved && mode === "drag-node" && nodeId) {
       state.options.onSelect(nodeId);
       return;
