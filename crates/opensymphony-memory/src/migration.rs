@@ -193,6 +193,30 @@ fn migration_sources(root: &Path) -> Result<OfflineArchive, MemoryError> {
     if info.version == 2 && ownership != info.owners {
         return Err(graph_error("source inventory mismatch"));
     }
+    // A local v3 store can have a live owner and no repository scopes.
+    // Bind those records only after validating the manifest and all
+    // existing provenance. Keep explicit parent and runtime scopes.
+    for record in &mut records {
+        let issue = &mut record.capture.issue;
+        let bind = |scopes: &mut Vec<KnowledgeScope>| {
+            if !scopes
+                .iter()
+                .any(|scope| scope.kind == KnowledgeScopeKind::Repository)
+            {
+                scopes.push(KnowledgeScope {
+                    kind: KnowledgeScopeKind::Repository,
+                    id: record.repository.clone(),
+                    label: None,
+                });
+            }
+        };
+        bind(&mut issue.scope_refs);
+        let owned = issue
+            .source_scope_refs
+            .entry(record.owner.clone())
+            .or_insert_with(|| issue.scope_refs.clone());
+        bind(owned);
+    }
     let mut revisions = BTreeSet::new();
     for snap in &snapshots {
         if !repositories.contains(&snap.repository)

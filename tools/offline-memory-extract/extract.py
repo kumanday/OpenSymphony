@@ -130,8 +130,6 @@ def extract(db, output, repository, source_repo):
             owners = json.loads(row.get("source_ids_json") or "[]")
             owner = owners[0] if len(owners) == 1 else "archive:" + repository
             scopes = json.loads(row.get("scope_refs_json") or "[]")
-            if not any(s["kind"] == "repository" for s in scopes) and not owners:
-                scopes.append(dict(kind="repository", id=repository))
             if not any(s["kind"] == "work_item" for s in scopes):
                 scopes.append(dict(kind="work_item", id=key))
             # Preserve immutable run envelopes when mapping an explicit alias.
@@ -144,6 +142,11 @@ def extract(db, output, repository, source_repo):
                         name = scope["id"]
                         if name == source_repo or name.startswith(source_repo + "@"):
                             scope["id"] = repository + name[len(source_repo):]
+            # A live owner identifies a writer, not a repository. A local
+            # catalog may lack a repository in either provenance map.
+            for refs in [scopes, *source_scopes.values()]:
+                if not any(scope["kind"] == "repository" for scope in refs):
+                    refs.append(dict(kind="repository", id=repository))
             if len(owners) > 1 and set(owners) != set(source_scopes):
                 raise ValueError(f"Unverified source ownership on {key}")
             if len(owners) > 1:

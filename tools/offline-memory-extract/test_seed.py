@@ -10,6 +10,8 @@ from threading import Thread
 
 from combine import combine
 import unittest
+from unittest.mock import patch
+from extract import extract
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
@@ -63,6 +65,46 @@ def archive(folder, missing_pr=False):
 
 
 class SeedTest(unittest.TestCase):
+    def test_owned_local_export_is_readable_by_repository(self):
+        binary = Path(os.environ.get("OPENSYMPHONY_BIN", "target/debug/opensymphony")).resolve()
+        repo = "github:repository:team/app"
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            database = root / "source" / "memory.duckdb"
+            database.parent.mkdir()
+            database.touch()
+            tables = {
+                "issues": [dict(issue_key="APP-1", title="Local capture",
+                                body="## Outcome\\nRetain the check", visibility="private",
+                                source_hash="hash", docs_sync_status="pending",
+                                captured_at="2026-01-01T00:00:00Z", archive_status="archived",
+                                source_ids_json='["__live_capture__"]', scope_refs_json="[]")],
+                "source_scope_refs": [dict(concept_id="issues/APP-1", source_id="__live_capture__",
+                                           scope_kind="work_item",scope_id="APP-1")],
+            }
+            def read(command):
+                sql = command[-1]
+                if "information_schema" in sql:
+                    return json.dumps([{"table_name":name} for name in tables])
+                return json.dumps(tables[sql.split('"')[1]])
+            mask = os.umask(0o077)
+            try:
+                with patch("extract.subprocess.check_output", side_effect=read):
+                    extract(database,root/"archive",repo,None)
+            finally:
+                os.umask(mask)
+            issue = json.loads((root/"archive"/"records.json").read_text())[0]["capture"]["issue"]
+            for scopes in [issue["scope_refs"],issue["source_scope_refs"]["__live_capture__"]]:
+                self.assertIn(dict(kind="repository",id=repo),scopes)
+            def run(*args):
+                return subprocess.check_output([binary,"memory",*args],cwd=root,
+                                               env={"PATH":os.environ["PATH"],"HOME":work})
+            run("init")
+            for action in ["import","verify","activate"]:
+                run("migrate",action,"archive")
+            self.assertIn(b"Local capture",run("brief","APP-1","--repo",repo))
+            self.assertEqual(json.loads(run("seed","preview","--repository",repo))["captures"],1)
+
     def test_disjoint_owners_and_conflicting_repository(self):
         binary = Path(os.environ.get("OPENSYMPHONY_BIN", "target/debug/opensymphony")).resolve()
         with tempfile.TemporaryDirectory() as work:
