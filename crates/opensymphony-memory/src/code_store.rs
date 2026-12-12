@@ -61,12 +61,17 @@ impl CodeView {
         }
     }
     fn persist(&self, db: &Connection) -> Result<(), MemoryError> {
-        let snap = keyed_id(&[
-            &self.repo,
-            &self.revision,
-            &self.fingerprint,
-            &self.observed,
-        ]);
+        let mut analyzed = vec![];
+        let mut summary = CodeRepoAccumulator {
+            repo_id: self.repo.clone(),
+            head_revision: (!self.revision.is_empty()).then(|| self.revision.clone()),
+            indexed_at: self.observed.parse().ok(),
+            has_current: true,
+            worktree_dirty: self.dirty,
+            symbol_count: self.symbols.len(),
+            edge_count: self.edges.len(),
+            ..Default::default()
+        };
         let mut files = vec![];
         let mut declarations = vec![];
         let mut calls = vec![];
@@ -82,8 +87,23 @@ impl CodeView {
                 facts,
                 keyed_id(&[&self.repo, path]),
             ]);
+            if file.metadata.analyzed {
+                analyzed.push(vec![fid.clone()]);
+                summary.paths.insert(path.clone());
+                summary.languages.insert(file.metadata.language.clone());
+            }
             ids.insert(path, fid);
         }
+        let contents = sha256_hex(&serde_json::to_string(&ids)?);
+        let snap = keyed_id(&[
+            &self.repo,
+            &self.branch,
+            &self.revision,
+            &self.fingerprint,
+            &self.dirty.to_string(),
+            &contents,
+        ]);
+        let summary = serde_json::to_string(&summary.into_summary())?;
         let mut versions = BTreeMap::new();
         for (key, s) in &self.symbols {
             let fid = &ids[&s.path];
@@ -119,10 +139,13 @@ impl CodeView {
             }
         }
         db.write(|c|{
+        let same=run_query(c,"MATCH (r:Repository {id:$repo}) WHERE r.head=$id RETURN r.id",vec![("repo",param(&self.repo)),("id",param(&snap))])?;
+        if !same.is_empty(){return Ok(())}
         run_query(c,"MERGE (r:Repository {id:$repo}) MERGE (s:Snapshot {id:$id}) SET s.repository=$repo,s.revision=$rev,s.fingerprint=$fp,s.observed=$observed,s.branch=$branch,s.dirty=$dirty MERGE (r)-[:HAS_SNAPSHOT]->(s)",
             vec![("repo",param(&self.repo)),("id",param(&snap)),("rev",param(&self.revision)),("fp",param(&self.fingerprint)),("observed",param(&self.observed)),("branch",param(&self.branch)),("dirty",Param::Bool(self.dirty))])?;
         for (rows,query) in [
            (files,"UNWIND $batch AS x MATCH (s:Snapshot {id:$snap}) MERGE (f:FileVersion {id:x[1]}) ON CREATE SET f.repository=$repo,f.path=x[2],f.language=x[3],f.payload=x[4] MERGE (s)-[:INCLUDES]->(f) MERGE (p:CodePath {id:x[5]}) ON CREATE SET p.repository=$repo,p.path=x[2] MERGE (f)-[:VERSION_OF]->(p)"),
+           (analyzed,"UNWIND $batch AS x MATCH (s:Snapshot {id:$snap}), (f:FileVersion {id:x[1]}) MERGE (s)-[:ANALYZED]->(f)"),
            (declarations,"UNWIND $batch AS x MATCH (f:FileVersion {id:x[1]}) MERGE (v:SymbolVersion {id:x[2]}) ON CREATE SET v.repository=$repo,v.symbolKey=x[3],v.name=x[4],v.payload=x[5] MERGE (f)-[:DECLARES]->(v)"),
            (calls,"UNWIND $batch AS x MATCH (a:SymbolVersion {id:x[1]}),(b:SymbolVersion {id:x[2]}) MERGE (a)-[:CALLS {occurrence:x[3],snapshotId:$snap,confidence:x[4],predicate:x[5]}]->(b)"),
            (hints,"UNWIND $batch AS x MATCH (a:SymbolVersion {id:x[1]}) MERGE (h:ReferenceHint {id:x[2]}) ON CREATE SET h.repository=$repo,h.targetHint=x[4] MERGE (a)-[:HAS_HINT {occurrence:x[3],snapshotId:$snap}]->(h)")
@@ -135,6 +158,7 @@ impl CodeView {
              run_query(c,query,args)?;
            }
         }
+        run_query(c,"MATCH (s:Snapshot {id:$id}) MERGE (m:SnapshotSummary {id:$id}) SET m.repository=$repo,m.payload=$summary MERGE (s)-[:HAS_SUMMARY]->(m)",vec![("repo",param(&self.repo)),("id",param(&snap)),("summary",param(summary))])?;
         run_query(c,"MATCH (r:Repository {id:$repo}) SET r.head=$id",vec![("repo",param(&self.repo)),("id",param(&snap))])?;
         Ok(())
     })?;

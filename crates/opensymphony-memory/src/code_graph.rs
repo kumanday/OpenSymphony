@@ -825,26 +825,14 @@ pub fn code_graph_repos(
         return Ok(unindexed_code_repo_list(config));
     };
     let mut repos = BTreeMap::new();
-    for repo in db.repos()? {
-        if !config.repository_sources.is_empty() && !config.repository_sources.contains_key(&repo) {
-            continue;
+    let summaries:Vec<CodeRepoSummary>=decode_rows(db.read(
+        "MATCH (r:Repository)-[:HAS_SNAPSHOT]->(s:Snapshot)-[:HAS_SUMMARY]->(m:SnapshotSummary) WHERE r.head=s.id RETURN m.payload",vec![])?)?;
+    for summary in summaries {
+        if config.repository_sources.is_empty()
+            || config.repository_sources.contains_key(&summary.repo_id)
+        {
+            repos.insert(summary.repo_id.clone(), summary);
         }
-        let data = db.view(&repo, "")?;
-        let mut row = CodeRepoAccumulator {
-            repo_id: repo.clone(),
-            head_revision: (!data.revision.is_empty()).then(|| data.revision.clone()),
-            indexed_at: data.observed.parse().ok(),
-            has_current: true,
-            worktree_dirty: data.dirty,
-            symbol_count: data.symbols.len(),
-            edge_count: data.edges.len(),
-            ..Default::default()
-        };
-        for f in data.files.values().filter(|f| f.metadata.analyzed) {
-            row.paths.insert(f.path.clone());
-            row.languages.insert(f.metadata.language.clone());
-        }
-        repos.insert(repo, row.into_summary());
     }
     if repos.is_empty() || !config.repository_sources.is_empty() {
         for r in unindexed_code_repo_list(config).repos {
@@ -4465,22 +4453,24 @@ fn code_graph_atlas_snapshot(
         return Err(CodeGraphProjectionError::RepoNotFound(repo_id.to_string()));
     };
 
-    let data = connection.view(repo_id, "")?;
-    let docs = data
-        .files
-        .values()
-        .filter(|f| f.metadata.analyzed)
-        .map(|f| {
-            (
-                f.path.clone(),
-                f.metadata.language.clone(),
+    // Never materialize declarations or calls to list a directory.
+    let Some(row)=connection.read("MATCH (r:Repository {id:$repo})-[:HAS_SNAPSHOT]->(s:Snapshot)-[:HAS_SUMMARY]->(m:SnapshotSummary) WHERE s.id=r.head RETURN s.id,m.payload",vec![("repo",param(repo_id))])?.pop() else {
+        return Err(CodeGraphProjectionError::RepoNotFound(repo_id.to_owned()))
+    };
+    let summary: CodeRepoSummary =
+        serde_json::from_str(string_col(&row[1])?).map_err(MemoryError::from)?;
+    let records=connection.read(&format!("MATCH (:Snapshot {{id:$id}})-[:ANALYZED]->(f:FileVersion) RETURN f.path,f.language ORDER BY f.path LIMIT {CODE_GRAPH_MAX_RECORDS}"),vec![("id",row[0].clone())])?;
+    let docs = records
+        .iter()
+        .map(|r| {
+            Ok((
+                string_col(&r[0])?.to_string(),
+                string_col(&r[1])?.to_string(),
                 "current".to_string(),
-            )
+            ))
         })
-        .collect::<Vec<_>>();
-    let total_documents = docs.len();
-
-    let dropped = total_documents.saturating_sub(CODE_GRAPH_MAX_RECORDS);
+        .collect::<Result<Vec<_>, MemoryError>>()?;
+    let dropped = summary.document_count.saturating_sub(docs.len());
     let mut nodes = BTreeMap::new();
     let mut edges = BTreeMap::new();
     for (path, language, freshness) in docs.into_iter().take(CODE_GRAPH_MAX_RECORDS) {

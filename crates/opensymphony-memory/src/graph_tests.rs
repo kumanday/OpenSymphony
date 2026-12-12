@@ -292,3 +292,64 @@ fn graph_reader_guards_and_generations_survive_rollback_and_reopen() {
     drop(writer);
     assert_eq!(memory_generation(&config).expect("reopen"), 1);
 }
+
+#[test]
+fn overview_reads_use_native_membership_and_replay_is_idempotent() {
+    let root = TempDir::new().expect("repo");
+    let config = config_for(root.path());
+    let db = open_index(&config).expect("open");
+    let doc = CodeIntelDocumentInput {
+        path: "src/graph.rs".into(),
+        language: "rust".into(),
+        content_sha256: "v1".into(),
+        parser_id: "rust".into(),
+        parser_version: "one".into(),
+        query_pack_version: "one".into(),
+        byte_len: 0,
+        line_count: 0,
+        symbols: vec![],
+        edges: vec![],
+        diagnostics: vec![],
+    };
+    let batch = CodeIntelPersistBatch {
+        repo_id: "repo".into(),
+        commit_sha: Some("deadbeef".into()),
+        worktree_dirty: false,
+        documents: vec![doc],
+    };
+    for _ in 0..2 {
+        persist_code_intel_documents(&config, batch.clone()).expect("snapshot");
+    }
+    let rows = db
+        .read(
+            "MATCH (:Snapshot)-[:ANALYZED]->(f:FileVersion) RETURN f.path",
+            vec![],
+        )
+        .expect("query");
+    assert_eq!(rows, vec![vec![param("src/graph.rs")]]);
+    db.0.views.lock().expect("cache").clear();
+    assert_eq!(
+        code_graph_repos(&config, false).expect("repos").repos[0].document_count,
+        1
+    );
+    let graph = code_graph_snapshot(
+        &config,
+        "repo",
+        CodeGraphSnapshotOptions {
+            mode: CodeGraphMode::Atlas,
+            path: None,
+            symbol_key: None,
+            depth: 1,
+            aggregate: None,
+            include_stale: false,
+        },
+    )
+    .expect("atlas");
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .any(|n| n.path_display.as_deref() == Some("src/graph.rs"))
+    );
+    assert!(db.0.views.lock().expect("cache").is_empty());
+}

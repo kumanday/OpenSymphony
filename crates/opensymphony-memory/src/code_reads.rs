@@ -244,7 +244,13 @@ pub fn withdraw_code_repository(
     repository_id: &str,
 ) -> Result<(), MemoryError> {
     open_index(config)?.write(|c| {
-        for name in ["ReferenceHint", "SymbolVersion", "FileVersion", "Snapshot"] {
+        for name in [
+            "ReferenceHint",
+            "SymbolVersion",
+            "FileVersion",
+            "SnapshotSummary",
+            "Snapshot",
+        ] {
             run_query(
                 c,
                 &format!("MATCH (v:{name} {{repository:$repo}}) DETACH DELETE v"),
