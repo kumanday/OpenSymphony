@@ -3,7 +3,12 @@
 struct MigrationManifest {
     version: u32,
     issues: usize,
+    #[serde(default)]
     repository: String,
+    #[serde(default)]
+    repositories: BTreeSet<String>,
+    #[serde(default)]
+    owners: BTreeMap<String, String>,
     files: BTreeMap<String, String>,
 }
 #[derive(Deserialize)]
@@ -36,7 +41,17 @@ fn migration_sources(root: &Path) -> Result<OfflineArchive, MemoryError> {
     }
     let data = read_to_string(&manifest)?;
     let info: MigrationManifest = serde_json::from_str(&data)?;
-    if info.version != 1 || info.repository.is_empty() || !info.files.contains_key("records.json") {
+    let repositories = match info.version {
+        1 if !info.repository.is_empty() => BTreeSet::from([info.repository.clone()]),
+        2 if !info.repositories.is_empty()
+            && !info.owners.is_empty()
+            && info.files.contains_key("sources.json") =>
+        {
+            info.repositories.clone()
+        }
+        _ => return Err(graph_error("invalid source inventory")),
+    };
+    if !info.files.contains_key("records.json") {
         return Err(graph_error("unsupported or incomplete archive"));
     }
     let mut records = Vec::<ImportRecord>::new();
@@ -63,10 +78,31 @@ fn migration_sources(root: &Path) -> Result<OfflineArchive, MemoryError> {
         return Err(graph_error("empty or incomplete record inventory"));
     }
     let mut seen = BTreeSet::new();
+    let mut ownership = BTreeMap::new();
+    let mut identities = BTreeSet::new();
     for record in &records {
         let issue = &record.capture.issue;
         if record.owner.is_empty()
-            || record.repository != info.repository
+            || !repositories.contains(&record.repository)
+            || record.repository.is_empty()
+            || ownership
+                .insert(record.owner.clone(), record.repository.clone())
+                .is_some_and(|previous| previous != record.repository)
+            || issue.concept_id.is_empty()
+            || issue.source_hash.is_empty()
+            || !identities.insert((&record.owner, &issue.concept_id))
+            || issue
+                .source_scope_refs
+                .keys()
+                .any(|owner| owner != &record.owner)
+            || issue.scope_refs.iter().any(|scope| {
+                scope.kind == KnowledgeScopeKind::Repository && scope.id != record.repository
+            })
+            || issue.source_refs.iter().any(|r| {
+                r.repo_id
+                    .as_ref()
+                    .is_some_and(|id| id != &record.repository)
+            })
             || issue.issue_key.is_empty()
             || !seen.insert((&record.owner, &issue.issue_key))
             || !issue
@@ -79,11 +115,14 @@ fn migration_sources(root: &Path) -> Result<OfflineArchive, MemoryError> {
             return Err(graph_error("conflicting or invalid source identity"));
         }
     }
+    if info.version == 2 && ownership != info.owners {
+        return Err(graph_error("source inventory mismatch"));
+    }
     let mut revisions = BTreeSet::new();
     for snap in &snapshots {
-        if snap.repository != info.repository
+        if !repositories.contains(&snap.repository)
             || snap.revision.is_empty()
-            || !revisions.insert(&snap.revision)
+            || !revisions.insert((&snap.repository, &snap.revision))
             || snap.observed.parse::<DateTime<Utc>>().is_err()
         {
             return Err(graph_error("invalid snapshot identity"));
@@ -128,6 +167,15 @@ pub fn migrate_graph(
         snapshots,
     } = migration_sources(root)?;
     let total = records.len();
+    if !config.repository_sources.is_empty()
+        && records
+            .iter()
+            .map(|r| &r.repository)
+            .chain(snapshots.iter().map(|s| &s.repository))
+            .any(|r| !config.repository_sources.contains_key(r))
+    {
+        return Err(graph_error("archive includes an unregistered repository"));
+    }
     let archived = records.iter().filter(|r| r.archived).count();
     let pr_rows = records.iter().map(|r| r.capture.prs.len()).sum::<usize>();
     let summary = serde_json::json!({"action":action,"manifest":manifest,"issues":total,"archived":archived,"prRows":pr_rows,"codeSnapshots":snapshots.len(),"fileMemberships":snapshots.iter().map(|s|s.files.len()).sum::<usize>(),"unavailableFiles":snapshots.iter().map(|s|s.missing).sum::<usize>()});
@@ -186,7 +234,7 @@ pub fn migrate_graph(
     }
     let db = open_existing_index_read_only(&stage)?
         .ok_or_else(|| graph_error("run import for this manifest first"))?;
-    let actual=db.read("MATCH (s:Source)-[:OWNS]->(c:Capture)<-[:HAS_CAPTURE]-(w:WorkItem) WHERE c.active RETURN s.id,w.id,c.payload,c.archived",vec![])?;
+    let actual=db.read("MATCH (s:Source)-[:OWNS]->(c:Capture)<-[:HAS_CAPTURE]-(w:WorkItem) WHERE c.active RETURN s.id,w.id,c.payload,c.archived,s.repository",vec![])?;
     if actual.len() != total {
         return Err(graph_error("capture count differs from inventory"));
     }
@@ -200,22 +248,32 @@ pub fn migrate_graph(
             .ok_or_else(|| graph_error("unexpected owner or issue"))?;
         if string_col(&row[2])? != serde_json::to_string(&r.capture)?
             || row[3] != Param::Bool(r.archived)
+            || string_col(&row[4])? != r.repository
         {
             return Err(graph_error("capture failed verification"));
         }
     }
-    let edges=db.read("MATCH (a:WorkItem)-[d:DEPENDS_ON]->(b:WorkItem), (a)-[:HAS_CAPTURE]->(v:Capture) WHERE v.active AND v.id=d.origin RETURN a.id,b.id",vec![])?;
+    let edges=db.read("MATCH (a:WorkItem)-[d:DEPENDS_ON]->(b:WorkItem), (a)-[:HAS_CAPTURE]->(v:Capture) WHERE v.active AND v.id=d.origin RETURN a.id,b.id,v.owner",vec![])?;
     let actual = edges
         .iter()
-        .map(|r| Ok((string_col(&r[0])?.to_owned(), string_col(&r[1])?.to_owned())))
+        .map(|r| {
+            Ok((
+                string_col(&r[0])?.to_owned(),
+                string_col(&r[1])?.to_owned(),
+                string_col(&r[2])?.to_owned(),
+            ))
+        })
         .collect::<Result<BTreeSet<_>, MemoryError>>()?;
     let expected = records
         .iter()
         .flat_map(|r| {
-            r.capture
-                .blocked_by
-                .iter()
-                .map(|b| (r.capture.issue.issue_key.clone(), normalize_issue_key(b)))
+            r.capture.blocked_by.iter().map(|b| {
+                (
+                    r.capture.issue.issue_key.clone(),
+                    normalize_issue_key(b),
+                    r.owner.clone(),
+                )
+            })
         })
         .collect::<BTreeSet<_>>();
     if expected != actual {

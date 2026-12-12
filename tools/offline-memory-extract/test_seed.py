@@ -6,6 +6,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 from threading import Thread
+
+from combine import combine
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -60,6 +62,33 @@ def archive(folder, missing_pr=False):
 
 
 class SeedTest(unittest.TestCase):
+    def test_disjoint_owners_and_conflicting_repository(self):
+        binary = Path(os.environ.get("OPENSYMPHONY_BIN", "target/debug/opensymphony")).resolve()
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            env = {"PATH": os.environ["PATH"], "HOME": work}
+            def run(*args):
+                return subprocess.check_output([binary, "memory", *args], cwd=root, env=env)
+            run("init")
+            first, second = root / "a", root / "b"
+            archive(first)
+            archive(second)
+            def remap(owner):
+                data = (first / "records.json").read_text().replace("team/app","other/app")
+                data = data.replace('"owner": "source"', '"owner": "' + owner + '"')
+                (second / "records.json").write_text(data)
+                (second / "manifest.json").write_text(json.dumps(dict(version=1,repository="github:other/app",
+                    issues=3, files={"records.json":hashlib.sha256(data.encode()).hexdigest()})))
+            remap("source")
+            with self.assertRaises(ValueError):
+                combine([first,second],root/"bad")
+            remap("other")
+            self.assertEqual(combine([first,second],root/"joined")["owners"],2)
+            for action in ("preflight","import","verify","activate"):
+                self.assertEqual(json.loads(run("migrate",action,"joined"))["issues"],6)
+            for repo in ["github:team/app","github:other/app"]:
+                self.assertEqual(json.loads(run("seed","preview","--repository",repo))["captures"],3)
+
     @unittest.skipIf(os.name == "nt", "POSIX gh fixture")
     def test_github_recovers_archived_pr_and_bounds_discovery(self):
         binary = Path(os.environ.get("OPENSYMPHONY_BIN", "target/debug/opensymphony")).resolve()

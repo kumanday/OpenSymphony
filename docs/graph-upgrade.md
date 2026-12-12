@@ -61,8 +61,14 @@ versions. Activation repeats the checks and uses a non-overwriting hard link
 beside the staged checkpoint. A failed link leaves the target untouched.
 If the graph is already present, stop and inspect the destination.
 
-The archive retains the original tables. The converter handles a single
-repository per bundle and refuses ambiguous shared ownership. It reconstructs
+The archive retains the original tables. For several repositories, extract
+each owner from its own checkpoint, then run
+`python3 tools/offline-memory-extract/combine.py /private/recovery/all /private/recovery/a /private/recovery/b`.
+This produces a single archive with a source inventory and separately checked
+originals. Run the same four migration commands against the combined archive.
+Owners must map to one repository each. Shared issue keys require matching
+titles, visibility and capsule bodies. Conflicting sources stop the import.
+A central catalog missing owner-specific provenance needs the source checkpoints. It reconstructs
 completed code snapshots from matching path, digest, parser and query-pack
 versions. A missing fact becomes an explicit skip. Reindex the destination
 against its target revision to refresh derived analysis and sizes. Raw source

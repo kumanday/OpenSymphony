@@ -134,7 +134,15 @@ def extract(db, output, repository, source_repo):
                 scopes.append(dict(kind="repository", id=repository))
             if not any(s["kind"] == "work_item" for s in scopes):
                 scopes.append(dict(kind="work_item", id=key))
+            # Apply only the explicitly confirmed repository alias.
+            for scope in scopes:
+                if scope["kind"] == "repository" and scope["id"] == source_repo:
+                    scope["id"] = repository
             source_scopes = scope_index.get(concept, {owner: scopes})
+            for refs in source_scopes.values():
+                for scope in refs:
+                    if scope["kind"] == "repository" and scope["id"] == source_repo:
+                        scope["id"] = repository
             if len(owners) > 1 and set(owners) != set(source_scopes):
                 raise ValueError(f"Unverified source ownership on {key}")
             if len(owners) > 1:
@@ -176,6 +184,9 @@ def extract(db, output, repository, source_repo):
                          source_scope_refs=source_scopes, changed_files=changes)
             for field in ("labels", "tags", "links", "citations", "source_refs", "warnings"):
                 issue[field] = json.loads(row.get(field + "_json") or "[]")
+            for ref in issue["source_refs"]:
+                if source_repo and ref.get("repo_id")==source_repo:
+                    ref["repo_id"]=repository
             for blocker in deps:
                 issue["links"].append(dict(target=f"/issues/{blocker}.md", label="depends_on"))
             for pr in pulls:
