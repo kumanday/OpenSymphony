@@ -109,6 +109,8 @@ args = sys.argv[1:]
 assert args[-2:] == ["--repo","github.com/team/app"]
 if args[:2] == ["pr", "list"]:
     assert args[args.index("--limit")+1] == "8"
+    if __import__("pathlib").Path("offline").exists():
+        sys.exit(1)
     print(json.dumps([dict(number=2,title="APP-2 additional evidence"),dict(number=99,title="APP-29 other task")]))
 else:
     assert args[:2] == ["pr","view"] and args[2] in ("1","2","3")
@@ -117,7 +119,17 @@ else:
         body="Warning: Keep the author and reviewer evidence separate",title="PR summary")))
 """)
             gh.chmod(0o700)
-            result = json.loads(run("seed", "run", "--github", "--linear", "--repository", "github:team/app"))
+            (root/"offline").touch()
+            incomplete = json.loads(run("seed", "run", "--github", "--linear", "--repository", "github:team/app"))
+            self.assertEqual(incomplete["state"],"complete")
+            self.assertIn("GitHub discovery unavailable",str(incomplete["receipts"]))
+            before=json.loads(run("review","list"))
+            self.assertEqual(len(before),2)
+            run("review","accept",before[0]["revision"])
+            (root/"offline").unlink()
+            result=json.loads(run("seed","retry","--github","--linear","--job",incomplete["id"]))
+            self.assertEqual(result["retry_attempt"],1)
+            self.assertEqual(json.loads(run("review","list",before[0]["revision"]))[0]["state"],"accepted")
             self.assertEqual(result["state"], "complete")
             self.assertEqual(result["requests"], 0)
             self.assertIn("Linear archive lookup unavailable",str(result["receipts"]))
@@ -164,6 +176,10 @@ else:
             self.assertEqual(len(result["usage"]),1)
             self.assertIn("reservation retained",str(result["receipts"]))
             self.assertEqual(Model.calls, 2)
+            retry=call("seed","retry","--job",job["id"],*flags)
+            self.assertEqual(retry["reserved_micros"],result["reserved_micros"])
+            self.assertEqual(retry["usage"],result["usage"])
+            self.assertEqual(Model.calls,2)
             self.assertIn(b"Reviewed guidance", invoke("brief", "APP-1"))
             before_review = call("history", "APP-1", "--as-of", "2024-02-01T00:00:00Z")
             self.assertEqual([event["kind"] for event in before_review],

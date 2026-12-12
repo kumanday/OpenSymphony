@@ -14,7 +14,7 @@ interface Proposal {
 }
 interface Job {
   id: string; repository: string; state: string; position: number; total: number;
-  github: boolean; linear: boolean; profile_required: boolean; requests: number;
+  github: boolean; linear: boolean; lookup_gaps?: number; profile_required: boolean; requests: number;
   reserved_micros: number; accounted_micros: number;
 }
 interface Result { items: Proposal[]; jobs: Job[]; count: number; active?: string; failed?: string }
@@ -63,6 +63,7 @@ export class GraphAdministration {
         ${result.jobs.map((j) => `<div class="os-seed-job"><strong>${escapeHtml(j.repository)}</strong>
           <p>${escapeHtml(j.state)} · ${j.position} / ${j.total} · ${j.requests} model requests</p>
           ${j.requests ? `<p>Reserved $${(j.reserved_micros / 1e6).toFixed(6)} · estimated $${(j.accounted_micros / 1e6).toFixed(6)}</p>` : ""}
+          ${j.state === "complete" && j.lookup_gaps ? `<p>${j.lookup_gaps} incomplete lookups · ${j.profile_required || j.linear ? "Retry with the original CLI options" : buttons(["retry"],j.id)}</p>` : ""}
           ${result.active === j.id ? buttons(["pause","cancel"], j.id) :
             ["paused","running"].includes(j.state) ? j.profile_required || j.linear ? "Resume with the original CLI profile" : buttons(["resume","cancel"], j.id) : ""}
         </div>`).join("")}

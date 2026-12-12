@@ -167,6 +167,14 @@ batches under the offline writer lock. Cancellation preserves prior decisions.
 Resume with the same profile and GitHub setting. Status includes unavailable
 PRs, mismatched repositories, missing commits and model failures.
 
+After a failed lookup, use `opensymphony memory seed retry --job "$JOB"`
+with the original provider flags and profile. This rechecks captures with
+gaps in a completed job. Use `resume` if the retry pauses at the batch
+limit. Existing claims, decisions, usage and reservations remain intact.
+A recovered PR can use remaining budget. Changed evidence for a PR that
+already has a receipt goes through local rules without another model call.
+The local review panel exposes Retry for eligible local jobs.
+
 The default pass reads stored PR summaries and, when the checkout's origin
 matches, local merge messages. It needs no Linear session
 and never changes issue state. `--linear` uses the configured Linear

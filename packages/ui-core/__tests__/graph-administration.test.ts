@@ -40,4 +40,22 @@ describe("private graph administration", () => {
     await click("run");
     expect(admin).toHaveBeenCalledWith({ action: "run", job: "fixture", github: true, repository: "github:team/project" });
   });
+
+  it("retries only a completed job with incomplete provider lookups", async () => {
+    const root = document.createElement("div");
+    const admin = jest.fn(async (_req: Record<string, unknown>) => ({
+      count:0, items:[], jobs:[0,1].map(lookup_gaps => ({
+        repository:"github:org/app", id:String(lookup_gaps), state:"complete", lookup_gaps, github:true,
+      })),
+    }));
+    const render = () => { root.innerHTML = panel.render(); panel.bind(root, admin); };
+    const panel = new GraphAdministration(render, jest.fn());
+    render();
+    root.querySelector("button")!.click();
+    await Promise.resolve();
+    const buttons = root.querySelectorAll<HTMLButtonElement>('[data-seed="retry"]');
+    expect(buttons).toHaveLength(1);
+    buttons[0]!.click();
+    expect(admin).toHaveBeenCalledWith({action:"retry",job:"1",github:true});
+  });
 });

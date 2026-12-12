@@ -143,7 +143,7 @@ enum MemoryCommand {
         about = "Recover PR evidence in bounded offline batches and propose lessons for review"
     )]
     Seed {
-        #[arg(value_parser=["preview","run","status","pause","cancel","resume"])]
+        #[arg(value_parser=["preview","run","status","pause","cancel","resume","retry"])]
         action: String,
         #[arg(long)]
         repository: Option<String>,

@@ -169,7 +169,7 @@ async fn apply(
             }
             seed_controlled(&config, command.seed(), None).await
         }
-        "run" | "resume" => {
+        "run" | "resume" | "retry" => {
             let id = command.job.clone().ok_or_else(invalid)?;
             if command.action == "run" {
                 let preview = seed_controlled(

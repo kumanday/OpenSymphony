@@ -57,6 +57,10 @@ struct SeedJob {
     state: String,
     captures: Vec<String>,
     position: usize,
+    #[serde(default)]
+    retry_attempt: u32,
+    #[serde(default)]
+    lookup_gaps: BTreeSet<String>,
     requests: u64,
     reserved_micros: u64,
     profile: String,
@@ -1105,7 +1109,7 @@ pub async fn seed_controlled(
         if req.action == "status" {
             return Ok(seed_json!(job));
         }
-        if matches!(job.state.as_str(), "complete" | "cancelled") {
+        if job.state == "cancelled" || (job.state == "complete" && req.action != "retry") {
             return Err(graph_error("job is terminal"));
         }
         match req.action {
@@ -1118,6 +1122,16 @@ pub async fn seed_controlled(
                 .into();
                 save_job(&db, &job)?;
                 return Ok(seed_json!(job));
+            }
+            "retry"
+                if job.state == "complete"
+                    && !job.lookup_gaps.is_empty()
+                    && digest == job.profile
+                    && req.github == job.github
+                    && req.tracker.is_some() == job.linear =>
+            {
+                job.position = 0;
+                job.retry_attempt = job.retry_attempt.saturating_add(1);
             }
             "resume"
                 if digest == job.profile
@@ -1141,8 +1155,13 @@ pub async fn seed_controlled(
     let end = (job.position + req.batch).min(job.captures.len());
     while job.position < end {
         let capture = job.captures[job.position].clone();
+        if job.retry_attempt > 0 && !job.lookup_gaps.contains(&capture) {
+            job.position += 1;
+            continue;
+        }
         let rows=db.read("MATCH (s:Source)-[:OWNS]->(v:Capture {id:$id}) WHERE v.active AND s.repository=$repo RETURN v.payload",vec![("id",param(&capture)),("repo",param(&job.repository))])?;
         let Some(item) = decode_rows::<StoredCapture>(rows)?.pop() else {
+            job.lookup_gaps.remove(&capture);
             job.receipts.insert(capture, "withdrawn".into());
             job.position += 1;
             save_job(&db, &job)?;
@@ -1154,9 +1173,6 @@ pub async fn seed_controlled(
             result=recover_evidence(config,&job.repository,&item,job.github,req.tracker)=>result?,
         };
         let key = &item.issue.issue_key;
-        if !gaps.is_empty() {
-            job.receipts.insert(format!("{key}:gaps"), gaps.join(", "));
-        }
         for excerpt in excerpts {
             if let Some(signal) = control
                 .as_ref()
@@ -1165,13 +1181,18 @@ pub async fn seed_controlled(
             {
                 return stop_seed(&db, &mut job, signal);
             }
-            let fingerprint = keyed_id(&[&capture, &excerpt.locator]);
+            // Keep reservations keyed to the original PR. If a retry
+            // recovers richer evidence for that same PR, run local rules
+            // only. Never charge a second time for a reserved request.
+            let source = keyed_id(&[&capture, &excerpt.locator]);
+            let fingerprint = keyed_id(&[&source, &excerpt.revision, &excerpt.text]);
             if job.receipts.contains_key(&fingerprint) {
                 continue;
             }
+            let previous = job.receipts.contains_key(&source);
             let mut findings = local_findings(&excerpt);
             let mut status = "review";
-            if let Some(profile) = profile {
+            if let Some(profile) = profile.filter(|_| !previous) {
                 if job.requests >= profile.max_requests
                     || price > profile.budget_micros.saturating_sub(job.reserved_micros)
                 {
@@ -1179,10 +1200,8 @@ pub async fn seed_controlled(
                 } else {
                     job.requests += 1;
                     job.reserved_micros += price;
-                    job.receipts.insert(
-                        fingerprint.clone(),
-                        format!("{key}: reserved, outcome unknown"),
-                    );
+                    job.receipts
+                        .insert(source.clone(), format!("{key}: reserved, outcome unknown"));
                     save_job(&db, &job)?;
                     let result = tokio::select! {
                         biased;
@@ -1208,6 +1227,9 @@ pub async fn seed_controlled(
                     }
                 }
             }
+            if !previous {
+                job.receipts.insert(source, format!("{key}: {status}"));
+            }
             job.receipts.insert(
                 fingerprint.clone(),
                 format!("{key}: {status}, {} proposed", findings.len()),
@@ -1225,6 +1247,19 @@ pub async fn seed_controlled(
                 )?;
                 put_observation(c, &job.id, "seed", &job.repository, &job)
             })?;
+        }
+        // Update the retry queue only after all excerpts are durable.
+        if let Some(prior) = job.receipts.remove(&format!("{key}:gaps")) {
+            job.receipts.insert(
+                format!("{key}:previous-gaps-{}-{capture}", job.retry_attempt),
+                prior,
+            );
+        }
+        if gaps.is_empty() {
+            job.lookup_gaps.remove(&capture);
+        } else {
+            job.lookup_gaps.insert(capture);
+            job.receipts.insert(format!("{key}:gaps"), gaps.join(", "));
         }
         job.position += 1;
         save_job(&db, &job)?;
@@ -1318,6 +1353,6 @@ pub fn seed_jobs(config: &MemoryConfig) -> Result<SeedJson, MemoryError> {
         "id":j.id,"state":j.state,"repository":j.repository,"position":j.position,
         "total":j.captures.len(),"requests":j.requests,"reserved_micros":j.reserved_micros,
         "accounted_micros":j.accounted_micros,"github":j.github,"linear":j.linear,
-        "profile_required":j.profile!=sha256_hex("null")
+        "profile_required":j.profile!=sha256_hex("null"),"lookup_gaps":j.lookup_gaps.len()
     })).collect()))
 }
