@@ -1,576 +1,394 @@
 # OpenSymphony
 
-OpenSymphony is a Rust implementation of the [OpenAI Symphony](https://github.com/openai/symphony) specification for orchestrating AI coding agents. It connects to [Linear](https://linear.app) for issue tracking and runs issues through the managed [OpenHands](https://github.com/OpenHands/OpenHands) agent-server, the local Codex app-server, or a local ACP v1 agent.
+[![Ask DeepWiki](docs/images/deepwiki.svg)](https://deepwiki.com/kumanday/OpenSymphony)
 
-![OpenSymphony desktop task graph showing Completed, Current, and Backlog panes with selected-task critical path](docs/images/os-tg-ancestry-critical-path.png)
+OpenSymphony runs coding agents on [Linear](https://linear.app) issues. It
+implements [OpenAI Symphony](https://github.com/openai/symphony/blob/main/SPEC.md)
+in Rust. The scheduler checks dependencies, prepares a Git checkout for each
+eligible issue, and dispatches OpenHands, Codex, or a local ACP agent. The
+desktop app shows what each agent is doing and what blocks the next task.
 
-## What is OpenSymphony?
+[Quick start](#quick-start) · [Desktop](#desktop) · [Project memory](#project-memory) · [Documentation](#documentation) · [Website](https://opensymphony.dev/) · [Changelog](https://opensymphony.dev/changelog/)
 
-OpenSymphony automates software development workflows by:
+![Task Graph with the dependencies of VIZ-117 highlighted across the Current and Backlog columns](docs/images/os-tg-ancestry-critical-path.png)
 
-1. **Polling Linear** for issues in active states (Todo, In Progress, etc.)
-2. **Creating isolated workspaces** for each issue with lifecycle hooks
-3. **Dispatching AI agents** through OpenHands, Codex, or a configured ACP profile
-4. **Managing retries, reconciliation, and cleanup** based on issue state changes
-5. **Providing a desktop operator dashboard** for task graph, run detail, and memory navigation
+In the [sample project](docs/graph-view.md#graph-visualization-workbench)
+shown here, the release evidence pack (VIZ-117) is waiting on two tasks.
+Select it in the Task Graph to trace both paths back to their blockers.
 
-### Key Features
+## Quick start
 
-- **Hierarchy-aware scheduling**: Parent issues wait for sub-issues to complete
-- **Multi-repository projects**: Repository-bound sub-issues run in their own checkouts; an unlabeled parent checks their merged work
-- **Live runtime updates**: OpenHands uses WebSocket with REST reconciliation; Codex and ACP use local stdio
-- **Per-issue workspaces**: Deterministic, isolated directories with lifecycle hooks
-- **GraphQL-only Linear integration**: The scheduler polls Linear; agent-side writes use checked-in helper/query assets
-- **Dependency-aware Task Graph**: Shows dispatchable work, roadmap backlog, and selected-task critical paths
-- **Harness selection**: OpenHands, local Codex app-server, or a configured ACP v1 stdio agent
-- **Code Graph**: Tree-sitter-backed symbols, diagnostics, and source-cited structural context for agents
-- **Operational Knowledge Graph**: Builds agent-queriable and human-navigable memory from completed work
-
-OpenSymphony `1.0.0` is the compatibility boundary for the GraphQL-only Linear
-rewrite. See [Migration Guide](docs/migration-1.0.0.md) if you are upgrading an
-older setup.
-
-Version 3.0.0 adds explicit multi-repository project routing and production
-ACP worker profiles. Existing single-repository workflows remain available.
-See the [3.0 upgrade guide](docs/migration-3.0.0.md) before selecting a new
-routing mode or harness.
-
-Packaging note: crates.io exposes a single public package, `opensymphony`.
-Internally, the repo still keeps clear subsystem boundaries under
-`crates/opensymphony-*`, but those directories are now internal module trees,
-not separately published crates.
-
-## Quick Start
+> **Upgrading from v3?** Back up your instance and keep the v3 executable.
+> Follow the [graph upgrade guide](docs/graph-upgrade.md) on a private copy
+> before running v4 against an existing catalog. Migrate the graph and
+> [update the workflow instructions](#updating-an-installation) separately.
 
 ### Prerequisites
 
-- Rust 1.97.1 or newer
-- Linear API key (for tracker integration)
-- For OpenHands: Python 3.13.12 with `uv`, plus an LLM API key for an OpenAI-compatible/LiteLLM provider
-- For Codex: the [Codex CLI](https://developers.openai.com/codex/cli) with a working ChatGPT login
-
-For platform-specific Rust and Python/`uv` setup steps, see [Prerequisites](docs/prerequisites.md).
+Start with Git, Rust 1.97.1 or newer, a repository you can clone, and a
+Linear project. See [platform setup](docs/prerequisites.md) for installation
+instructions. Use a trusted machine and repository. Agents and workflow
+hooks can run commands and access files on the host.
 
 ### Installation
 
-```bash
-cargo install opensymphony
-```
-
-For OpenHands runs, install the pinned local OpenHands agent-server runtime:
+Install the [OpenSymphony CLI](https://crates.io/crates/opensymphony) from crates.io.
 
 ```bash
-opensymphony install openhands
+cargo install opensymphony --locked
 ```
 
-For Codex runs, install the [Codex CLI](https://developers.openai.com/codex/cli)
-and sign in with ChatGPT before selecting the Codex harness below.
+If the checkout pins an older Rust toolchain, use `rustup update stable`
+and `cargo +stable install opensymphony --locked`.
 
-To refresh the installed CLI later, run:
+### Bootstrap a target repo
 
-```bash
-opensymphony update
-```
-
-OpenSymphony 2.11.0 raises the minimum supported Rust version to 1.97.1. When
-upgrading an older CLI, bypass any checkout-local toolchain override with:
-
-```bash
-rustup update stable
-cargo +stable install opensymphony --locked
-```
-
-When you run `opensymphony update` from a target-repo root that already has
-`WORKFLOW.md` and `config.yaml`, it also refreshes the template-managed
-`.agents/skills/` tree without rerunning the full `init` flow.
-
-### Common Environment
-
-Before running `opensymphony run`, add your Linear key to your shell startup
-file, such as `~/.zshrc` or `~/.bashrc`:
-
-```bash
-export LINEAR_API_KEY="lin_api_..."
-```
-
-Create a personal Linear API key from
-[Settings -> Account -> Security & access](https://linear.app/settings/account/security),
-then use it for `LINEAR_API_KEY`. For advanced deployments, a Linear OAuth app
-created under `Settings -> API -> OAuth applications` can use OAuth tokens
-instead; Linear's [request limits](https://linear.app/developers/rate-limiting)
-are higher for OAuth apps (5,000 requests/hour) than personal API keys (2,500
-requests/hour). See Linear's
-[OAuth 2.0 authentication](https://linear.app/developers/oauth-2-0-authentication)
-docs for that path.
-
-### OpenHands Runtime Environment
-
-OpenHands is the default harness. For the managed local OpenHands runtime, also
-set a local agent-server secret and provider credentials:
-
-```bash
-export OH_SECRET_KEY='any-random-key'
-export LLM_MODEL="openai/accounts/fireworks/models/glm-5p1"
-export LLM_API_KEY="fw-..."
-export LLM_BASE_URL="https://api.fireworks.ai/inference/v1"
-```
-
-`OH_SECRET_KEY` can be any random secret string for the local OpenHands runtime.
-The `LLM_*` variables are required for API-key OpenHands runs unless your target
-repo's `WORKFLOW.md` has been customized to resolve the LLM configuration some
-other way.
-
-### Codex Runtime Environment
-
-For local Codex app-server runs, authenticate the Codex CLI with ChatGPT:
-
-```bash
-codex login --device-auth
-```
-
-If ChatGPT blocks device-code login, enable **Security and login -> Enable
-device code authorization for Codex** in ChatGPT settings, then retry the login.
-
-Then select the Codex harness for OpenSymphony:
-
-```bash
-export OPENSYMPHONY_HARNESS="codex_app_server"
-export OPENSYMPHONY_MODEL="gpt-5.5"
-export OPENSYMPHONY_MODEL_PROFILE="codex-chatgpt-local-keychain"
-export OPENSYMPHONY_CODEX_BIN="$(command -v codex)"
-```
-
-`OPENSYMPHONY_CODEX_BIN` is optional when `codex` is already on `PATH`. In
-Codex mode, OpenSymphony uses the operator-owned Codex CLI login; it does not
-need `LLM_MODEL`/`LLM_API_KEY`/`LLM_BASE_URL`, and it does not launch the
-managed OpenHands server for Codex-only routing.
-
-The model configuration panel in the alpha web and desktop shells records model
-strings, API-compatible endpoint metadata, subscription bootstrap metadata, and
-stored credential references. Desktop profiles persist through the local native
-settings boundary. The web shell persists profiles when browser or embedding
-host storage is available, and reports a session-only fallback in the model
-panel when durable storage is unavailable. Raw API keys and OAuth refresh
-material remain owned by the selected keychain, OpenHands auth directory, or
-hosted secret store.
-
-### Bootstrap A Target Repo
-
-Bootstrap the target repository in place:
+From the repository you want agents to work on, run the setup wizard.
 
 ```bash
 cd /path/to/target-repo
 opensymphony init
 ```
 
-`opensymphony init` guides the bootstrap flow, customizes `WORKFLOW.md`, and
-can optionally scaffold automated code review via the [OpenHands PR Review Plugin](https://github.com/OpenHands/extensions/tree/main/plugins/pr-review), including GitHub setup through `gh` when it is installed and authorized for the target repo. It also ensures `.gitignore` ignores local OpenSymphony runtime state.
-The generated workflow records a target branch marker for feature PRs and syncs.
-The default is `develop`; non-interactive setup can choose a repository-specific
-branch after the shared target-repo template has the same marker-aware
-`WORKFLOW.md` and `pull`/`push`/`land` guidance:
+Enter the project slug from the Linear project URL, choose the target
+branch for pull requests (default `develop`), and select a review provider.
+If you skip the slug during setup, fill in `tracker.project_slug` in
+`WORKFLOW.md` before starting the scheduler.
+
+For a noninteractive setup targeting `main` with automated review disabled,
+replace `example-123abc` with your project's `slugId`.
 
 ```bash
-opensymphony init --non-interactive --target-branch main
-opensymphony init --non-interactive --target-branch release/next
+opensymphony init --non-interactive \
+  --linear-project-slug example-123abc \
+  --target-branch main \
+  --review-provider none
 ```
 
-Fresh init fetches target-repo assets from `kumanday/OpenSymphony-template`.
-Until that template sync lands, treat the examples above as the intended
-post-sync form; otherwise fresh repos can record the marker while copied skills
-still use older branch guidance.
+`init` fetches the [project template](https://github.com/kumanday/OpenSymphony-template).
+Check the Linear project, clone URL, and hooks in `WORKFLOW.md`. Review
+`config.yaml`, the shared skills in `.agents/skills/`, and the memory policy
+in `.opensymphony/memory/memory.yaml`. If you already have `AGENTS.md`, the
+wizard saves its suggestions in `AGENTS-example.md`. If you select the
+[OpenHands PR review plugin](https://github.com/OpenHands/extensions/tree/main/plugins/pr-review),
+the wizard can also configure GitHub Actions through `gh`. Commit and push
+the reviewed files so new issue checkouts receive them.
 
-If `AGENTS.md` already exists during first-time setup, `init` leaves it alone
-and writes the starter guidance to `AGENTS-example.md` for review.
-It also initializes `.opensymphony/memory/memory.yaml`, the shared policy and
-learned structure file required for default-on memory auto-capture.
-At the end of a successful bootstrap, `init` prompts whether to commit and push
-the generated OpenSymphony files so shared skills and, when selected, AI PR
-Review setup are in the remote repository before story work begins.
+### Common environment
 
-For an existing target repo, `opensymphony update` is the lighter-weight
-maintenance path: it refreshes changed or new template-owned skill files under
-`.agents/skills/` without touching `WORKFLOW.md`, `AGENTS.md`, or the broader
-bootstrap files. When run from an OpenSymphony target repo, `update` also
-initializes or repairs the memory config and `.gitignore` policy if needed.
-When `--target-branch` or `--code-review` is present, `update` enters workflow
-settings mode instead: it patches the managed `WORKFLOW.md` markers, rewrites
-known legacy branch-control phrases when the target branch changes, and skips
-the CLI reinstall, template skill refresh, and memory bootstrap.
+Create a [Linear API key](https://linear.app/settings/account/security) and
+set it in the shell that will run OpenSymphony. Keep credentials out of Git.
 
 ```bash
-opensymphony update --target-branch develop
-opensymphony update --target-branch main
-opensymphony update --target-branch release/next
-opensymphony update --target-branch release/next --code-review openhands
+export LINEAR_API_KEY="<your-linear-api-key>"
 ```
 
-`--code-review openhands` records the marker and attempts to enable an existing
-OpenHands review workflow through `gh workflow` when
-`.github/workflows/ai-pr-review.yml` is already present. It does not install or
-repair a missing workflow file; `--code-review codex` and `--code-review none`
-record the marker and attempt to disable that workflow. If `gh` is unavailable,
-unauthorized, or cannot access Actions, `update` warns and leaves the workflow
-state unchanged; verify or adjust the workflow state manually.
+Choose [OpenHands](#openhands-runtime-environment),
+[Codex](#codex-runtime-environment), or [an ACP agent](#acp-agents) for
+your first run. The [configuration guide](docs/configuration.md) covers
+model profiles, credentials, and routing overrides.
 
-### Running the Orchestrator
+### OpenHands runtime environment
 
-Then start from the target repository:
+OpenHands is the default. Install `uv` and Python 3.13.12, then provision the
+managed agent-server. For an OpenAI-compatible provider, use its model ID,
+API key, and base URL. This example uses the Fireworks endpoint.
 
 ```bash
-cd /path/to/target-repo
+opensymphony install openhands
+export OH_SECRET_KEY="<stable-random-secret>"
+export LLM_MODEL="openai/accounts/fireworks/models/glm-5p1"
+export LLM_API_KEY="<your-provider-api-key>"
+export LLM_BASE_URL="https://api.fireworks.ai/inference/v1"
+```
+
+Keep the same `OH_SECRET_KEY` across restarts so OpenHands can decrypt
+stored secrets. See [OpenHands agent-server](docs/openhands-agent-server.md)
+for the managed runtime and streaming options.
+
+### Codex runtime environment
+
+Install the [Codex CLI](https://developers.openai.com/codex/cli) and sign
+in with your account. Use `codex login --device-auth` for device login.
+
+```bash
+codex login
+export OPENSYMPHONY_HARNESS=codex_app_server
+```
+
+OpenSymphony uses the local Codex login and configured default model. Set
+`OPENSYMPHONY_MODEL` to override the model or `OPENSYMPHONY_CODEX_BIN` to
+select a binary outside `PATH`. Codex-only runs skip the OpenHands install,
+server, and provider credentials. The [Codex app-server](docs/codex-app-server-harness.md)
+runs with full host access and approval prompts disabled.
+
+### ACP agents
+
+To use Claude Code or Google Antigravity, install and authenticate the agent,
+then add its [ACP profile](docs/acp.md#configure-a-local-agent) under
+`acp.profiles` in `config.yaml`. Set `routing.harness` to `acp` and
+`routing.harness_profile` to the profile name. Keep an operator client
+connected for profiles that ask you to approve tool use.
+
+### Running the orchestrator
+
+From the initialized repository, check the configuration and start the scheduler.
+
+```bash
+opensymphony doctor
 opensymphony run
 ```
 
-For a central configuration in another location, pass
-`--config /absolute/path/to/config.yaml` to `opensymphony run`.
-The default single-repository workflow needs no multi-repository labels.
-For a project spanning several repositories, follow the
-[multi-repository guide](docs/multi-repository.md). To run a local ACP agent,
-follow the [ACP harness guide](docs/acp.md). Repository routing and harness
-selection are independent: an ACP profile can run a child bound to one
-repository in a multi-repository project.
+Use `opensymphony run --config /absolute/path/to/config.yaml` for a central
+configuration. The default control plane listens on `127.0.0.1:2468`. If
+you run another instance, give it a different `control_plane.bind` address.
+Stop the scheduler with Ctrl-C so it can shut down managed processes.
 
-For real-time monitoring while the orchestrator is running, run the TUI in a separate terminal window:
-```bash
-opensymphony tui
-```
+In a [multi-repository project](docs/multi-repository.md), repository labels
+route child issues to their checkouts. The parent waits for its children
+and checks the combined result. Choose the agent independently of the
+repository.
 
-To launch the alpha desktop shell without adding Tauri or npm dependencies to
-the normal Cargo install path, use the lazy desktop launcher:
+## Desktop
+
+With the scheduler running, open a second terminal in the target repository
+and launch the desktop app.
 
 ```bash
-opensymphony app
-# or
 opensymphony desktop
 ```
 
-The launcher verifies a versioned desktop bundle under
-`~/.opensymphony/desktop/<version>/` before starting it. Early local bundles can
-be materialized with `--bundle-dir <path>` or
-`OPENSYMPHONY_DESKTOP_BUNDLE_DIR`; the bundle must include
-`opensymphony-desktop-manifest.json` with `version`, `platform`, `arch`,
-relative `executable`, and `sha256` fields.
-When no installed or local bundle verifies, the launcher falls back to a local
-source build, checks Rust/Cargo, Node/npm, source archive extraction, and
-platform desktop/Tauri prerequisites first, and prints the exact manual
-commands when it cannot install prerequisites automatically. `--dry-run` is
-read-only: it verifies an existing cached or local bundle and reports when a
-normal run would need to build from source.
-Use `--install-path <dir>` or `OPENSYMPHONY_DESKTOP_INSTALL_PATH` to choose a
-different install root; the launcher still creates the versioned bundle beneath
-that root. On a cache miss, the launcher downloads the release index from the
-versioned GitHub release matching the running CLI and installs the compatible
-asset, so an empty desktop cache produces a real install attempt instead of a
-missing-manifest dead end. Set `OPENSYMPHONY_DESKTOP_RELEASE_INDEX_URL` to
-point at a private or test index. When a cached bundle is already installed,
-the launcher checks the latest release index before launch, prompts
-`Update before launch? [Y/n]` in an interactive terminal when a newer
-compatible bundle is available, and updates by default in non-interactive runs.
-Pass `--no-update` to launch the cached bundle without checking first.
-The release-index and update prompt contract is defined in
-[Desktop App Installer And Auto-Update Spec](docs/specs/desktop-app-installer-auto-update-spec.md).
+`opensymphony app` launches the same client. For terminal monitoring, run
+`opensymphony tui`.
 
-### Further Details
+Select a running task and open **Inspector → Activity**. Messages grow in
+place as text arrives. Expand a command to read its output, scroll up to
+inspect earlier steps, and choose **Jump to latest** to follow the run again.
+The [Activity pane](docs/desktop.md#following-a-run) shows up to 50 recent
+events. Streaming detail depends on the agent and provider.
 
-For generated files, environment variables, `config.yaml`, and the template
-repo details behind `init`, see [Configuration](docs/configuration.md).
+![Activity showing an agent editing the graph renderer, 12 passing tests, and a desktop build in progress](docs/images/desktop-activity.png)
 
-For alternate config paths, `debug`, `rehydrate`, packaging, and local operator
-workflows, see [Operations](docs/operations.md).
+<details>
+<summary>Desktop installation and updates</summary>
 
-Optional troubleshooting and validation:
+The launcher verifies bundles under `~/.opensymphony/desktop/<version>/`.
+On first launch it looks for a compatible archive in the CLI's GitHub
+release. If a download is unavailable, it checks the prerequisites for a
+local source build, including Node.js, npm, and Tauri dependencies.
+
+A cached installation checks for updates before launch. If the default
+release index returns 404, the verified bundle starts quietly. Use
+`opensymphony desktop --no-update` to skip the check, `--dry-run` to inspect
+the cache, or `--bundle-dir <path>` to supply a local bundle. See the
+[desktop guide](docs/desktop.md) and [installer specification](docs/specs/desktop-app-installer-auto-update-spec.md)
+for mirrors, install paths, and checksum verification.
+
+</details>
+
+## Project memory
+
+When an issue reaches a terminal state, OpenSymphony can capture its Linear
+history, linked GitHub pull requests, and changed files. It stores the
+relationships in LadybugDB, writes a private Markdown file for each issue,
+and syncs stable topics to public documentation. The generated configuration
+enables capture and leaves automatic archival off.
+
+The Knowledge Graph groups related work by area. Select a record to inspect
+its sources and follow links to other decisions.
+
+![Knowledge Graph grouping sample records into seven areas, including Memory Graph, Gateway, and Desktop Shell](docs/images/os-kg-atlas.png)
+
+<details>
+<summary>Inspect a memory capsule and explore the Code Graph</summary>
+
+Open an issue capsule to read its summary and follow its connections. You
+can also open `.opensymphony/memory/` as an Obsidian vault. Keep the graph
+and capsules private. The shared `memory.yaml` policy belongs in Git.
+
+![Inspector showing four connections for the selected Bundle Import Export Round-Trips record](docs/images/os-kg-memory-capsule.png)
+
+The [Code Graph](docs/graph-view.md#code-graph-surface) maps directories,
+files, and symbols in an indexed revision. Use it to navigate from a changed
+path to a declaration and inspect its source.
+
+![Code Graph showing the sample repository grouped by directory with a symbol detail panel](docs/images/desktop-code-graph.png)
+
+</details>
+
+### Inspect and refresh memory
+
+Run `opensymphony memory status` to inspect the store. Use
+`opensymphony memory brief APP-42` for one issue or
+`opensymphony memory related --area openhands-runtime` for a topic.
+Use `opensymphony memory capture APP-42` to add a missing issue.
+
+Before maintenance, stop the memory service and back up the instance.
+Recapture checks existing records against the Git history of the repository
+that owns them. Run these previews from that checkout.
 
 ```bash
-cd /path/to/target-repo
-opensymphony doctor
+# Which Markdown capsules need rebuilding from the graph?
+opensymphony memory regenerate-capsules --all --dry-run
+
+# Which recorded merges can Git verify, including archived issues?
+opensymphony memory recapture --all --include-archived --dry-run
+
+# What can Linear attachments and GitHub add for one issue?
+opensymphony memory recapture --issue APP-42 --include-archived \
+  --linear --github --dry-run
+
+# What would change in the public topic documents?
+opensymphony memory sync-docs --dry-run
 ```
 
-To inspect the command surface, run:
+`--linear` checks active and archived attachments. Both `--linear` and
+`--github` contact their providers during previews. Investigate `gaps` and
+follow the [review procedure](docs/graph-upgrade.md#review-recapture-exceptions)
+to record verified exceptions. The report lists those separately under
+`reviewed_exceptions`.
+
+After reviewing a preview, drop `--dry-run` to apply that operation.
+`opensymphony memory sync-docs` rebuilds all eligible topics. Use
+`--since-last-sync` for pending captures only. Run
+`opensymphony memory lint --public-docs` and review `git diff -- docs`
+before publishing. See [project memory](docs/memory.md) for capture policy,
+imports, and archive checks.
+
+## Updating an installation
+
+Run `opensymphony update` in an initialized repository to check for a newer
+CLI, refresh template-managed skills, and repair the local memory setup.
+Save any custom skill edits first. The regular update preserves `WORKFLOW.md`
+and `AGENTS.md`.
+
+Use these commands separately to change workflow settings in place.
 
 ```bash
-opensymphony --help
+# Preview the v4 instructions, then apply them to this checkout.
+opensymphony update --memory-directives --dry-run
+opensymphony update --memory-directives
+git diff -- WORKFLOW.md
 ```
 
-### Project Memory
-
-OpenSymphony can preserve completed-issue knowledge as you build. When
-`memory.auto_capture` is enabled in `config.yaml` (the default),
-`opensymphony run` captures terminal issue transitions from Linear and matching
-GitHub PR narrative, writes private memory under `.opensymphony/memory/`, and
-syncs stable learned topics into public docs. Repos initialized or updated with
-this release get the required memory config automatically.
-
-![OpenSymphony knowledge graph atlas showing knowledge area clouds](docs/images/os-kg-atlas.png)
-
-![OpenSymphony knowledge graph with a selected memory capsule](docs/images/os-kg-memory-capsule.png)
-
-The generated issue capsules are Markdown files, so `.opensymphony/memory/` can
-also be opened as an Obsidian vault. That gives operators a graph view of issue,
-milestone, and documentation-topic relationships while keeping private capture
-artifacts out of the public docs.
-
-Manual commands remain available for setup repair, backfill, inspection, and
-guarded archival:
+To target `main` and use Codex review in an existing project, run the following.
 
 ```bash
-opensymphony memory init
-opensymphony memory capture COE-123
-opensymphony memory brief COE-123
-opensymphony memory related --area openhands-runtime
-opensymphony memory sync-docs --since-last-sync
-opensymphony linear archive --issues COE-123
+opensymphony update --target-branch main --code-review codex
 ```
 
-See [Project Memory](docs/memory.md) for archive guards, YAML import/backfill,
-source schema, automation flags, and the distinction between CLI commands and
-template-managed agent skills.
-
-Version 4 stores project memory, evidence, reviewed guidance and code snapshots
-in LadybugDB. Read the [migration and recapture guide](docs/graph-upgrade.md)
-before opening an existing project. The offline extractor runs on a frozen
-v3 archive. The v4 binary uses only the native graph engine.
-Preview the agent workflow upgrade separately with `opensymphony update
---memory-directives --dry-run`. Apply with `opensymphony update
---memory-directives` in each existing project before dispatching v4 work.
+`--code-review` accepts `openhands`, `codex`, or `none`. If the OpenHands
+review workflow exists, the CLI uses `gh` to enable it for OpenHands or
+disable it for the other choices. See [configuration](docs/configuration.md)
+for review setup and permissions.
 
 ## Architecture
 
+The Rust scheduler owns dispatch, concurrency limits, retries, and recovery.
+It reads Linear directly. Agents use the repository's [GraphQL helpers](docs/linear-and-tools.md)
+to update issues. Operator clients read snapshots and events from the control
+plane.
+
 ```mermaid
 flowchart TB
-    operator["Operator / CLI / TUI"]
-
-    subgraph daemon["OpenSymphony Daemon"]
-        direction TB
-        orchestrator["Orchestrator Scheduler"]
-        workspace["Workspace Manager"]
-        control["Gateway + Control API<br/>GET /healthz, /api/v1/snapshot, /api/v1/capabilities"]
-        runtime["Harness Runtime Client"]
-        linear_read["Linear Read Adapter"]
-        routing["Repository binding and parent integration"]
-
-        orchestrator --> routing --> workspace
-        orchestrator --> runtime
-        orchestrator --> linear_read
-        orchestrator --> control
-    end
-
-    subgraph execution["Execution Environment"]
-        direction TB
-        issue_ws["Per-issue Workspace"]
-        agent["Agent Runtime"]
-        graphql["GraphQL Helper + Query Assets"]
-
-        agent --> issue_ws
-        agent --> graphql
-    end
-
-    linear["Linear"]
-    openhands["OpenHands Agent-Server"]
-    codex["Codex App-Server"]
-    acp["Local ACP v1 agent"]
-    config["Central project set and harness profiles"]
-
-    operator --> control
-    config --> routing
-    config --> runtime
-    workspace --> issue_ws
-    runtime --> openhands
-    runtime --> codex
-    runtime --> acp
-    openhands --> agent
-    codex --> agent
-    acp --> agent
-    linear_read -->|read issues| linear
-    graphql -->|agent-side writes| linear
+    linear["Linear"] -->|Issue state| scheduler["Rust scheduler"]
+    config["WORKFLOW.md and config.yaml"] --> scheduler
+    scheduler --> workspace["Issue workspace"]
+    scheduler --> harness["Selected runtime"]
+    harness --> oh["OpenHands agent-server"]
+    harness --> codex["Codex app-server"]
+    harness --> acp["ACP agent"]
+    oh --> workspace
+    codex --> workspace
+    acp --> workspace
+    scheduler --> control["Control plane"]
+    control --> operator["Desktop, web, and terminal clients"]
+    scheduler -->|Completed work| memory["LadybugDB and Markdown"]
 ```
 
-### Internal Boundaries
+### Internal boundaries
 
-OpenSymphony keeps explicit internal subsystem boundaries while shipping as one
-installable crates.io package:
+OpenSymphony ships as one Rust crate. The [module map](src/lib.rs) and
+[repository layout](docs/repository-layout.md) show how the subsystems fit
+together. OpenHands uses REST for operations and a [WebSocket stream](docs/websocket-runtime.md)
+with event reconciliation. Codex and ACP communicate over local stdio.
 
-| Internal module tree | Responsibility |
-|-----------|----------------|
-| `opensymphony_orchestrator` | Poll loop, scheduling, retries, state machine |
-| `opensymphony_linear` | GraphQL client for orchestrator-side Linear reads |
-| `opensymphony_memory` | Issue capsules, LadybugDB memory index, docs sync, archive eligibility |
-| `opensymphony_openhands` | REST/WebSocket client for agent runtime |
-| `opensymphony_workspace` | Workspace lifecycle, hooks, containment |
-| `opensymphony_control` | Control plane API and snapshot derivation |
-| `opensymphony_tui` | FrankenTUI operator client |
-| `opensymphony_cli` | CLI entrypoints: init, run, debug, memory, linear archive, daemon (demo), tui, doctor, rehydrate |
+## Deployment modes
 
-## Deployment Modes
+The default deployment runs on a trusted host. OpenHands runs share one
+managed local agent-server. Codex and ACP use their own local executables.
+See [deployment modes](docs/deployment-modes.md) and [operations](docs/operations.md)
+for transport settings and diagnostics.
 
-### Local Supervised Mode (MVP)
+## Workspace lifecycle
 
-The default mode for individual developers:
+Each issue gets a stable, sanitized directory under the workspace root.
+The generated `after_create` hook clones the repository. `before_run` and
+`after_run` run around each attempt. `before_remove` runs before cleanup.
+See [workspace lifecycle](docs/workspace-and-lifecycle.md) for reuse,
+timeouts, and recovery.
 
-- One OpenHands server subprocess managed by the daemon
-- Host filesystem access (process-level isolation)
-- Loopback-only binding
-- No auth by default
+## Debugging sessions
 
-```yaml
-openhands:
-  transport:
-    base_url: http://127.0.0.1:8000
-```
+Run `opensymphony debug APP-42` from the target repository to resume a
+supported conversation in its original workspace. For a Codex issue,
+`opensymphony debug --app APP-42` prints the app link. The session registry
+lives in `.opensymphony/conversation.json` inside the issue workspace.
 
-### External Local Mode
-
-For debugging or CI with a manually managed server:
-
-```yaml
-openhands:
-  transport:
-    base_url: http://127.0.0.1:8000
-    session_api_key_env: OPENHANDS_API_KEY
-```
-
-### Hosted Remote Mode (Future)
-
-For organizational deployment with stronger isolation:
-
-```yaml
-openhands:
-  transport:
-    base_url: https://agent-server.example.com
-    session_api_key_env: OPENHANDS_API_KEY
-  websocket:
-    auth_mode: header
-```
-
-See [docs/deployment-modes.md](docs/deployment-modes.md) for full details.
-
-## Workspace Lifecycle
-
-Each issue gets a deterministic workspace:
-
-```
-<workspace_root>/<issue_identifier>/
-├── .opensymphony/
-│   ├── issue.json              # Issue metadata
-│   ├── conversation.json       # Conversation registry and launch profile
-│   └── openhands/
-│       └── create-conversation-request.json
-├── .opensymphony.after_create.json  # Hook receipt
-├── <repo_files>                # Cloned repository
-└── logs/                       # Execution logs
-```
-
-## Debugging Sessions
-
-Use `opensymphony debug <issue-id>` to reopen the harness conversation that OpenSymphony used for that issue:
-
-```bash
-cd /path/to/target-repo
-opensymphony debug COE-284
-```
-
-The command resolves the issue reference to its managed workspace, reads
-`.opensymphony/conversation.json`, and resumes the same `conversation_id` from the
-original working directory. The conversation registry persists the issue reference,
-stable harness conversation ID, timestamps, transport details, and the launch
-profile that created the session so a missing-but-recoverable thread can be
-rehydrated without losing continuity.
-
-When the workflow uses the local supervised OpenHands server, `opensymphony debug`
-targets the same configured base URL as the orchestrator. If a ready server is
-already listening there, the debug command reuses it; otherwise it waits through
-the configured startup window before starting a local server for the session. The
-default managed-local startup window is 180 seconds so agent-server has enough
-time to import the pinned environment and scan its active persistence store on
-slower local machines. For the most predictable behavior, prefer the
-orchestrator-managed server and avoid leaving unrelated standalone `openhands`
-CLI sessions bound to the same port. Stop `opensymphony run` with Ctrl-C so the
-managed OpenHands process tree can be cleaned up; Ctrl-Z only suspends the
-orchestrator and can leave the port bound.
-
-Managed local OpenHands conversations are scoped by target repository under
-`<tool_dir>/workspace/conversations/repos/<repo-key>/`. The orchestrator starts
-OpenHands with `OH_CONVERSATIONS_PATH` pointing at that repo's `active/` store,
-so older archived work is not eagerly loaded during normal runs. Before startup,
-known terminal issue conversations from existing workspace manifests are moved
-into `archived/`, and current Linear candidate issues are moved into `active/`
-from the legacy flat store or `archived/`. This legacy-store migration is a
-temporary compatibility shim for earlier OpenSymphony versions and can be
-removed after existing installs have aged out. Linear archive operations move
-matching issue conversations into `archived/`; `opensymphony debug <issue-id>`
-searches both stores and starts the managed server against the store that
-contains the requested conversation.
-
-### Lifecycle Hooks
-
-- `after_create`: Clone repository, setup environment
-- `before_run`: Pre-execution checks
-- `after_run`: Post-execution cleanup
-- `before_remove`: Final cleanup before workspace deletion
+For managed OpenHands sessions, leave the orchestrator running so the
+debugger can reuse its server. See [operations](docs/operations.md) for
+archived conversations, startup diagnostics, and rehydration.
 
 ## Testing
 
+From an OpenSymphony source checkout, run the Rust checks and frontend tests.
+
 ```bash
-# Unit tests
-cargo test
-
-# Static validation
-opensymphony doctor
-
-# Live tests for OpenHands server
-OPENSYMPHONY_LIVE_OPENHANDS=1 cargo test --test live_local_suite -- --ignored --nocapture --test-threads=1
-
-# Smoke test
-./scripts/smoke_local.sh
-
-# Live E2E test
-OPENSYMPHONY_LIVE_OPENHANDS=1 ./scripts/live_e2e.sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+npm ci --include=dev
+npm run build --workspace=@opensymphony/gateway-schema
+npm run type-check
+npm test -- --runInBand
 ```
+
+See [testing and operations](docs/testing-and-operations.md) for live
+OpenHands tests and end-to-end checks.
 
 ## Documentation
 
-- [Architecture](docs/architecture.md) - High-level design and component interactions
-- [Configuration](docs/configuration.md) - Target repo bootstrap and runtime config
-- [Multi-repository projects](docs/multi-repository.md) - Repository labels, parent integration, and rollout
-- [ACP harness](docs/acp.md) - Local agent profiles, operator requests, and recovery
-- [Deployment Modes](docs/deployment-modes.md) - Local vs hosted deployment
-- [Installer and Distribution Strategy](docs/installer-and-distribution.md) - Future signed installer shape and LadybugDB packaging boundaries
-- [Operations](docs/operations.md) - Doctor, rehydration, diagnostics, and local ops
-- [Testing](docs/testing-and-operations.md) - Test strategy and validation layers
-- [Migration Guide](docs/migration-1.0.0.md) - Breaking changes and upgrade steps for 1.0.0
-- [3.0 upgrade guide](docs/migration-3.0.0.md) - Moving from single-repository workflows and selecting ACP
-- [AGENTS.md](AGENTS.md) - Repository guidelines for coding agents
-- [Development Guide](docs/DEVELOPMENT.md) - Contributing and development details
+| Task | Guides |
+| --- | --- |
+| Configure a project | [Configuration](docs/configuration.md) · [Multiple repositories](docs/multi-repository.md) · [Linear](docs/linear-and-tools.md) |
+| Choose an agent | [OpenHands](docs/openhands-agent-server.md) · [Codex](docs/codex-app-server-harness.md) · [ACP](docs/acp.md) |
+| Follow a run | [Desktop](docs/desktop.md) · [Graph views](docs/graph-view.md) · [Operations](docs/operations.md) |
+| Maintain project knowledge | [Memory](docs/memory.md) · [Code intelligence](docs/code-intelligence.md) · [Graph migration and recapture](docs/graph-upgrade.md) |
+| Upgrade an older installation | [Linear migration](docs/migration-1.0.0.md) · [Repository and agent routing](docs/migration-3.0.0.md) |
+| Contribute | [Architecture](docs/architecture.md) · [Development](docs/DEVELOPMENT.md) · [Agent guidelines](AGENTS.md) · [Distribution](docs/installer-and-distribution.md) |
 
-## Safety and Security
+## Safety and security
 
-**Local Mode**: The MVP runs with process-level isolation on trusted developer machines. Agent code executes on the host filesystem. This is suitable for:
-- Solo development on trusted repositories
-- Local experimentation
-- CI on controlled runners
+Separate checkouts keep working trees independent. They share the host's
+filesystem and process permissions. Local Codex runs use full access with
+approval prompts disabled. Review hooks and agent settings before dispatch,
+use trusted repositories, and keep the control plane on loopback. See
+[local safety](docs/operations.md#8-local-safety).
 
-**Hosted Mode** (future): Will provide stronger isolation with container-backed workspaces and mandatory auth.
+## Version pinning
 
-## Version Pinning
-
-OpenSymphony pins exact versions for reproducibility:
-
-- `openhands-agent-server==1.24.0`
-- `openhands-sdk==1.24.0`
-- Python `3.13.12`
-- Rust `1.97.1`
-
-The managed local OpenHands bundle is sourced from `tools/openhands-server/`
-and provisioned with `opensymphony install openhands`.
+The [Rust toolchain](rust-toolchain.toml) pins Rust 1.97.1. The
+[managed OpenHands environment](tools/openhands-server/pyproject.toml)
+uses Python 3.13.12 and pins the agent-server and SDK to 1.24.0. Source
+builds use [LadybugDB 0.23.1](.cargo/config.toml) with matching native bindings.
 
 ## License
 
-[LICENSE](LICENSE)
+[MIT](LICENSE)
 
 ## Acknowledgments
 
-- [OpenAI Symphony](https://github.com/openai/symphony) - The specification this implements
-- [OpenHands](https://github.com/OpenHands/OpenHands) - Managed local agent-server runtime
-- [Codex app-server](https://github.com/openai/codex/tree/main/codex-rs/app-server) - Local app-server harness runtime
-
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/kumanday/OpenSymphony)
+- [OpenAI Symphony](https://github.com/openai/symphony) defines the orchestration specification.
+- [OpenHands](https://github.com/OpenHands/OpenHands) provides the managed agent-server.
+- [Codex app-server](https://github.com/openai/codex/tree/main/codex-rs/app-server) provides local Codex sessions.
+- [Agent Client Protocol](https://agentclientprotocol.com/) defines the interface for ACP agents.
