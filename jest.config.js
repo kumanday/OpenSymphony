@@ -1,6 +1,7 @@
 /** @type {import('jest').Config} */
 export default {
   rootDir: ".",
+  roots: ["<rootDir>/apps", "<rootDir>/packages"],
   testEnvironment: "node",
   transform: {
     "^.+\\.tsx?$": [
