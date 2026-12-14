@@ -110,6 +110,11 @@ When the installed version is older than a matching release-index asset:
 
 The launcher must never treat a failed prompt read as consent.
 
+For an already verified bundle, HTTP 404 from the default latest-release
+index means no update is available. Launch quietly. Report other update
+failures, including missing indexes on custom mirrors. A missing versioned
+index on a cache miss still permits the source-build fallback.
+
 ## Fallback Order
 
 `opensymphony app` resolves a launch target in this order:

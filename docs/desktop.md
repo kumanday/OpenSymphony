@@ -266,7 +266,9 @@ root with versioned bundles beneath it. When no verified bundle is cached, the
 launcher downloads the schema version 1 release index from the versioned GitHub
 release for the running CLI, verifies the compatible archive, promotes it into
 the versioned cache, and launches from there. Existing cached bundles check the
-latest GitHub release index for newer compatible updates before launch. Set
+latest GitHub release index for newer compatible updates before launch.
+If GitHub returns 404 for that default index, the launcher starts the verified
+bundle quietly. A missing custom index still produces a warning. Set
 `OPENSYMPHONY_DESKTOP_RELEASE_INDEX_URL` to use a private mirror or fake release
 server.
 If the release index has no compatible prebuilt asset, or the index/archive

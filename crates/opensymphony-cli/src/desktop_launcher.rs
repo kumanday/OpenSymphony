@@ -568,8 +568,19 @@ async fn latest_update_candidate(
     release_index_url: &str,
     installed_version: &str,
 ) -> Result<Option<DesktopReleaseAsset>, DesktopLauncherError> {
-    let index = download_release_index_task(release_index_url).await?;
+    let index = match download_release_index_task(release_index_url).await {
+        Ok(index) => index,
+        // A tagged source release can exist without any desktop assets.
+        Err(error) if unpublished_update_index(release_index_url, &error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     Ok(newest_compatible_release_asset(&index, installed_version).cloned())
+}
+
+fn unpublished_update_index(url: &str, error: &DesktopLauncherError) -> bool {
+    url == default_update_release_index_url()
+        && matches!(error, DesktopLauncherError::ReleaseIndexDownload { source, .. }
+            if source.status() == Some(reqwest::StatusCode::NOT_FOUND))
 }
 
 async fn download_release_index_task(
@@ -2326,6 +2337,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_missing_default_update_index_means_no_update() {
+        let server = FakeReleaseServer::start(|_| {
+            vec![("/index.json", b"invalid".to_vec()), ("/other", vec![])]
+        });
+        let mirror = server.url("/missing");
+        let missing = download_release_index(&mirror).expect_err("missing index");
+        let latest = default_update_release_index_url();
+        assert!(unpublished_update_index(&latest, &missing));
+        assert!(!unpublished_update_index(&mirror, &missing));
+        assert!(!unpublished_update_index(
+            &default_install_release_index_url(),
+            &missing
+        ));
+        assert!(release_error_allows_source_fallback(&missing));
+        let invalid =
+            download_release_index(&server.url("/index.json")).expect_err("invalid index");
+        assert!(!unpublished_update_index(&latest, &invalid));
+    }
+
+    #[test]
     fn release_index_download_error_redacts_reqwest_url() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind unused port");
         let addr = listener.local_addr().expect("local address");
@@ -2333,6 +2364,10 @@ mod tests {
         let url = format!("http://user:secret@{addr}/index.json?token=secret#fragment");
 
         let error = download_release_index(&url).expect_err("closed port should fail");
+        assert!(!unpublished_update_index(
+            &default_update_release_index_url(),
+            &error
+        ));
         let message = error.to_string();
 
         assert!(message.contains(&format!("http://{addr}/index.json")));
