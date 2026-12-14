@@ -38,15 +38,17 @@ apps/desktop/src-tauri/gen/
 .claude/
 
 .env
-.opensymphony*
-!.opensymphony/
-.opensymphony/*
-!.opensymphony/memory/
-.opensymphony/memory/*
-!.opensymphony/memory/memory.yaml
 
 output/
 
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Keep this block last. `opensymphony update` writes memory rules at the end.
+.opensymphony*
+!.opensymphony/
+.opensymphony/*
+!.opensymphony/memory/
+.opensymphony/memory/*
+!.opensymphony/memory/memory.yaml

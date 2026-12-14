@@ -252,6 +252,19 @@ The local MVP is a trusted-environment mode.
 - integration code isolated inside `opensymphony-openhands`
 - no direct OpenHands protocol types leaking into orchestrator core types
 
+### Validation before pushing
+
+Keep OpenSymphony-specific checks here. `opensymphony update` refreshes the
+shared push skill from `OpenSymphony-template`.
+
+- Always run `git diff --check`.
+- For Rust changes, run `cargo check --locked`, the relevant
+  `cargo test --locked` cases and `cargo clippy --locked --all-targets -- -D warnings`.
+- For frontend or TypeScript changes, run `npm run type-check` and the focused
+  Jest tests and builds for the affected packages.
+- For documentation-only changes, run the relevant parser or linter, or
+  explain why `git diff --check` is sufficient.
+
 ### Developer build acceleration
 
 The Rust bindings and native LadybugDB library must use the same release.
