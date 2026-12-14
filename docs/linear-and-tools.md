@@ -129,6 +129,11 @@ Important normalization rules:
   GitHub Enterprise authorities; non-PR URL attachments are ignored for Run
   Detail PR metadata. `pr_url` remains the first qualifying URL as a
   compatibility projection for consumers that only display one pull request.
+- Historical memory lookups use a separate read of active and archived
+  attachments. The issue identifier and any captured project ID or slug must
+  match. This read also accepts `oauthClient` links. It reports an incomplete
+  lookup when more than 32 attachments match. Only PRs under the selected
+  GitHub repository can supply merge evidence.
 - `parent_id` comes from `parent.id`
 - `parent` retains the parent identifier when Linear returns it, and gateway
   task graph nodes use that identifier as the client-facing `parent_id`; the

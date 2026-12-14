@@ -179,19 +179,57 @@ at a time. Earlier issues can remain committed if a later write fails.
 
 Recapture matches the GitHub origin against the repository ID, which defaults
 to `github:OWNER/REPO`. Use `--repository` for an explicit graph ID. The
-default pass checks recorded merge revisions against local Git. Optional
-`--linear` looks up historical PR attachments for issue keys, and
-`--github` reads PR details or searches for unlinked issue keys. These
-options can contact providers even during a preview. PR-only capsules
-skip Linear. No option changes tracker state.
+default pass checks recorded merge revisions against local Git. Use
+`--include-archived` to select archived captures. For each selected Linear
+issue, `--linear` reads both active and archived PR attachments, including
+links created through OAuth clients. Add `--github` to verify merge identities
+or search for an unlinked issue key. These options contact providers even
+during a preview. PR-only capsules skip Linear. Neither option writes to
+the tracker. A link to a different repository stays separate from local PRs.
 
 A changed observation creates a new active revision under the original
 source and preserves its archive flag. The prior revision remains available
-through `memory history`. An unresolved PR remains a gap. Resolve accepted
+through `memory history`. Resolve accepted
 or disputed guidance before replacing its source. Recapture operates on
 existing records. Use `memory capture` for new tracker issues or
 `memory import` for a reviewed evidence file. Use `memory seed` to
 propose lessons for review, a separate decision from recapturing evidence.
+
+### Review recapture exceptions
+
+Read `gaps` for findings that need investigation. A closed PR may have a
+merged replacement, or the work may have landed before the issue was opened.
+Check the tracker, PR state and Git history. Never assign a replacement's
+merge commit to the closed PR.
+
+1. Apply any verified evidence revisions first. In the private issue capsule,
+   add one `## Historical evidence review` section after the managed block.
+   Record the explanation and links to the evidence. Regeneration preserves
+   this section. A note alone leaves every finding open.
+2. Preview the issue. The `review_candidates` map pairs each eligible finding
+   with a token. Check the exact PR URL or the missing-link finding against
+   the note. When a PR lacks a recorded merge commit, check it with
+   `--github` first. A merged PR can then supply evidence for recapture.
+3. Record only the findings you verified. Use the same lookup flags as the
+   preview. Repeat `--record-review` for additional tokens. You can add
+   `--dry-run` to inspect the proposed Markdown change first.
+
+```sh
+opensymphony memory recapture --issue APP-42 --include-archived --linear --github --dry-run
+opensymphony memory recapture --issue APP-42 --include-archived --linear --github --record-review "$TOKEN"
+opensymphony memory recapture --all --include-archived --dry-run
+```
+
+The CLI writes a review marker in the manual part of the capsule. It
+binds the finding to the repository, owner, issue, active capture and review
+text. Keep the private Markdown with the graph backup. To withdraw a decision,
+remove its marker. Changed notes or capture revisions require fresh review.
+The CLI rejects stale tokens and `--all` with `--record-review` before writing.
+
+Matching findings appear under `reviewed_exceptions` with their original
+diagnostics. New findings on the same issue stay in `gaps`. Provider failures,
+open PRs observed on GitHub, conflicting identities and missing Git objects
+remain actionable. A local-only scan checks only locally recorded links.
 
 ### Regenerate topic documentation
 

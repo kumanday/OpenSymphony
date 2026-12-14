@@ -462,6 +462,10 @@ For a migrated checkout, follow the [offline refresh sequence](graph-upgrade.md#
 Check the graph checkpoint, preview capsule changes, and inspect public
 documentation before committing. Keep the evidence files and backups private.
 
+For [historical PR reviews](graph-upgrade.md#review-recapture-exceptions),
+use `memory recapture --issue APP-42 --include-archived --linear --github --dry-run`.
+Inspect `gaps` even when the issue also appears in `reviewed_exceptions`.
+
 Project memory stores policy and learned structure in
 `.opensymphony/memory/memory.yaml` and private runtime artifacts under
 `.opensymphony/memory/`. `opensymphony run` captures terminal issue transitions

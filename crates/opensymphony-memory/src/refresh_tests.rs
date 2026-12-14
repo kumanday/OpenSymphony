@@ -9,6 +9,7 @@ fn refresh_request<'a>(repo: Option<&'a str>, write: bool) -> RefreshRequest<'a>
         recapture: repo.is_some(),
         github: false,
         tracker: None,
+        record_reviews: &[],
     }
 }
 
@@ -350,4 +351,144 @@ fn refresh_attachment_recovery_binds_the_verified_pr_once() -> Result<(), Box<dy
     };
     assert!(attach_recovered_prs(&mut record, repo, &[other]).is_err());
     Ok(())
+}
+
+#[tokio::test]
+async fn refresh_reviews_are_scoped_to_capture_note_and_individual_finding()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct Links(Option<Vec<String>>);
+    #[async_trait::async_trait]
+    impl SeedTracker for Links {
+        async fn attachments(&self, _: &str, _: &BTreeSet<String>) -> Option<Vec<String>> {
+            self.0.clone()
+        }
+    }
+    let temp = TempDir::new()?;
+    let config = config_for(temp.path());
+    let mut source = sample_source();
+    source.prs.clear();
+    source.issues[0].linked_prs.clear();
+    let plan = plan_capture(&config, &source, &IssueSelection::default(), true, false)?;
+    write_capture_plan(&config, &plan, false)?;
+    let record = load_captures(&config, None)?.pop().expect("capture");
+    let repo = "github:example/repo";
+    let mut row = RefreshRow {
+        id: "rev-a".into(),
+        owner: format!("archive:{repo}"),
+        repository: repo.into(),
+        record,
+        archived: true,
+    };
+    let mut edit = project_capsule(&config, &row.record)?;
+    edit.after
+        .push_str("\n## Historical evidence review\n\nResolved through another project.\n");
+    let (_, initial) = recover_evidence(&config, repo, &row.record, false, None).await?;
+    let mut pending = ReviewReport::default();
+    pending.classify(&row, initial, &mut edit, &mut BTreeSet::new())?;
+    let token = &pending.candidates["COE-123"]["no linked PR"];
+    let failed = Links(None);
+    let (_, missing) = recover_evidence(&config, repo, &row.record, false, Some(&failed)).await?;
+    let mut accepted = ReviewReport::default();
+    accepted.classify(
+        &row,
+        missing,
+        &mut edit,
+        &mut BTreeSet::from([token.as_str()]),
+    )?;
+    assert_eq!(accepted.reviewed["COE-123"], ["no linked PR"]);
+    assert_eq!(
+        accepted.gaps["COE-123"],
+        ["Linear archive lookup unavailable, incomplete or out of scope"]
+    );
+    let foreign = "https://github.com/other/project/pull/8";
+    let local = "https://github.com/example/repo/pull/8";
+    let links = Links(Some(vec![foreign.into(), local.into(), local.into()]));
+    let (excerpts, linked) =
+        recover_evidence(&config, repo, &row.record, false, Some(&links)).await?;
+    assert!(excerpts.is_empty());
+    let mut additional = ReviewReport::default();
+    additional.classify(&row, linked, &mut edit, &mut BTreeSet::new())?;
+    assert!(additional.reviewed.is_empty());
+    assert_eq!(additional.candidates["COE-123"].len(), 2);
+    let foreign_token = &additional.candidates["COE-123"][foreign];
+    let (_, linked) = recover_evidence(&config, repo, &row.record, false, Some(&links)).await?;
+    let mut one = ReviewReport::default();
+    one.classify(
+        &row,
+        linked,
+        &mut edit,
+        &mut BTreeSet::from([foreign_token.as_str()]),
+    )?;
+    assert_eq!(one.reviewed["COE-123"].len(), 1);
+    assert_eq!(one.gaps["COE-123"].len(), 2);
+    assert!(
+        one.gaps["COE-123"]
+            .iter()
+            .any(|message| message.contains("--github"))
+    );
+    assert!(one.candidates["COE-123"].contains_key(local));
+    assert!(row.record.prs.is_empty());
+    for change in ["capture", "owner", "repository", "issue"] {
+        let (id, owner, repository, key) = (
+            row.id.clone(),
+            row.owner.clone(),
+            row.repository.clone(),
+            row.record.issue.issue_key.clone(),
+        );
+        match change {
+            "capture" => row.id = "rev-b".into(),
+            "owner" => row.owner = "another".into(),
+            "repository" => row.repository = "github:other/project".into(),
+            _ => row.record.issue.issue_key = "COE-124".into(),
+        }
+        let (_, missing) = recover_evidence(&config, repo, &row.record, false, None).await?;
+        let mut stale = ReviewReport::default();
+        stale.classify(&row, missing, &mut edit, &mut BTreeSet::new())?;
+        assert!(stale.reviewed.is_empty(), "{change}");
+        assert_eq!(stale.gaps.len(), 1);
+        (
+            row.id,
+            row.owner,
+            row.repository,
+            row.record.issue.issue_key,
+        ) = (id, owner, repository, key);
+    }
+    Ok(())
+}
+
+#[test]
+fn refresh_reviews_require_unambiguous_notes_and_closed_pr_evidence() {
+    let heading = "\n## Historical evidence review\n";
+    assert!(historical_review(heading).is_none());
+    assert!(historical_review(&format!("{heading}One{heading}Two")).is_none());
+    assert_eq!(
+        historical_review(&format!("{heading}Checked.\n## Personal notes\nOther text")).as_deref(),
+        Some("Checked.")
+    );
+    let sha = "f".repeat(40);
+    let closed = serde_json::json!({"state":"CLOSED","mergeCommit":null});
+    let merged = serde_json::json!({"state":"MERGED","mergeCommit":{"oid":sha}});
+    assert_eq!(observed_merge(&closed, ""), Ok(None));
+    assert_eq!(observed_merge(&merged, ""), Ok(Some(sha.as_str())));
+    assert!(observed_merge(&closed, &sha).is_err());
+    assert!(observed_merge(&merged, &"e".repeat(40)).is_err());
+    for bad in [
+        serde_json::json!({"state":"OPEN","mergeCommit":null}),
+        serde_json::json!({"state":"CLOSED","mergeCommit":{"oid":sha}}),
+        serde_json::json!({"state":"MERGED","mergeCommit":null}),
+        serde_json::json!({}),
+    ] {
+        assert!(observed_merge(&bad, "").is_err());
+    }
+    for invalid in [
+        "https://github.com/owner/repo/pull/0",
+        "https://github.com/owner/repo/pull/4/files",
+        "https://github.com/owner/repo/pull/4?ref=other",
+        "https://github.com/owner/repo/pull/4#comment",
+        "https://github.com/../repo/pull/4",
+        "https://github.com/github:owner/repo/pull/4",
+        "https://github.com.example/owner/repo/pull/4",
+    ] {
+        assert!(historical_github_pull(invalid).is_none(), "{invalid}");
+    }
 }

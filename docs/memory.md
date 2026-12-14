@@ -443,6 +443,11 @@ refresh the Code Graph. A full topic sync reads the active captures for each
 stable area. The [public topic file](memory-topics.yaml) supplies reviewed
 guidance for this repository. Keep manual text outside managed blocks.
 
+Use [recapture reviews](graph-upgrade.md#review-recapture-exceptions) to
+document a verified exception in a private capsule. The recapture report
+lists outstanding `gaps` separately from `reviewed_exceptions`. Reviews
+preserve the original PR history and archive state.
+
 ## Query and Docs Sync
 
 Useful read commands:

@@ -460,6 +460,33 @@ query IssueStatesByIdsUnscoped(
 }
 "#;
 
+// Archived links are evidence for offline maintenance only. Keep them out of
+// the issue snapshots used to schedule work and follow active pull requests.
+pub(super) const HISTORICAL_PR_ATTACHMENTS_QUERY: &str = r#"
+query HistoricalPrAttachments($identifier: String!) {
+  issue(id: $identifier) {
+    identifier
+    project { id name slugId }
+    attachments(first: 32, includeArchived: true, orderBy: updatedAt, filter: { url: { contains: "/pull/" } }) {
+      nodes { url sourceType }
+      pageInfo { hasNextPage }
+    }
+  }
+}
+"#;
+
+#[derive(Deserialize)]
+pub(super) struct HistoricalPrAttachmentsData {
+    pub issue: Option<HistoricalIssue>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct HistoricalIssue {
+    pub identifier: String,
+    pub project: Option<LinearProjectNode>,
+    pub attachments: LinearAttachmentConnection,
+}
+
 pub(super) const ISSUE_BY_IDENTIFIER_QUERY: &str = r#"
 query IssueByIdentifier($identifier: String!, $relationFirst: Int!, $labelFirst: Int!) {
   issue(id: $identifier) {
