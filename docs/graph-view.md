@@ -209,6 +209,12 @@ adapter instead of the local gateway (see `apps/desktop/src/index.ts`).
 Packaged Tauri builds never carry a query string, so production behavior is
 unchanged.
 
+Knowledge Graph repaints its canvas when the system switches between light
+and dark mode. Code Graph keeps a dark canvas in both modes. For website
+screenshots, open `?fixtures` in a 1440 × 940 viewport with dark mode and
+reduced motion enabled. Wait for `canvas[data-nonblank=true]` and the area
+labels to appear before capturing the full page.
+
 ### Renderer architecture
 
 Both maps use Canvas 2D. `packages/ui-core/src/knowledge-graph-scene.ts`

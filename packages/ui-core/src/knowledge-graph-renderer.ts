@@ -48,8 +48,8 @@ import {
 export { createKnowledgeGraphViewState } from "./knowledge-graph-scene.js";
 export type { KnowledgeGraphViewState } from "./knowledge-graph-scene.js";
 
-const knowledgeGraphSurfaceColor = "#eef1f4";
-const codeGraphSurfaceColor = "#0f151b";
+const lightGraphSurfaceColor = "#eef1f4";
+const darkGraphSurfaceColor = "#0f151b";
 
 export interface KnowledgeGraphSurface {
   snapshot: MemoryGraphSnapshot | null;
@@ -612,6 +612,8 @@ interface RendererState {
   lastFrameAt: number;
   animating: boolean;
   observer?: ResizeObserver;
+  darkTheme?: MediaQueryList;
+  stopThemeListener?: () => void;
   reducedMotion: boolean;
   canvasSize: { width: number; height: number; cssWidth: number; cssHeight: number };
   lastScene: GraphScene | null;
@@ -686,6 +688,16 @@ function mountGraphRenderer(
       layoutIdentity,
     };
     rendererStates.set(canvas, state);
+    const theme = canvas.ownerDocument.defaultView?.matchMedia?.("(prefers-color-scheme: dark)");
+    if (theme) {
+      const repaint = () => {
+        const current = rendererStates.get(canvas);
+        if (current?.options.layout) drawFrame(canvas, root, stage, current);
+      };
+      state.darkTheme = theme;
+      theme.addEventListener?.("change", repaint);
+      state.stopThemeListener = () => theme.removeEventListener?.("change", repaint);
+    }
     if (stage && typeof ResizeObserver !== "undefined") {
       state.observer = new ResizeObserver(() => {
         if (!root.contains(canvas)) {
@@ -780,6 +792,7 @@ export function disposeKnowledgeGraphCanvas(canvas: HTMLCanvasElement): void {
   rendererStates.delete(canvas);
   disposeGraphHtml(canvas);
   state?.observer?.disconnect();
+  state?.stopThemeListener?.();
   detachCanvasHandlers(canvas);
 }
 
@@ -1171,7 +1184,7 @@ function drawFrame(
   state.canvasSize = resizeCanvasIfNeeded(canvas, viewport, state.canvasSize);
   const scene = rebuildScene(state, viewport);
   const paint = () => {
-    drawCanvas2d(canvas, scene);
+    drawCanvas2d(canvas, scene, canvas.dataset.testid === "code-graph-canvas" || !!state.darkTheme?.matches);
     canvas.dataset.nonblank = scene.nodes.length ? "true" : "false";
   };
   const host = overlayContainer(stage ?? root);
@@ -1271,13 +1284,12 @@ function positionTooltip(tooltip: HTMLElement, x: number, y: number): void {
   tooltip.style.top = `${Math.max(8, y).toFixed(1)}px`;
 }
 
-function drawCanvas2d(canvas: HTMLCanvasElement, scene: GraphScene): void {
+function drawCanvas2d(canvas: HTMLCanvasElement, scene: GraphScene, dark: boolean): void {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const ratio = canvas.width / Number.parseFloat(canvas.style.width || String(canvas.width));
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  const code = canvas.dataset.testid === "code-graph-canvas";
-  ctx.fillStyle = surfaceColor(canvas);
+  ctx.fillStyle = dark ? darkGraphSurfaceColor : lightGraphSurfaceColor;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
   for (const hull of scene.hulls) {
@@ -1286,10 +1298,10 @@ function drawCanvas2d(canvas: HTMLCanvasElement, scene: GraphScene): void {
     ctx.moveTo(hull.outline[0].x, hull.outline[0].y);
     for (const point of hull.outline.slice(1)) ctx.lineTo(point.x, point.y);
     ctx.closePath();
-    ctx.globalAlpha = Math.min(1, hull.alpha * (code ? 2.2 : 1));
+    ctx.globalAlpha = Math.min(1, hull.alpha * (dark ? 2.2 : 1));
     ctx.fillStyle = hull.color;
     ctx.fill();
-    ctx.globalAlpha = Math.min(1, hull.alpha * (code ? 4 : 2));
+    ctx.globalAlpha = Math.min(1, hull.alpha * (dark ? 4 : 2));
     ctx.lineWidth = 1.5;
     ctx.strokeStyle = hull.color;
     ctx.stroke();
@@ -1297,7 +1309,7 @@ function drawCanvas2d(canvas: HTMLCanvasElement, scene: GraphScene): void {
 
   ctx.lineWidth = 1;
   for (const edge of scene.edges) {
-    ctx.globalAlpha = Math.min(1, edge.alpha * (code ? 2 : 1));
+    ctx.globalAlpha = Math.min(1, edge.alpha * (dark ? 2 : 1));
     ctx.strokeStyle = edge.color;
     ctx.lineWidth = edge.emphasized ? 1.6 : 1;
     ctx.setLineDash?.(edge.lineStyle === "dashed" ? [8, 5] : edge.lineStyle === "dotted" ? [2, 4] : []);
@@ -1334,12 +1346,6 @@ function drawCanvas2d(canvas: HTMLCanvasElement, scene: GraphScene): void {
   }
   ctx.setLineDash?.([]);
   ctx.globalAlpha = 1;
-}
-
-function surfaceColor(canvas: HTMLCanvasElement): string {
-  return canvas.dataset.testid === "code-graph-canvas"
-    ? codeGraphSurfaceColor
-    : knowledgeGraphSurfaceColor;
 }
 
 // ─── Shared helpers ─────────────────────────────────────────────────────────

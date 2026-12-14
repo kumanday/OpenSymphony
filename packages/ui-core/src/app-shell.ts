@@ -8011,7 +8011,14 @@ function appShellStyles(): string {
       .os-surface-list span, .os-surface-detail span { color: #94a3b3; }
       .os-surface-list li { background: #171d23; border-color: #2a3440; }
       .os-surface-list li.is-selected { background: #18303a; border-color: #5ca0b8; }
-      .os-knowledge-stage { background: #e7ebef; border-color: #2a3440; }
+      .os-knowledge-stage { background: #0f151b; border-color: #344454; }
+      .os-knowledge-stage .os-kg-area-label { background: #182732f5; color: #f2f7fb; border-color: var(--group-color,#668599); text-shadow: none; }
+      .os-knowledge-stage .os-kg-controls-hint { color: #a4bac9; }
+      .os-map-controls { background: #18232e; border-color: #526579; }
+      .os-map-controls button { color: #dff7ff; }
+      .os-map-controls button:hover { background: #2a4050; }
+      .os-knowledge-toolbar div span, .os-kg-list span { color: #a4b6c6; }
+      .os-kg-reset, .os-kg-status:not(.os-kg-status-failed) { background: #18303a; color: #dff7ff; border-color: #5ca0b8; }
       .os-code-provenance, .os-code-filters, .os-code-index-empty { background: #111820; border-color: #344454; }
       .os-code-provenance dt, .os-code-filter-group legend { color: #b8c6d2; }
       .os-code-provenance dd, .os-code-filters summary, .os-code-index-empty h3 { color: #8bd0e6; }

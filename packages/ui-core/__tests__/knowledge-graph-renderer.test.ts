@@ -68,6 +68,15 @@ describe("Knowledge Graph renderer", () => {
         expect(stats.height).toBeGreaterThan(0);
         expect(stats.total).toBeGreaterThan(100);
         expect(stats.changed).toBeGreaterThan(20);
+        // A canvas bitmap has to repaint when the OS appearance changes.
+        for (const colorScheme of ["dark", "light"] as const) {
+          await page.emulateMedia({ colorScheme });
+          await page.waitForFunction((expected) => {
+            const canvas = document.querySelector<HTMLCanvasElement>("[data-testid='knowledge-graph-canvas']");
+            const pixel = canvas?.getContext("2d")?.getImageData(2, 2, 1, 1).data;
+            return pixel && expected.every((value, i) => Math.abs(pixel[i] - value) < 3);
+          }, colorScheme === "dark" ? [15, 21, 27] : [238, 241, 244], { timeout: 2000 });
+        }
         await page.getByRole("button", { name: "Code Graph" }).click();
         await page.waitForFunction(() => {
           const canvas = document.querySelector("[data-testid='code-graph-canvas']");

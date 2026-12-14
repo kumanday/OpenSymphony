@@ -696,7 +696,7 @@ describe("OpenSymphonyApp mount", () => {
     );
     expect(styleText).toContain(".os-changed-file .os-file-path");
     expect(styleText).toContain(".os-changed-file .os-file-stats");
-    expect(styleText).toContain(".os-knowledge-stage { background: #e7ebef;");
+    expect(styleText).toContain(".os-knowledge-stage { background: #0f151b;");
     expect(styleText).toContain(".os-kg-label.is-selected");
     expect(styleText).toContain(".os-kg-list li.is-selected");
     expect(styleText).toContain(".os-kg-inspector dt, .os-kg-inspector p");
