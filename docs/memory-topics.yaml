@@ -1,0 +1,417 @@
+repository: kumanday/OpenSymphony
+topics:
+  accessibility:
+    source: packages/ui-core/src/knowledge-graph-renderer.ts
+    decision: "The graph exposes labels as focusable HTML controls alongside the canvas."
+    check: "Use Tab and Enter to select an area, then check that Escape returns to the previous level."
+    caution: "A painted label can appear clickable even when keyboard focus cannot reach it."
+  acp:
+    source: crates/opensymphony-acp/src/host.rs
+    decision: "An ACP session belongs to its selected profile and issue workspace. The host retains that session across prompts."
+    check: "Compare the negotiated capabilities and working directory with the selected profile before submitting a prompt."
+    caution: "After a disconnect, reconcile the last submission before retrying. A second prompt can repeat work."
+  architecture:
+    source: crates/opensymphony-orchestrator/src/scheduler.rs
+    decision: "The scheduler owns dispatch decisions. Workers send observations and outcomes back to it."
+    check: "Trace a worker event through the scheduler and compare the resulting snapshot with the tracker state."
+    caution: "A quiet tracker interval can coincide with an active runtime stream. Keep their clocks separate."
+  build:
+    source: Cargo.toml
+    decision: "The published Rust package includes the internal modules through the root crate."
+    check: "Run `cargo check --locked` and inspect the packaged file list with `cargo package --list`."
+    caution: "A module can compile in a checkout while an excluded asset fails in the packaged crate."
+  cli:
+    source: crates/opensymphony-cli/src/lib.rs
+    decision: "Use `opensymphony run` to start orchestration and `opensymphony desktop` to launch the cached UI."
+    check: "Check `opensymphony --help` and the selected subcommand’s help before scripting it."
+    caution: "The demo daemon can display a working dashboard without polling any real issues."
+  code-intelligence:
+    source: crates/opensymphony-code-intel/src/lib.rs
+    decision: "Tree-sitter provides syntax evidence for supported files. The composite provider retains a fallback for missing evidence."
+    check: "Request a supported file and an unsupported one. Check both provider traces and the cited paths."
+    caution: "A parse with no symbols can hide a parser failure. Inspect diagnostics before concluding the file has no declarations."
+  code-review:
+    source: .github/pull_request_template.md
+    decision: "The PR description carries review evidence that survives tracker archival."
+    check: "Compare the reviewed commit with the current head and check that every verification claim names a test or reproducible observation."
+    caution: "A clean scan of an older revision says nothing about later changes."
+  codex:
+    source: crates/opensymphony-codex/src/lib.rs
+    decision: "The local Codex adapter normalizes app-server notifications before clients render them."
+    check: "Follow an item from its start notification through completion using both the turn ID and item ID."
+    caution: "Two commands can interleave their output within a single turn."
+  codex-app-server:
+    source: crates/opensymphony-codex/src/lib.rs
+    decision: "The app-server reader assembles bounded previews before redaction so split tokens stay together."
+    check: "Replay a command that emits multiple chunks, then compare its final preview with the completed item."
+    caution: "Some commands supply output only in the completion message."
+  codex-runtime:
+    source: crates/opensymphony-cli/src/orchestrator_run/backends.rs
+    decision: "The worker processes notifications while awaiting JSON-RPC responses."
+    check: "Send a message delta before the turn-start response and verify that Activity shows it once."
+    caution: "A reader that waits only for its response ID can discard live updates."
+  configuration:
+    source: crates/opensymphony-workflow/src/resolve.rs
+    decision: "Workflow resolution keeps provider settings separate from credential values."
+    check: "Check the resolved harness and the names of required environment variables with `opensymphony doctor`."
+    caution: "A working login in an interactive shell may be unavailable to the daemon."
+  control:
+    source: crates/opensymphony-control/src/lib.rs
+    decision: "The control plane exposes scheduler snapshots and accepts explicit operator commands."
+    check: "Compare a snapshot before and after a command and check the scheduler acknowledgement."
+    caution: "A transport accepting a message does not establish that execution stopped."
+  data-contracts:
+    source: crates/opensymphony-gateway-schema/src/lib.rs
+    decision: "Gateway payloads carry schema versions shared by the Rust service and TypeScript clients."
+    check: "Round-trip the same fixture through both consumers when changing a field."
+    caution: "Adding a required field on one side can break clients reading older snapshots."
+  debugging:
+    source: crates/opensymphony-cli/src/debug_session.rs
+    decision: "A debug session needs the issue identity and its retained conversation evidence."
+    check: "Match the run, workspace and most recent conversation before inspecting a failure."
+    caution: "A reused workspace can contain output from an earlier attempt."
+  deployment-modes:
+    source: crates/opensymphony-cli/src/orchestrator_run/config.rs
+    decision: "The runtime configuration determines the workspace and state roots for each instance."
+    check: "Resolve both paths and compare them across running instances before starting another daemon."
+    caution: "Two processes sharing a root can compete for ownership of the same work."
+  desktop:
+    source: packages/ui-core/src/run-activity.ts
+    decision: "Activity groups agent text, commands and file edits into a chronological transcript."
+    check: "Expand a command, scroll to an earlier step and let another event arrive. Use **Jump to latest** to resume following."
+    caution: "The gateway retains a bounded window, so older entries can leave the pane during a long run."
+  developer-experience:
+    source: scripts/validation/graph-browser.mjs
+    decision: "The desktop fixture route lets contributors exercise graph navigation without a live daemon."
+    check: "Build the desktop workspace and run `node scripts/validation/graph-browser.mjs --report-only`."
+    caution: "The validation script loads the built assets. Rebuild after changing the UI."
+  development:
+    source: .github/workflows/ci.yml
+    decision: "The Rust and TypeScript checks exercise different consumers of the gateway contract."
+    check: "Run `cargo fmt --all --check`, `cargo test --locked`, `npm run type-check` and the affected browser tests."
+    caution: "A passing type check cannot detect an empty canvas or lost keyboard focus."
+  devex:
+    source: packages/api-client/src/graph-viz-demo.ts
+    decision: "The shared demo transport supplies repeatable task and activity data to the desktop workbench."
+    check: "Open `?fixtures` and follow a task from the graph to its Inspector."
+    caution: "A successful fixture run leaves real gateway authentication and transport behavior untested."
+  docs:
+    source: crates/opensymphony-memory/src/docs_sync.rs
+    decision: "Topic sync rebuilds each affected section from all active captures for that topic."
+    check: "Run `opensymphony memory sync-docs --dry-run` and inspect the proposed targets before writing."
+    caution: "Filtering by one issue selects topics. Each selected topic can include evidence from other issues."
+  documentation:
+    source: crates/opensymphony-memory/src/public_topics.rs
+    decision: "Public guidance comes from reviewed topic entries. Graph evidence adds references to the implementation."
+    check: "Check the source path and each linked change, then run `opensymphony memory lint --public-docs`."
+    caution: "Private workpad text and unreviewed lessons do not belong in published guidance."
+  duckdb:
+    source: tools/offline-memory-extract/extract.py
+    decision: "The offline extractor reads a frozen legacy catalog and writes a checked archive for graph migration."
+    check: "Compare the source digest with the backup and inspect archive counts before importing into a fresh destination."
+    caution: "An active write-ahead log means the database file alone may omit committed changes."
+  elixir-hierarchy-changes:
+    source: crates/opensymphony-orchestrator/src/hierarchy.rs
+    decision: "A hierarchy decision depends on the current parent generation and the child relationships recorded for it."
+    check: "Compare parent and child generations after changing the task tree."
+    caution: "A late child completion can refer to an earlier version of the hierarchy."
+  evidence:
+    source: crates/opensymphony-memory/src/capture_graph.rs
+    decision: "A capture links a work item to a specific repository, changed paths and cited pull requests."
+    check: "Check the merge revision and the repository on each citation before using it to explain a change."
+    caution: "Two repositories can have the same pull request number."
+  experiments:
+    source: packages/graph/src/viz-fixture.ts
+    decision: "The shared graph fixture holds the topology constant across rendering experiments."
+    check: "Compare screenshots at the same viewport, scale and motion preference."
+    caution: "A layout change can look like a rendering regression if the fixture changed between runs."
+  frontend:
+    source: packages/ui-core/src/app-shell.ts
+    decision: "Desktop and web mount the same shell over different transports."
+    check: "Switch tasks during a slow Activity refresh and confirm that the old reply cannot replace the new selection."
+    caution: "A response can arrive after the user switches tabs or closes a run."
+  gateway:
+    source: crates/opensymphony-gateway/src/lib.rs
+    decision: "The gateway reports available harnesses and exposes the current control-plane view."
+    check: "Compare `/api/v1/capabilities` with the selected run’s negotiated capabilities."
+    caution: "Adapter availability alone cannot confirm that a particular local agent is installed."
+  graph-view:
+    source: packages/ui-core/src/knowledge-graph-scene.ts
+    decision: "The scene computes projection, group outlines and hit positions in the same coordinate system."
+    check: "Change zoom and viewport size, then select a node at its displayed position."
+    caution: "A stale transform can separate a visible label from its hit target."
+  harness:
+    source: crates/opensymphony-domain/src/harness.rs
+    decision: "The public harness contract separates adapter capabilities from individual launch settings."
+    check: "Compare the chosen route with the features advertised by its adapter."
+    caution: "An unsupported operation should surface an explicit capability gap before dispatch."
+  harness-runtime:
+    source: crates/opensymphony-cli/src/orchestrator_run/backends.rs
+    decision: "Each worker starts its selected harness inside the issue workspace."
+    check: "Inspect a single-issue run and confirm its working directory and runtime route."
+    caution: "Starting an unrelated runtime on an ACP-only route adds a needless dependency."
+  host-client-architecture:
+    source: crates/opensymphony-gateway/src/lib.rs
+    decision: "The gateway publishes a versioned view of the scheduler for connected clients."
+    check: "Disconnect the client during a run, reconnect and compare the refreshed snapshot with the active run."
+    caution: "Locally cached state can lag a transition that occurred during the disconnect."
+  host-client-implementation-plan:
+    source: packages/api-client/src/transports.ts
+    decision: "Clients share a transport contract across web and desktop."
+    check: "Exercise the same snapshot, event and command sequence through both transports."
+    caution: "A browser-only mock can miss serialization differences at the native boundary."
+  hosted-client-prd:
+    source: crates/opensymphony-gateway-schema/src/capability.rs
+    decision: "The capability response describes what the connected host can perform."
+    check: "Read the host’s capability flags before presenting an action to the operator."
+    caution: "A design requirement for hosted execution does not establish availability on the connected host."
+  implementation-plan:
+    source: crates/opensymphony-planning/src/graph_validate/checks.rs
+    decision: "Task dependencies determine which implementation steps can run together."
+    check: "Validate a proposed task graph and check its blocking edges against the intended delivery order."
+    caution: "A cycle can leave every participant waiting for a predecessor."
+  installer:
+    source: crates/opensymphony-cli/src/desktop_launcher.rs
+    decision: "The CLI checks the bundle manifest and executable digest before launching a desktop build."
+    check: "Run `opensymphony desktop --dry-run` with a verified bundle and inspect the selected path."
+    caution: "An absent release index can accompany a valid cached bundle. A checksum failure still requires investigation."
+  linear:
+    source: crates/opensymphony-linear/src/normalize.rs
+    decision: "Linear responses become typed issue records before the scheduler evaluates them."
+    check: "Compare state, priority and blockers on a normalized issue with the tracker response."
+    caution: "An issue can have an eligible state and an unfinished dependency at the same time."
+  linear-and-tools:
+    source: crates/opensymphony-linear/src/client.rs
+    decision: "The orchestrator polls Linear directly. Workspace tools handle authorized tracker changes."
+    check: "After a tracker edit, verify that a later poll observes the new state."
+    caution: "A successful agent request can precede the next scheduler reconciliation."
+  mcp:
+    source: crates/opensymphony-cli/src/memory.rs
+    decision: "Memory tools resolve requests within the caller’s allowed repository and project scopes."
+    check: "Query a known dependency and confirm the returned scope before using its evidence."
+    caution: "Expanding a search to other projects can mix records with identical issue keys."
+  memory:
+    source: crates/opensymphony-memory/src/capture_graph.rs
+    decision: "The active capture carries the owner, dependencies and PR evidence. A historical revision keeps its original observation time."
+    check: "Compare `opensymphony memory status` with the capsule and inspect `memory history` for the issue."
+    caution: "A successful graph migration preserves the original Markdown, including stale sync metadata."
+  migration:
+    source: crates/opensymphony-memory/src/migration.rs
+    decision: "Migration stages the archive in a separate graph and verifies evidence before activation."
+    check: "Run preflight, import and verify on a copy. Compare archive counts with the verified graph before activation."
+    caution: "A destination that already contains a graph requires inspection. Keep the original and its checkpoint."
+  model-configuration:
+    source: crates/opensymphony-workflow/src/resolve.rs
+    decision: "The workflow selects the model and names the environment variables used by the chosen credential adapter."
+    check: "Check the resolved model and streaming settings before creating a conversation."
+    caution: "An existing conversation may retain its launch profile after a configuration change."
+  okf:
+    source: crates/opensymphony-memory/src/okf.rs
+    decision: "OKF exports provide portable Markdown concepts with explicit visibility."
+    check: "Lint the exported bundle and check that its links resolve inside the export root."
+    caution: "Rebuilding from OKF can discard derived PR, check and review metadata. Keep a graph checkpoint."
+  openhands-agent-server:
+    source: crates/opensymphony-openhands/src/session.rs
+    decision: "Each issue normally reuses one SDK conversation. The launcher supplies a full prompt for a new conversation and continuation guidance on resume."
+    check: "Verify the conversation ID, workspace and first state update when attaching."
+    caution: "Resending the full task during recovery can duplicate an already submitted request."
+  openhands-runtime:
+    source: crates/opensymphony-openhands/src/runtime_mirror.rs
+    decision: "The runtime mirror combines WebSocket updates and the REST backlog after readiness."
+    check: "Disconnect and reconnect during a tool call. Check the event IDs and the terminal execution state."
+    caution: "A reconnect can replay observations that the client already received."
+  operations:
+    source: crates/opensymphony-cli/src/orchestrator_run/mod.rs
+    decision: "The orchestrator drains worker updates independently of the tracker poll interval."
+    check: "Compare the latest activity timestamp with the next scheduled poll during a long command."
+    caution: "A slow tracker poll should not be used to infer that the worker is idle."
+  orchestrator:
+    source: crates/opensymphony-orchestrator/src/scheduler.rs
+    decision: "One scheduler owns claims, running attempts and retries. Workers report outcomes through the scheduler’s update path."
+    check: "Trace a retry from the failed attempt to the next claim and confirm that the old worker has released its slot."
+    caution: "A late completion from a previous attempt must not terminate its replacement."
+  outcomes:
+    source: crates/opensymphony-orchestrator/src/parent_integration.rs
+    decision: "A parent integration run evaluates the combined result of the child changes."
+    check: "Check each child revision against the recorded integration inputs and inspect the parent verification result."
+    caution: "Passing each child independently leaves interactions between their changes untested."
+  planning:
+    source: crates/opensymphony-planning/src/compiler/compiler.rs
+    decision: "The planning compiler turns structured task inputs into a dependency graph for validation."
+    check: "Inspect the compiled identifiers and blocking relationships before publishing tasks."
+    caution: "Changing an identifier without updating its dependents can leave an unresolved edge."
+  prerequisites:
+    source: rust-toolchain.toml
+    decision: "The checkout pins the Rust toolchain used for formatting, linting and tests."
+    check: "Compare `rustc --version` with the toolchain file and run `cargo check --locked`."
+    caution: "A different compiler can change diagnostics even when the lockfile is unchanged."
+  process-protocol:
+    source: crates/opensymphony-acp/src/host.rs
+    decision: "The ACP host correlates replies with outstanding requests while processing session notifications."
+    check: "Exercise a tool update between a prompt and its response, then repeat with a cancelled turn."
+    caution: "A notification is independent of the outstanding response and must not complete the wrong request."
+  provenance:
+    source: crates/opensymphony-memory/src/migration.rs
+    decision: "Repository ownership travels with each migrated capture. The importer checks that evidence belongs to its declared source."
+    check: "Inspect the repository, merge identity and work item together when tracing an archived claim."
+    caution: "A matching issue key alone cannot establish that two source records are interchangeable."
+  provider:
+    source: crates/opensymphony-workflow/src/model.rs
+    decision: "A workflow can select a harness independently of its provider and model settings."
+    check: "Validate the chosen profile against the local executables and credentials before dispatch."
+    caution: "Provider-specific options can be invalid under another route."
+  quality:
+    source: .github/workflows/ci.yml
+    decision: "CI builds the Rust test binaries and exercises the shared UI separately."
+    check: "Inspect the test and lint jobs for the same commit, then verify any browser-specific behavior."
+    caution: "An earlier successful run can refer to a commit before the latest fix."
+  query-packs:
+    source: crates/opensymphony-code-intel/src/lib.rs
+    decision: "Parser and query-pack versions identify the rules used to extract symbols and references."
+    check: "Compare those versions and the file digest before reusing an indexed result."
+    caution: "Reusing facts across a query-pack change can retain obsolete matches."
+  recovery:
+    source: crates/opensymphony-acp/src/durable.rs
+    decision: "A durable ACP session record identifies the selected route and the state of the last submission."
+    check: "Restart after interrupting a request and verify whether the host can reconcile it before sending another prompt."
+    caution: "An uncertain submission can still be running in the original session."
+  release:
+    source: scripts/package_desktop_release.mjs
+    decision: "The root crate and desktop manifests share a release version."
+    check: "Run `npm run package:release --workspace=@opensymphony/desktop -- --dry-run` and compare the artifact name with the intended tag."
+    caution: "A new crate tag alone does not provide a desktop archive for every platform."
+  repository-layout:
+    source: src/lib.rs
+    decision: "OpenSymphony publishes one crate. The directories under `crates/` separate internal Rust modules."
+    check: "Check the root module declarations and `cargo package --list` after moving a module."
+    caution: "A path that exists only in a developer checkout will fail when a registry consumer builds the package."
+  review:
+    source: crates/opensymphony-memory/src/seed.rs
+    decision: "Recovered findings enter review with a supporting excerpt and revision. Accepted guidance is scoped to its source."
+    check: "Read the quoted evidence and compare it with the cited revision before accepting a proposal."
+    caution: "A later correction can invalidate earlier guidance. Dispute or retire it before relying on it again."
+  run-detail:
+    source: packages/ui-core/src/app-shell.ts
+    decision: "The selected run determines which file diff and Activity transcript the Inspector displays."
+    check: "Select two runs quickly while the first request is delayed. Confirm that the Inspector follows the second run."
+    caution: "A late response can belong to the previous selection even if its network request succeeded."
+  runner:
+    source: crates/opensymphony-cli/src/orchestrator_run/backends.rs
+    decision: "The worker resolves a harness route for each attempt and launches it in the issue checkout."
+    check: "Verify the selected profile, working directory and attempt number in a test run."
+    caution: "A shared working directory can make one issue observe another issue’s edits."
+  runtime:
+    source: crates/opensymphony-domain/src/runtime.rs
+    decision: "The recent activity window retains bounded event summaries. Consecutive fragments can share a display row while the cursor advances."
+    check: "Send a long message in small chunks and inspect both the final row and the last event ID."
+    caution: "Treating each fragment as a complete message can push earlier tool results out of the window."
+  rust:
+    source: rust-toolchain.toml
+    decision: "The root crate and CI use a pinned Rust compiler with rustfmt and Clippy."
+    check: "Run `cargo fmt --all --check` and `cargo clippy --locked --all-targets -- -D warnings` before publishing changes."
+    caution: "A local toolchain override can mask a failure on the pinned compiler."
+  scheduler:
+    source: crates/opensymphony-orchestrator/src/selection.rs
+    decision: "Candidate selection checks workflow state, blocking relationships and available capacity before dispatch."
+    check: "Use two eligible issues and one available slot to verify priority and tie-breaking behavior."
+    caution: "A child blocked by an unfinished issue must remain queued even if it has higher priority."
+  security:
+    source: crates/opensymphony-workspace/src/paths.rs
+    decision: "Workspace creation resolves an issue key under the configured workspace root."
+    check: "Exercise traversal, separator and symlink cases in the workspace tests."
+    caution: "A lexical prefix check alone can miss a path that resolves outside the root."
+  sources:
+    source: docs/websocket-runtime.md
+    decision: "The Symphony specification defines scheduling behavior. The pinned SDK contract defines how OpenHands events arrive."
+    check: "Compare a wire fixture with the pinned event fields before changing a decoder."
+    caution: "An example from a different OpenHands server can use an incompatible transport."
+  symphony-spec-alignment:
+    source: crates/opensymphony-orchestrator/src/scheduler.rs
+    decision: "Tracker reconciliation continues while agents report runtime activity."
+    check: "Move a running issue to a terminal tracker state and observe how the scheduler releases it."
+    caution: "A healthy WebSocket only describes the conversation. It cannot establish the current tracker state."
+  target-repo-bootstrap:
+    source: crates/opensymphony-cli/src/init_repo.rs
+    decision: "Initialization prepares a project for the selected workflow and target branch."
+    check: "Review the generated configuration and the target branch in `WORKFLOW.md` before the first run."
+    caution: "A copied workflow can retain another repository’s branch or workspace settings."
+  task-packets:
+    source: crates/opensymphony-planning/src/compiler/domain.rs
+    decision: "A task needs an unambiguous identity and explicit dependencies before it can enter the work graph."
+    check: "Read a compiled task alongside its predecessor list and verify the expected repository."
+    caution: "A title copied between projects is insufficient to identify a dependency."
+  template:
+    source: crates/opensymphony-workflow/src/template.rs
+    decision: "Workflow prompts render against the values available at dispatch."
+    check: "Render a fixture with one missing variable and inspect the validation error."
+    caution: "An undefined variable can prevent a worker from receiving its task."
+  testing:
+    source: crates/opensymphony-testkit/src/lib.rs
+    decision: "Deterministic fixtures exercise the scheduler and runtime boundaries without live provider credentials."
+    check: "Run the fixture tests first, then record the exact provider version and operation for any live check."
+    caution: "A simulated response cannot prove that an installed agent supports the requested operation."
+  testing-and-operations:
+    source: .github/workflows/ci.yml
+    decision: "CI separates compilation, execution and browser checks so failures can be attributed to the right stage."
+    check: "Compare the failed command, toolchain and feature set with the corresponding local invocation."
+    caution: "Ignored live tests require separate evidence even when the default suite passes."
+  tests:
+    source: crates/opensymphony-orchestrator/tests/scheduler.rs
+    decision: "Scheduler regression tests exercise state transitions with controlled tracker inputs."
+    check: "Run `cargo test --locked --test scheduler` and inspect the claim and retry assertions for the affected case."
+    caution: "A terminal transition can release capacity even if an old worker still has a queued notification."
+  threejs:
+    source: packages/ui-core/__tests__/knowledge-graph-scene.test.ts
+    decision: "The graph scene uses its own projection math. The test compares it with the Three.js reference."
+    check: "Check the same points under multiple camera transforms and viewport sizes."
+    caution: "A small coordinate error at the origin can become a visible offset near the edge of the canvas."
+  tui:
+    source: crates/opensymphony-tui/src/lib.rs
+    decision: "The terminal UI consumes the control-plane view independently of the scheduler."
+    check: "Compare the selected issue and running count with the source snapshot after a refresh."
+    caution: "Closing a viewing session must leave the scheduler’s work intact."
+  ui:
+    source: packages/ui-core/src/dom-morph.ts
+    decision: "The shared renderer reconciles existing elements when refreshing the view."
+    check: "Keep a command expanded and focused while another activity row arrives."
+    caution: "Replacing the whole pane can reset focus, selection and scroll position."
+  ui-frankentui:
+    source: crates/opensymphony-tui/src/lib.rs
+    decision: "The terminal layout must keep the selected run legible across changes in terminal size."
+    check: "Resize the terminal while viewing events, then navigate back to the selected issue."
+    caution: "A narrow viewport can hide the status or clip the current selection."
+  verifiers:
+    source: crates/opensymphony-orchestrator/src/parent_integration.rs
+    decision: "Parent verification belongs to the combined repository revision."
+    check: "Match the recorded integration inputs to the tested revision before accepting a result."
+    caution: "A later child update can make an earlier verification result stale."
+  web:
+    source: apps/web/src/profile-controller.ts
+    decision: "The browser uses the selected connection profile to reach the gateway."
+    check: "Switch profiles and confirm that the new snapshot and subsequent events belong to the same host."
+    caution: "A delayed response from the old host can otherwise appear under the new profile."
+  websocket-runtime:
+    source: crates/opensymphony-openhands/src/runtime_mirror.rs
+    decision: "The first conversation state update opens the readiness barrier. The client reconciles backlog events on attach and reconnect."
+    check: "Replay a duplicated event ID around a reconnect and confirm that the transcript contains one event."
+    caution: "Socket connection alone is too early to assume the conversation is ready."
+  workflow:
+    source: crates/opensymphony-workflow/src/loader.rs
+    decision: "The loader separates YAML settings from the prompt body before resolving the workflow."
+    check: "Validate the front matter and render the prompt with a representative issue."
+    caution: "A malformed delimiter can move settings into the prompt or prevent parsing."
+  workspace:
+    source: crates/opensymphony-workspace/src/manager.rs
+    decision: "Each issue receives a sanitized workspace under the configured root."
+    check: "Create the workspace twice and verify that the second attempt reuses the expected directory."
+    caution: "A directory with the right name can still belong to another repository or checkout generation."
+  workspace-and-lifecycle:
+    source: crates/opensymphony-workspace/src/manager.rs
+    decision: "Workspace hooks run at defined lifecycle boundaries. The worker receives the prepared directory as its working directory."
+    check: "Compare the hook order on initial creation and reuse. Confirm the working directory seen by the worker."
+    caution: "A failing pre-run hook can leave a directory on disk without a successful dispatch."
+  workspace-lifecycle:
+    source: crates/opensymphony-orchestrator/src/hierarchy.rs
+    decision: "Parent and child workspaces can remain linked while integration or recovery still needs them."
+    check: "Check child completion, parent capture acknowledgement and active leases before cleanup."
+    caution: "Removing an ancestor first can invalidate the checkout needed to finish a child."

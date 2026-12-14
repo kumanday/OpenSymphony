@@ -1,3 +1,5 @@
+const DEFAULT_AST_MAX_FILES_PER_REQUEST: usize = 2_000;
+
 impl MemoryConfig {
     pub fn load(
         repo_root: impl AsRef<Path>,
@@ -83,7 +85,9 @@ impl MemoryConfig {
                     max_file_bytes: ast
                         .max_file_bytes
                         .unwrap_or(DEFAULT_AST_MAX_FILE_BYTES),
-                    max_files_per_request: ast.max_files_per_request.unwrap_or(200),
+                    max_files_per_request: ast
+                        .max_files_per_request
+                        .unwrap_or(DEFAULT_AST_MAX_FILES_PER_REQUEST),
                     max_matches_per_request: ast
                         .max_matches_per_request
                         .or(ast.max_matches_per_file)
@@ -315,7 +319,7 @@ fn render_memory_init_config(repo_root: &Path) -> Result<String, MemoryError> {
             ast: Some(AstCodeIntelConfigFile {
                 enabled: Some(true),
                 max_file_bytes: Some(2_097_152),
-                max_files_per_request: Some(200),
+                max_files_per_request: Some(DEFAULT_AST_MAX_FILES_PER_REQUEST),
                 max_matches_per_request: Some(2_000),
                 max_matches_per_file: None,
                 max_capture_bytes: Some(4_096),

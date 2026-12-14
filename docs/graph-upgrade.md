@@ -1,7 +1,6 @@
 # OpenSymphony 4 graph upgrade
 
-This guide covers the development build. Keep an existing project on its
-current release until the [qualification checks](#release-qualification) pass.
+Run the [qualification checks](#release-qualification) on a private copy before upgrading an existing project.
 
 ## What the operator gets
 
@@ -138,6 +137,109 @@ opensymphony memory checkpoint restore /private/recovery/v4
 Compare the returned SHA-256 and generation with the receipt kept at backup
 time. Restore refuses an existing graph or recovery log. Keep the original
 and restored projects separate until reconciling writes made after backup.
+
+## Refresh an existing graph and its Markdown
+
+Work in the owning checkout with the memory service stopped. Back up the graph,
+the memory directory, the repository configuration and the documentation.
+Run the first pass on a private copy. Keep its Git origin and committed
+history so local evidence can be checked against the original repository.
+
+### Regenerate issue capsules
+
+```sh
+opensymphony memory regenerate-capsules --all --dry-run
+opensymphony memory regenerate-capsules --all
+opensymphony memory regenerate-capsules --issue APP-42,PR-17 --dry-run
+```
+
+Regeneration reads active captures, including archived issues. It rebuilds
+missing generated Markdown, projects repository evidence, and reconciles
+the frontmatter sync state against the graph. It preserves the original
+capture narrative, handoffs, and notes outside the managed section. It
+does not contact a tracker or create a new capture revision. An edited
+managed block, ambiguous owner or mismatched identity stops the batch.
+Preserve any edits as manual notes and reconcile the file before retrying.
+
+### Recapture historical evidence
+
+```sh
+opensymphony memory recapture --all --include-archived --dry-run
+opensymphony memory recapture --all --include-archived --batch 20
+opensymphony memory recapture --all --include-archived --batch 20 --after APP-42
+opensymphony memory recapture --issue APP-42 --include-archived --github --dry-run
+```
+
+Use the returned `next_after` key for the next page. Selection is lexical.
+Both maintenance commands accept either `--all` or a comma-separated
+`--issue` list. The JSON report gives the selected and archived counts,
+per-file line changes, revised keys, and evidence gaps. Repeating the same
+input repairs interrupted writes. A graph transaction commits one issue
+at a time. Earlier issues can remain committed if a later write fails.
+
+Recapture matches the GitHub origin against the repository ID, which defaults
+to `github:OWNER/REPO`. Use `--repository` for an explicit graph ID. The
+default pass checks recorded merge revisions against local Git. Optional
+`--linear` looks up historical PR attachments for issue keys, and
+`--github` reads PR details or searches for unlinked issue keys. These
+options can contact providers even during a preview. PR-only capsules
+skip Linear. No option changes tracker state.
+
+A changed observation creates a new active revision under the original
+source and preserves its archive flag. The prior revision remains available
+through `memory history`. An unresolved PR remains a gap. Resolve accepted
+or disputed guidance before replacing its source. Recapture operates on
+existing records. Use `memory capture` for new tracker issues or
+`memory import` for a reviewed evidence file. Use `memory seed` to
+propose lessons for review, a separate decision from recapturing evidence.
+
+### Regenerate topic documentation
+
+```sh
+opensymphony memory sync-docs --dry-run
+opensymphony memory sync-docs
+opensymphony memory lint --public-docs
+git diff -- docs
+```
+
+An unfiltered sync rebuilds every eligible topic, including topics already
+marked synced. Use `--since-last-sync` only for pending captures. A partial
+area sync leaves an issue pending if another stable area still needs coverage.
+The graph and generated local capsule frontmatter record the resulting state.
+Rerun after any interrupted projection and check the status before archiving.
+
+For reviewed public documentation, keep `memory-topics.yaml` beneath the
+configured public docs root. Each entry uses a configured area slug. Review
+these inputs as public copy. The renderer links the source and up to three
+merged PRs from the topic that match both the specified repository URL and
+the exact changed path. Private issue titles, workpad text, and pending
+lessons stay out of this section. A citation records an edit to the file.
+Verify the stated behavior against the current source.
+
+```yaml
+repository: owner/project
+topics:
+  parser:
+    source: src/parser.rs
+    decision: Keep incomplete syntax trees available for diagnostics.
+    check: Parse a fixture containing an unterminated expression.
+    caution: A partial tree may omit declarations.
+```
+
+### Refresh the Code Graph
+
+```sh
+git fetch origin develop
+opensymphony memory index-code --repository github:owner/project --branch develop --dry-run
+opensymphony memory index-code --repository github:owner/project --branch develop
+```
+
+The target is the remote-tracking branch when available, otherwise the local
+branch. Compare `head_revision` with the intended commit. The default file
+budget is 2,000. An explicit `code_intel.ast.max_files_per_request` setting
+takes precedence. For a single offline run, `--max-files` accepts 1 through
+10,000. Inspect skipped paths and parser diagnostics even on a completed run.
+
 
 ## Capture guidance during work
 

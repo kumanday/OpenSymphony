@@ -235,102 +235,14 @@ Do not make these mistakes:
 
 <!-- BEGIN OPENSYMPHONY MANAGED MEMORY SYNC -->
 
-## Current model
+## Implementation notes
 
-- COE-252 contributed: PR #10: Implement foundation workflow and scheduler contracts
-- COE-253 contributed: PR #19: COE-253: OpenHands Runtime Adapter (merge `911b0b4`)
-- COE-254 contributed: PR #6: COE-254: bootstrap tracker, workspace, and orchestration core
-- COE-255 contributed: PR #4: COE-255: add control plane and FrankenTUI slice
-- COE-256 contributed: PR #1: COE-257: tighten hosted deployment guidance
-- COE-258 contributed: PR #83: Add memory init and mapped docs sync
+Tracker reconciliation continues while agents report runtime activity.
 
-## Important invariants
+**Verification.** Move a running issue to a terminal tracker state and observe how the scheduler releases it.
 
-- Preserve the behavior described in the recent captured changes unless current code and tests show it has changed.
-- Use capsule source refs to inspect the original PR or Linear issue when context is ambiguous.
+**Failure mode.** A healthy WebSocket only describes the conversation. It cannot establish the current tracker state.
 
-## Operational flow
-
-- No generated diagram requested for this sync.
-
-## Known gotchas
-
-- No area-specific gotchas were inferred from the selected memory.
-
-## Recent changes
-
-- COE-252: Foundation and Contracts
-- COE-253: OpenHands Runtime Adapter
-- COE-254: Tracker, Workspaces, and Orchestration
-- COE-255: Observability and FrankenTUI
-- COE-256: Validation and Local Operations
-- COE-258: Bootstrap workspace and crate boundaries
-- COE-259: Workflow loader and typed config
-- COE-260: Domain model and orchestrator state machine
-- COE-261: Local agent-server supervisor
-- COE-262: REST client and conversation contract
-- COE-263: Workspace manager and lifecycle hooks
-- COE-264: Linear read adapter and issue normalization
-- COE-265: WebSocket event stream, reconciliation, and recovery
-- COE-266: Issue session runner
-- COE-267: Linear MCP write surface
-- COE-268: Orchestrator scheduler, retries, and reconciliation
-- COE-269: Control-plane API and snapshot store
-- COE-270: Repository harness and generated context artifacts
-- COE-271: FrankenTUI operator client
-- COE-272: Fake OpenHands server and protocol contract suite
-- COE-273: Live local end-to-end suite
-- COE-274: CLI packaging, doctor, and local operations docs
-- COE-277: Implement hierarchy-aware task selection
-- COE-280: Support workflow-owned OpenHands auth, provider, and launcher overrides at runtime
-- COE-281: Support path-bearing OpenHands base URLs and MCP config at runtime
-- COE-282: Support workflow-owned OpenHands conversation reuse policy at runtime
-- COE-284: Add orchestrator run command to CLI and make it installable
-- COE-287: Add opensymphony debug command for conversational session debugging
-- COE-294: Detect LLM config changes and rehydrate conversations with updated env vars
-- COE-382: Add supply-chain and security audits to CI
-- COE-383: Decompose oversized session and TUI modules into focused submodules
-- COE-384: Expand error-path tests for Linear client and workspace hooks
-- COE-385: Resolve runtime tracking TODO in OpenHands session runner
-- COE-386: Wire cargo-llvm-cov coverage reporting and regression floor into CI
-- COE-387: Audit tracing spans and diagnostics for secret leakage
-
-## Source refs
-
-- COE-252
-- COE-253
-- COE-254
-- COE-255
-- COE-256
-- COE-258
-- COE-259
-- COE-260
-- COE-261
-- COE-262
-- COE-263
-- COE-264
-- COE-265
-- COE-266
-- COE-267
-- COE-268
-- COE-269
-- COE-270
-- COE-271
-- COE-272
-- COE-273
-- COE-274
-- COE-277
-- COE-280
-- COE-281
-- COE-282
-- COE-284
-- COE-287
-- COE-294
-- COE-382
-- COE-383
-- COE-384
-- COE-385
-- COE-386
-- COE-387
+[`crates/opensymphony-orchestrator/src/scheduler.rs`](../../crates/opensymphony-orchestrator/src/scheduler.rs) · [PR #43](https://github.com/kumanday/OpenSymphony/pull/43)
 
 <!-- END OPENSYMPHONY MANAGED MEMORY SYNC -->

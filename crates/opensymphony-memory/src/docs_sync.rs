@@ -5,6 +5,15 @@ pub fn plan_docs_sync(
     with_diagrams: bool,
 ) -> Result<DocsSyncPlan, MemoryError> {
     let selected = select_indexed_issues_for_docs(config, selection)?;
+    if selected.is_empty() && selection.since_last_sync {
+        return Ok(DocsSyncPlan {
+            write,
+            fully_synced: BTreeSet::new(),
+            selected_issue_keys: vec![],
+            targets: vec![],
+            warnings: vec![],
+        });
+    }
     if selected.is_empty() {
         return Err(MemoryError::InvalidInput(
             "no captured issues selected for docs sync".to_string(),
@@ -15,6 +24,23 @@ pub fn plan_docs_sync(
         .map(|issue| issue.issue_key.clone())
         .collect::<BTreeSet<_>>();
 
+    let fully_synced = selected
+        .iter()
+        .filter(|issue| {
+            selection.area.as_ref().is_none_or(|name| {
+                issue.areas.iter().all(|area| {
+                    area == &slugify(name)
+                        || !config.areas.get(area).is_some_and(|a| {
+                            a.status == AreaStatus::Stable
+                                && a.confidence >= config.confidence_threshold
+                        })
+                })
+            })
+        })
+        .map(|i| i.issue_key.clone())
+        .collect();
+    let guide = PublicTopics::load(config)?;
+    let mut sections = BTreeMap::new();
     let mut by_area: BTreeMap<String, (AreaConfig, Vec<IndexedIssue>)> = BTreeMap::new();
     let mut unmapped_areas = BTreeSet::new();
     for issue in selected {
@@ -51,6 +77,12 @@ pub fn plan_docs_sync(
         let rows = graph.read("MATCH (t:Topic {area:$area})-[:COVERS]->(v:Capture) WHERE v.active AND v.owner=t.owner RETURN DISTINCT v.payload ORDER BY v.payload",vec![("area",param(slug))])?;
         let mut captures: Vec<StoredCapture> = decode_rows(rows)?;
         captures.retain(|c| c.issue.areas.contains(slug));
+        if area.visibility == MemoryVisibility::Public
+            && let Some(guide) = &guide
+            && let Some(section) = guide.section(config, area, &captures)?
+        {
+            sections.insert(slug.clone(), section);
+        }
         *issues = project_captures(captures);
         if area.visibility == MemoryVisibility::Public {
             // The public issue register may identify a task, never copy
@@ -84,6 +116,10 @@ pub fn plan_docs_sync(
         warnings.push(missing_docs_area_mapping_message(config, unmapped_areas));
     }
     for (_area_slug, (area, issues)) in by_area {
+        ensure_repo_contained(&config.repo_root, &area.docs_target)?;
+        if area.docs_target.is_symlink() {
+            return Err(graph_error("symlink topic target"));
+        }
         let before = if area.docs_target.exists() {
             Some(read_to_string(&area.docs_target)?)
         } else {
@@ -98,6 +134,17 @@ pub fn plan_docs_sync(
         } else {
             BTreeMap::new()
         };
+        if let Some(text) = &before {
+            let starts = text.matches(TOPIC_DOC_BEGIN).count();
+            let ends = text.matches(TOPIC_DOC_END).count();
+            if starts != ends || starts > 1 || text.find(TOPIC_DOC_BEGIN) > text.find(TOPIC_DOC_END)
+            {
+                return Err(graph_error(format!(
+                    "ambiguous managed section for {}",
+                    area.slug
+                )));
+            }
+        }
         let after = render_topic_doc(
             config,
             &area,
@@ -105,6 +152,7 @@ pub fn plan_docs_sync(
             before.as_deref(),
             with_diagrams,
             &reviewed,
+            sections.get(&area.slug).map(String::as_str),
         );
         if area.visibility == MemoryVisibility::Public
             && config.docs.deny_private_links
@@ -141,6 +189,7 @@ pub fn plan_docs_sync(
     }
 
     Ok(DocsSyncPlan {
+        fully_synced,
         write,
         selected_issue_keys,
         targets,
@@ -170,12 +219,64 @@ pub fn write_docs_sync_plan(
     config: &MemoryConfig,
     plan: &DocsSyncPlan,
 ) -> Result<Vec<PathBuf>, MemoryError> {
+    if !plan.write {
+        return Err(graph_error("cannot apply a dry-run docs plan"));
+    }
+    if plan.targets.is_empty() {
+        return Ok(vec![]);
+    }
+    if !plan.warnings.is_empty() {
+        return Err(graph_error(
+            "resolve public documentation warnings before writing",
+        ));
+    }
+    let mut updates = Vec::new();
+    // Only touch the frontmatter for locally generated files. OKF documents
+    // and registered sources are owned by their own editors.
+    if config.containment_root.is_none() && config.repository_sources.is_empty() {
+        for key in plan
+            .selected_issue_keys
+            .iter()
+            .filter(|key| plan.fully_synced.contains(*key))
+        {
+            let path = config.issue_capsule_path(key);
+            ensure_repo_contained(&config.repo_root, &path)?;
+            if path.is_symlink() {
+                return Err(graph_error("symlink capsule"));
+            }
+            if !path.try_exists().map_err(graph_error)? {
+                continue;
+            }
+            let before = read_to_string(&path)?;
+            if !before.contains(ISSUE_CAPSULE_BEGIN) {
+                continue;
+            }
+            let after = sync_frontmatter(&before, key, "synced")?;
+            if before != after {
+                updates.push((path, before, after));
+            }
+        }
+    }
     let mut written = Vec::new();
     for target in &plan.targets {
         ensure_repo_contained(&config.repo_root, &target.path)?;
-        write_file(&target.path, &target.after)?;
-        written.push(target.path.clone());
+        if replace_projection(&target.path, target.before.as_deref(), &target.after)? {
+            written.push(target.path.clone());
+        }
     }
-    mark_docs_synced(config, plan)?;
+    // A failed projection leaves the graph pending so a rerun can repair it.
+    for (path, before, after) in updates {
+        replace_projection(&path, Some(&before), &after)?;
+    }
+    if load_indexed_issues(config)?.iter().any(|i| {
+        plan.fully_synced.contains(&i.issue_key)
+            && plan.selected_issue_keys.contains(&i.issue_key)
+            && i.docs_sync_status != "synced"
+    }) {
+        mark_docs_synced(config, plan)?;
+    }
+    if config.markdown_indexes {
+        write_markdown_indexes(config)?;
+    }
     Ok(written)
 }

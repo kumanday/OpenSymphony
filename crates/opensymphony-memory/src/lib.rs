@@ -1122,6 +1122,8 @@ pub enum LintSeverity {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocsSyncPlan {
+    // A filtered area can leave another topic for the same issue pending.
+    fully_synced: BTreeSet<String>,
     pub write: bool,
     pub selected_issue_keys: Vec<String>,
     pub targets: Vec<DocsTargetPlan>,
@@ -1196,8 +1198,10 @@ include!("query.rs");
 include!("graph.rs");
 include!("code_graph.rs");
 include!("capture_graph.rs");
+include!("refresh.rs");
 include!("code_store.rs");
 include!("code_reads.rs");
+include!("public_topics.rs");
 include!("docs_sync.rs");
 include!("archive.rs");
 include!("capture_render.rs");
@@ -1211,6 +1215,7 @@ mod tests {
 
     use super::*;
     include!("graph_tests.rs");
+    include!("refresh_tests.rs");
 
     #[derive(Debug)]
     struct EchoCodeIntelProvider;
@@ -4258,6 +4263,7 @@ Reviews are triggered when you open a pull request for review.
             .expect("graph fixture")
             .write(|c| {
                 StoredCapture {
+                    recovered: Vec::new(),
                     issue,
                     prs: vec![],
                     blocked_by: vec![],
@@ -4306,6 +4312,7 @@ Reviews are triggered when you open a pull request for review.
             .expect("graph fixture")
             .write(|c| {
                 StoredCapture {
+                    recovered: Vec::new(),
                     issue,
                     prs: vec![],
                     blocked_by: vec![],
@@ -4366,6 +4373,7 @@ Reviews are triggered when you open a pull request for review.
             .expect("graph fixture")
             .write(|c| {
                 StoredCapture {
+                    recovered: Vec::new(),
                     issue,
                     prs: vec![],
                     blocked_by: vec![],
@@ -4403,6 +4411,7 @@ Reviews are triggered when you open a pull request for review.
             .expect("graph fixture")
             .write(|c| {
                 StoredCapture {
+                    recovered: Vec::new(),
                     issue,
                     prs: vec![],
                     blocked_by: vec![],
@@ -4459,6 +4468,7 @@ Reviews are triggered when you open a pull request for review.
             .expect("graph fixture")
             .write(|c| {
                 StoredCapture {
+                    recovered: Vec::new(),
                     issue,
                     prs: vec![],
                     blocked_by: vec![],
@@ -4516,6 +4526,7 @@ Reviews are triggered when you open a pull request for review.
             .expect("graph fixture")
             .write(|c| {
                 StoredCapture {
+                    recovered: Vec::new(),
                     issue,
                     prs: vec![],
                     blocked_by: vec![],

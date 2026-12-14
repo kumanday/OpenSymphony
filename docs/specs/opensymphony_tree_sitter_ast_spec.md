@@ -1207,7 +1207,7 @@ code_intel:
     trusted_grammars_only: true
     persist_by_default: false
     max_file_bytes: 2097152
-    max_files_per_request: 200
+    max_files_per_request: 2000
     max_matches_per_request: 2000
     max_capture_bytes: 4096
     languages:

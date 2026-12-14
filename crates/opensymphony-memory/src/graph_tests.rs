@@ -95,7 +95,7 @@ fn archived_capture(key: &str) -> StoredCapture {
     issue.capsule_path = format!("issues/{key}.md").into();
     issue.body = format!("# Maintenance {key}");
     issue.visibility = MemoryVisibility::Public;
-    StoredCapture{issue,prs:vec![PullRequestEvidence{number:27,url:Some("https://github.com/team/app/pull/27".into()),
+    StoredCapture{recovered:vec![],issue,prs:vec![PullRequestEvidence{number:27,url:Some("https://github.com/team/app/pull/27".into()),
         body:Some("Warning: Preserve parser diagnostics during fallback\nDecision: Keep revision membership immutable".into()),..Default::default()}],blocked_by:vec![]}
 }
 

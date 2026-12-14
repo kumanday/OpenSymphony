@@ -2,36 +2,21 @@
 type: topic-doc
 area: devex
 visibility: public
-last_memory_sync: 2026-05-16T07:06:20.461048+00:00
+last_memory_sync: 2026-12-14T17:32:08.712188+00:00
 ---
 
 # Devex
 
 <!-- BEGIN OPENSYMPHONY MANAGED MEMORY SYNC -->
 
-## Current model
+## Implementation notes
 
-- COE-284 contributed: PR #47: Add installable opensymphony run command (merge `51821f0`)
+The shared demo transport supplies repeatable task and activity data to the desktop workbench.
 
-## Important invariants
+**Verification.** Open `?fixtures` and follow a task from the graph to its Inspector.
 
-- Preserve the behavior described in the recent captured changes unless current code and tests show it has changed.
-- Use capsule source refs to inspect the original PR or Linear issue when context is ambiguous.
+**Failure mode.** A successful fixture run leaves real gateway authentication and transport behavior untested.
 
-## Operational flow
-
-- No generated diagram requested for this sync.
-
-## Known gotchas
-
-- No area-specific gotchas were inferred from the selected memory.
-
-## Recent changes
-
-- COE-284: Add orchestrator run command to CLI and make it installable
-
-## Source refs
-
-- COE-284
+[`packages/api-client/src/graph-viz-demo.ts`](../packages/api-client/src/graph-viz-demo.ts)
 
 <!-- END OPENSYMPHONY MANAGED MEMORY SYNC -->
