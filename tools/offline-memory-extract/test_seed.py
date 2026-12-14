@@ -156,6 +156,8 @@ if args[:2] == ["pr", "list"]:
     print(json.dumps([dict(number=2,title="APP-2 additional evidence"),dict(number=99,title="APP-29 other task")]))
 else:
     assert args[:2] == ["pr","view"] and args[2] in ("1","2","3")
+    fields = args[args.index("--json") + 1].split(",")
+    assert {"state", "mergeCommit"}.issubset(fields)
     n = int(args[2])
     body = "Warning: Keep the author and reviewer evidence separate"
     if n == 2:
@@ -173,7 +175,7 @@ else:
 - Evidence: github_pat_private
 """
     print(json.dumps(dict(number=n,url=f"https://github.com/team/app/pull/{n}",
-        body=body, mergeCommit=dict(oid="a"*40), title="PR summary")))
+        body=body, state="MERGED", mergeCommit=dict(oid="a"*40), title="PR summary")))
 ''')
             gh.chmod(0o700)
             (root/"offline").touch()
