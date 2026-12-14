@@ -304,46 +304,14 @@ end
 
 <!-- BEGIN OPENSYMPHONY MANAGED MEMORY SYNC -->
 
-## Current model
+## Implementation notes
 
-- COE-254 contributed: PR #6: COE-254: bootstrap tracker, workspace, and orchestration core
-- COE-263 contributed: PR #35: COE-263: Implement workspace manager and lifecycle hooks (merge `2693eea`)
-- COE-264 contributed: PR #33: COE-264: Linear read adapter and issue normalization (merge `45cca3c`)
-- COE-267 contributed: PR #83: Add memory init and mapped docs sync
-- COE-268 contributed: PR #43: Implement orchestrator scheduler retries and reconciliation (merge `2ad73ad`)
-- COE-270 contributed: PR #39: COE-270: add deterministic workspace context artifacts (merge `3a90eea`)
+A hierarchy decision depends on the current parent generation and the child relationships recorded for it.
 
-## Important invariants
+**Verification.** Compare parent and child generations after changing the task tree.
 
-- Preserve the behavior described in the recent captured changes unless current code and tests show it has changed.
-- Use capsule source refs to inspect the original PR or Linear issue when context is ambiguous.
+**Failure mode.** A late child completion can refer to an earlier version of the hierarchy.
 
-## Operational flow
-
-- No generated diagram requested for this sync.
-
-## Known gotchas
-
-- No area-specific gotchas were inferred from the selected memory.
-
-## Recent changes
-
-- COE-254: Tracker, Workspaces, and Orchestration
-- COE-263: Workspace manager and lifecycle hooks
-- COE-264: Linear read adapter and issue normalization
-- COE-267: Linear MCP write surface
-- COE-268: Orchestrator scheduler, retries, and reconciliation
-- COE-270: Repository harness and generated context artifacts
-- COE-277: Implement hierarchy-aware task selection
-
-## Source refs
-
-- COE-254
-- COE-263
-- COE-264
-- COE-267
-- COE-268
-- COE-270
-- COE-277
+[`crates/opensymphony-orchestrator/src/hierarchy.rs`](../crates/opensymphony-orchestrator/src/hierarchy.rs)
 
 <!-- END OPENSYMPHONY MANAGED MEMORY SYNC -->

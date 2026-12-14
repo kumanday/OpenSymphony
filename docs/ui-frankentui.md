@@ -317,62 +317,14 @@ Keep the MVP read-only and reliable first.
 
 <!-- BEGIN OPENSYMPHONY MANAGED MEMORY SYNC -->
 
-## Current model
+## Implementation notes
 
-- COE-255 contributed: PR #4: COE-255: add control plane and FrankenTUI slice
-- COE-269 contributed: PR #23: COE-269 + COE-271: add control plane and FrankenTUI slice (merge `53773f9`)
-- COE-271 contributed: PR #23: COE-269 + COE-271: add control plane and FrankenTUI slice (merge `53773f9`)
-- COE-287 contributed: PR #48: Add opensymphony debug command for issue conversations (merge `021f5ad`)
-- COE-321 contributed: PR #59: Show more issues in the TUI issue list (merge `d9bd68c`)
-- COE-395 contributed: PR #88: COE-395: Expand planning artifact schema and session service (merge `c1d8be9`)
+The terminal layout must keep the selected run legible across changes in terminal size.
 
-## Important invariants
+**Verification.** Resize the terminal while viewing events, then navigate back to the selected issue.
 
-- Preserve the behavior described in the recent captured changes unless current code and tests show it has changed.
-- Use capsule source refs to inspect the original PR or Linear issue when context is ambiguous.
+**Failure mode.** A narrow viewport can hide the status or clip the current selection.
 
-## Operational flow
-
-- No generated diagram requested for this sync.
-
-## Known gotchas
-
-- No area-specific gotchas were inferred from the selected memory.
-
-## Recent changes
-
-- COE-255: Observability and FrankenTUI
-- COE-269: Control-plane API and snapshot store
-- COE-271: FrankenTUI operator client
-- COE-287: Add opensymphony debug command for conversational session debugging
-- COE-321: Add more lines to TUI issue list for better visibility
-- COE-395: Planning Artifact Schema And Session Service
-- COE-406: Repository, Linear, And Research Analysis
-- COE-413: Implementation Plan Generator Stage
-- COE-415: Milestone, Issue, And Sub-Issue Compiler
-- COE-416: Dependency Graph And Plan Checks
-- COE-417: Planning Workspace UI
-- COE-494: Project Metadata For Operator Issue Snapshots
-- COE-495: FrankenTUI Project Headers And Dependency Gutter
-- COE-496: Desktop Project Grouping And Collapse
-- COE-497: Project Grouping Integration Hardening
-
-## Source refs
-
-- COE-255
-- COE-269
-- COE-271
-- COE-287
-- COE-321
-- COE-395
-- COE-406
-- COE-413
-- COE-415
-- COE-416
-- COE-417
-- COE-494
-- COE-495
-- COE-496
-- COE-497
+[`crates/opensymphony-tui/src/lib.rs`](../crates/opensymphony-tui/src/lib.rs) · [PR #154](https://github.com/kumanday/OpenSymphony/pull/154) · [PR #153](https://github.com/kumanday/OpenSymphony/pull/153) · [PR #150](https://github.com/kumanday/OpenSymphony/pull/150)
 
 <!-- END OPENSYMPHONY MANAGED MEMORY SYNC -->

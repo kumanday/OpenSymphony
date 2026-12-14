@@ -284,72 +284,14 @@ use the repo-local Linear GraphQL helper assets with `LINEAR_API_KEY` instead.
 
 <!-- BEGIN OPENSYMPHONY MANAGED MEMORY SYNC -->
 
-## Current model
+## Implementation notes
 
-- COE-254 contributed: PR #6: COE-254: bootstrap tracker, workspace, and orchestration core
-- COE-263 contributed: PR #35: COE-263: Implement workspace manager and lifecycle hooks (merge `2693eea`)
-- COE-264 contributed: PR #33: COE-264: Linear read adapter and issue normalization (merge `45cca3c`)
-- COE-267 contributed: PR #83: Add memory init and mapped docs sync
-- COE-268 contributed: PR #43: Implement orchestrator scheduler retries and reconciliation (merge `2ad73ad`)
-- COE-270 contributed: PR #39: COE-270: add deterministic workspace context artifacts (merge `3a90eea`)
+The orchestrator polls Linear directly. Workspace tools handle authorized tracker changes.
 
-## Important invariants
+**Verification.** After a tracker edit, verify that a later poll observes the new state.
 
-- Preserve the behavior described in the recent captured changes unless current code and tests show it has changed.
-- Use capsule source refs to inspect the original PR or Linear issue when context is ambiguous.
+**Failure mode.** A successful agent request can precede the next scheduler reconciliation.
 
-## Operational flow
-
-- No generated diagram requested for this sync.
-
-## Known gotchas
-
-- No area-specific gotchas were inferred from the selected memory.
-
-## Recent changes
-
-- COE-254: Tracker, Workspaces, and Orchestration
-- COE-263: Workspace manager and lifecycle hooks
-- COE-264: Linear read adapter and issue normalization
-- COE-267: Linear MCP write surface
-- COE-268: Orchestrator scheduler, retries, and reconciliation
-- COE-270: Repository harness and generated context artifacts
-- COE-277: Implement hierarchy-aware task selection
-- COE-401: Web App Entry And Deployment Modes
-- COE-407: Browser Transport And Remote Stream Protocols
-- COE-419: Hosted Auth Placeholders And Web Parity
-- COE-473: Desktop task graph dependency and run detail parity
-- COE-486: Harness Interrupt Contract And Run Diagnostics
-- COE-487: Desktop Run Detail TUI Parity
-- COE-488: Lazy Desktop Launcher Command
-- COE-489: OpenHands Agent-Server Interrupt Adapter
-- COE-490: Codex App-Server Turn Interrupt Adapter
-- COE-491: Desktop Run Detail Action Wiring And Cleanup
-- COE-492: Merging Supersedes Human Review Polling
-- COE-493: Desktop Operations Integration Hardening
-- COE-504: Linear Polling And Rate-Limit Recovery
-
-## Source refs
-
-- COE-254
-- COE-263
-- COE-264
-- COE-267
-- COE-268
-- COE-270
-- COE-277
-- COE-401
-- COE-407
-- COE-419
-- COE-473
-- COE-486
-- COE-487
-- COE-488
-- COE-489
-- COE-490
-- COE-491
-- COE-492
-- COE-493
-- COE-504
+[`crates/opensymphony-linear/src/client.rs`](../crates/opensymphony-linear/src/client.rs) · [PR #158](https://github.com/kumanday/OpenSymphony/pull/158) · [PR #126](https://github.com/kumanday/OpenSymphony/pull/126) · [PR #83](https://github.com/kumanday/OpenSymphony/pull/83)
 
 <!-- END OPENSYMPHONY MANAGED MEMORY SYNC -->

@@ -1091,78 +1091,14 @@ automatic prompt replay or workspace removal.
 
 <!-- BEGIN OPENSYMPHONY MANAGED MEMORY SYNC -->
 
-## Current model
+## Implementation notes
 
-- COE-253 contributed: PR #19: COE-253: OpenHands Runtime Adapter (merge `911b0b4`)
-- COE-254 contributed: PR #6: COE-254: bootstrap tracker, workspace, and orchestration core
-- COE-261 contributed: PR #83: Add memory init and mapped docs sync
-- COE-262 contributed: PR #34: COE-262: Harden OpenHands REST client contract (merge `0e2be26`)
-- COE-263 contributed: PR #35: COE-263: Implement workspace manager and lifecycle hooks (merge `2693eea`)
-- COE-264 contributed: PR #33: COE-264: Linear read adapter and issue normalization (merge `45cca3c`)
+Workspace hooks run at defined lifecycle boundaries. The worker receives the prepared directory as its working directory.
 
-## Important invariants
+**Verification.** Compare the hook order on initial creation and reuse. Confirm the working directory seen by the worker.
 
-- Preserve the behavior described in the recent captured changes unless current code and tests show it has changed.
-- Use capsule source refs to inspect the original PR or Linear issue when context is ambiguous.
+**Failure mode.** A failing pre-run hook can leave a directory on disk without a successful dispatch.
 
-## Operational flow
-
-- No generated diagram requested for this sync.
-
-## Known gotchas
-
-- No area-specific gotchas were inferred from the selected memory.
-
-## Recent changes
-
-- COE-253: OpenHands Runtime Adapter
-- COE-254: Tracker, Workspaces, and Orchestration
-- COE-261: Local agent-server supervisor
-- COE-262: REST client and conversation contract
-- COE-263: Workspace manager and lifecycle hooks
-- COE-264: Linear read adapter and issue normalization
-- COE-265: WebSocket event stream, reconciliation, and recovery
-- COE-266: Issue session runner
-- COE-267: Linear MCP write surface
-- COE-268: Orchestrator scheduler, retries, and reconciliation
-- COE-270: Repository harness and generated context artifacts
-- COE-277: Implement hierarchy-aware task selection
-- COE-287: Add opensymphony debug command for conversational session debugging
-- COE-401: Web App Entry And Deployment Modes
-- COE-407: Browser Transport And Remote Stream Protocols
-- COE-419: Hosted Auth Placeholders And Web Parity
-- COE-473: Desktop task graph dependency and run detail parity
-- COE-609: ACP Session Ownership And Durable Recovery
-- COE-610: ACP Client Callbacks And Session Configuration
-- COE-611: ACP Execution Routing And Worker Integration
-- COE-612: ACP Operator Requests And Response Routing
-- COE-613: ACP Extensions And Harness Operations
-- COE-615: ACP Runtime Conformance And Live Qualification
-
-## Source refs
-
-- COE-253
-- COE-254
-- COE-261
-- COE-262
-- COE-263
-- COE-264
-- COE-265
-- COE-266
-- COE-267
-- COE-268
-- COE-270
-- COE-277
-- COE-287
-- COE-401
-- COE-407
-- COE-419
-- COE-473
-- COE-609
-- COE-610
-- COE-611
-- COE-612
-- COE-613
-- COE-615
+[`crates/opensymphony-workspace/src/manager.rs`](../crates/opensymphony-workspace/src/manager.rs) · [PR #243](https://github.com/kumanday/OpenSymphony/pull/243) · [PR #48](https://github.com/kumanday/OpenSymphony/pull/48) · [PR #40](https://github.com/kumanday/OpenSymphony/pull/40)
 
 <!-- END OPENSYMPHONY MANAGED MEMORY SYNC -->
