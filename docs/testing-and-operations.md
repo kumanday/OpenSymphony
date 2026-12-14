@@ -50,6 +50,14 @@ Required contract suites:
 - event-search pagination and reconciliation
 - terminal state derivation from `ConversationStateUpdateEvent`
 
+### Offline memory maintenance
+
+Run `cargo test --locked --lib opensymphony_memory::tests::refresh_` for
+archive ownership, replay, file limits, Markdown conflict detection, public
+citations and sync receipts. On a disposable catalog, run the
+[refresh sequence](graph-upgrade.md#refresh-an-existing-graph-and-its-markdown)
+twice. Compare the second run’s revisions, file contents and pending counts.
+
 ## 2.3 Integration tests with fakes
 
 Run these in CI.

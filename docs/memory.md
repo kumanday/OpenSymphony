@@ -435,6 +435,14 @@ prs:
 
 All fields except `issues[].identifier` and `prs[].number` are optional.
 
+## Maintaining existing captures
+
+Use the [offline refresh guide](graph-upgrade.md#refresh-an-existing-graph-and-its-markdown)
+to regenerate Markdown from the graph, recapture repository evidence and
+refresh the Code Graph. A full topic sync reads the active captures for each
+stable area. The [public topic file](memory-topics.yaml) supplies reviewed
+guidance for this repository. Keep manual text outside managed blocks.
+
 ## Query and Docs Sync
 
 Useful read commands:

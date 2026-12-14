@@ -21,10 +21,14 @@ code_intel:
   ast:
     enabled: true
     max_file_bytes: 2097152
-    max_files_per_request: 200
+    max_files_per_request: 2000
     max_matches_per_request: 2000
     max_capture_bytes: 4096
 ```
+
+The default request budget is 2,000 files. Explicit project settings remain
+in effect. For a committed baseline, use [offline indexing](graph-upgrade.md#refresh-the-code-graph)
+and inspect the returned revision and skipped paths.
 
 The AST provider only loads built-in pinned grammar crates. Target repositories
 cannot supply native grammar binaries.

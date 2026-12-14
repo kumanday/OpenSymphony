@@ -189,6 +189,39 @@ enum MemoryCommand {
     Init(InitArgs),
     #[command(about = "Capture completed issue evidence into issue memory")]
     Capture(CaptureArgs),
+    #[command(
+        about = "Rebuild managed issue Markdown from the local graph, including archived issues"
+    )]
+    RegenerateCapsules(CapsuleSelection),
+    #[command(
+        about = "Refresh historical PR evidence while preserving the capture owner and archive flag"
+    )]
+    Recapture {
+        #[command(flatten)]
+        selection: CapsuleSelection,
+        #[arg(long, help = "Graph repository ID, defaults to the GitHub origin")]
+        repository: Option<String>,
+        #[arg(long)]
+        include_archived: bool,
+        #[arg(long, help = "Read GitHub evidence in addition to local Git")]
+        github: bool,
+        #[arg(
+            long,
+            help = "Discover PR attachments through the configured Linear client"
+        )]
+        linear: bool,
+    },
+    #[command(about = "Index a committed target branch into the local Code Graph")]
+    IndexCode {
+        #[arg(long)]
+        repository: String,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long, value_parser=clap::value_parser!(u32).range(1..=10000), help="File budget for this offline snapshot only")]
+        max_files: Option<u32>,
+        #[arg(long)]
+        dry_run: bool,
+    },
     #[command(about = "Import deterministic YAML issue evidence into issue memory")]
     Import(ImportArgs),
     #[command(name = "sync-docs", about = "Sync issue memory into topic docs")]
@@ -217,6 +250,24 @@ enum MemoryCommand {
     ExportOkf(ExportOkfArgs),
     #[command(name = "import-okf", about = "Import an OKF memory bundle")]
     ImportOkf(ImportOkfArgs),
+}
+
+#[derive(Debug, Args)]
+struct CapsuleSelection {
+    #[arg(long, conflicts_with = "issue", required_unless_present = "issue")]
+    all: bool,
+    #[arg(long, value_delimiter = ',', required_unless_present = "all")]
+    issue: Vec<String>,
+    #[arg(
+        long,
+        requires = "all",
+        help = "Resume after this issue key in lexical order"
+    )]
+    after: Option<String>,
+    #[arg(long,requires="all",value_parser=clap::value_parser!(u32).range(1..=1000))]
+    batch: Option<u32>,
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1696,6 +1747,119 @@ async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
             selected_central_config.as_deref(),
             args,
         ),
+        MemoryCommand::RegenerateCapsules(_)
+        | MemoryCommand::Recapture { .. }
+        | MemoryCommand::IndexCode { .. } => {
+            if env::var_os("OPENSYMPHONY_MEMORY_ENDPOINT").is_some()
+                || selected_central_config.is_some()
+            {
+                return Err(MemoryError::InvalidInput(
+                    "maintenance requires the owning offline checkout".into(),
+                ));
+            }
+            let mut config = load_memory_config(&repo_root, config_path.as_deref())?;
+            let (selection, repo, archived, github, linear) = match command {
+                MemoryCommand::RegenerateCapsules(selection) => {
+                    (selection, None, true, false, false)
+                }
+                MemoryCommand::Recapture {
+                    selection,
+                    repository,
+                    include_archived,
+                    github,
+                    linear,
+                } => (
+                    selection,
+                    Some(match repository {
+                        Some(id) => id,
+                        None => crate::opensymphony_memory::refresh_repository(&config)?,
+                    }),
+                    include_archived,
+                    github,
+                    linear,
+                ),
+                MemoryCommand::IndexCode {
+                    repository,
+                    branch,
+                    max_files,
+                    dry_run,
+                } => {
+                    if let Some(limit) = max_files {
+                        config.code_intel.ast.max_files_per_request = limit as usize;
+                    }
+                    use crate::opensymphony_memory::{
+                        code_index_target, code_repository_has_commit,
+                        index_code_repository_at_current_target,
+                    };
+                    let err = |e: crate::opensymphony_memory::CodeGraphProjectionError| {
+                        MemoryError::InvalidInput(e.to_string())
+                    };
+                    crate::opensymphony_memory::check_refresh_remote(&config, &repository)?;
+                    if branch.is_some() {
+                        config.code_index_target_branch = branch;
+                    }
+                    let _lock = (!dry_run)
+                        .then(|| acquire_memory_writer_lock(&config))
+                        .transpose()?;
+                    let target = code_index_target(&config).map_err(err)?.ok_or_else(|| {
+                        MemoryError::InvalidInput("target branch unavailable".into())
+                    })?;
+                    if dry_run {
+                        println!(
+                            "{}",
+                            json!({"repository":repository,"branch":target.0,"revision":target.1,"max_files":config.code_intel.ast.max_files_per_request})
+                        );
+                        return Ok(());
+                    }
+                    let report = index_code_repository_at_current_target(
+                        &config,
+                        &repository,
+                        Some(target.clone()),
+                    )
+                    .map_err(err)?;
+                    if report.status != crate::opensymphony_gateway_schema::code_graph::CodeIndexStatus::Completed
+                        || report.head_revision.as_deref() != Some(&target.1)
+                        || !code_repository_has_commit(&config, &repository, &target.1)?
+                    {
+                        return Err(MemoryError::InvalidInput(format!(
+                            "index not promoted: {:?}",
+                            report.diagnostics
+                        )));
+                    }
+                    println!("{}", serde_json::to_string(&report)?);
+                    return Ok(());
+                }
+                _ => unreachable!(),
+            };
+            let _lock = (!selection.dry_run)
+                .then(|| acquire_memory_writer_lock(&config))
+                .transpose()?;
+            let tracker = if linear {
+                Some(ArchiveTracker(Some(
+                    linear_client_from_workflow_with_config(&repo_root, None, None)?,
+                )))
+            } else {
+                None
+            };
+            let request = crate::opensymphony_memory::RefreshRequest {
+                repository: repo.as_deref(),
+                issues: &selection.issue,
+                include_archived: archived,
+                after: selection.after.as_deref(),
+                limit: selection.batch.map(|n| n as usize),
+                write: !selection.dry_run,
+                recapture: repo.is_some(),
+                github,
+                tracker: tracker
+                    .as_ref()
+                    .map(|v| v as &dyn crate::opensymphony_memory::SeedTracker),
+            };
+            println!(
+                "{}",
+                crate::opensymphony_memory::refresh_capsules(&config, request).await?
+            );
+            Ok(())
+        }
         MemoryCommand::Capture(args) => {
             let config = load_memory_config(&repo_root, config_path.as_deref())?;
             let _coordination_lock = (!args.dry_run)
@@ -1787,6 +1951,9 @@ fn memory_command_writes(command: &MemoryCommand) -> bool {
     matches!(
         command,
         MemoryCommand::Capture(_)
+            | MemoryCommand::IndexCode { .. }
+            | MemoryCommand::RegenerateCapsules(_)
+            | MemoryCommand::Recapture { .. }
             | MemoryCommand::Seed { .. }
             | MemoryCommand::Review { .. }
             | MemoryCommand::Migrate { .. }

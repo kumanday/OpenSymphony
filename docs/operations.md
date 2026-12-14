@@ -458,6 +458,10 @@ python3 .agents/skills/linear/scripts/linear_graphql.py \
 
 ## 6. Project memory
 
+For a migrated checkout, follow the [offline refresh sequence](graph-upgrade.md#refresh-an-existing-graph-and-its-markdown).
+Check the graph checkpoint, preview capsule changes, and inspect public
+documentation before committing. Keep the evidence files and backups private.
+
 Project memory stores policy and learned structure in
 `.opensymphony/memory/memory.yaml` and private runtime artifacts under
 `.opensymphony/memory/`. `opensymphony run` captures terminal issue transitions

@@ -329,6 +329,16 @@ without migration side effects. Repository-local policy, public docs, OKF, and
 legacy stores remain provenance-bearing sources rather than becoming a second
 authoritative write target.
 
+### 3.9 Offline memory maintenance
+
+The owning checkout holds the writer lock during local maintenance. A
+recapture adds a revision under the original source and carries forward the
+archive flag and dependency links. Historical observations stay available
+for time-based reads. A capsule combines the saved narrative with a
+replaceable evidence section. Public topic documentation takes its prose
+from reviewed files in the documentation tree and uses graph citations to
+link relevant changes. See the [refresh sequence](graph-upgrade.md#refresh-an-existing-graph-and-its-markdown).
+
 ## 4. Component model
 
 ### Internal subsystem modules

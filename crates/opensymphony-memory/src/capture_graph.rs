@@ -1,5 +1,7 @@
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredCapture {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recovered: Vec<SourceExcerpt>,
     issue: IndexedIssue,
     prs: Vec<PullRequestEvidence>,
     blocked_by: Vec<String>,
@@ -114,6 +116,16 @@ impl StoredCapture {
                     ],
                 )?;
             }
+        }
+        for evidence in &self.recovered {
+            let data = serde_json::to_string(evidence)?;
+            let pid = keyed_id(&[&id, &data]);
+            run_query(c,"MATCH (v:Capture {id:$id}) MERGE (p:Evidence {id:$pid})
+                ON CREATE SET p.locator=$url,p.revision=$sha,p.repository=$repo,p.payload=$data
+                MERGE (v)-[:HAS_EXCERPT]->(p)", vec![
+                ("id",param(&id)), ("pid",param(pid)), ("repo",param(repo)),
+                ("url",param(&evidence.locator)), ("sha",param(&evidence.revision)), ("data",param(data))
+            ])?;
         }
         for blocker in &self.blocked_by {
             run_query(
@@ -303,7 +315,10 @@ fn preflight_capture_plan(config: &MemoryConfig, plan: &CapturePlan) -> Result<(
 }
 fn mark_docs_synced(config: &MemoryConfig, plan: &DocsSyncPlan) -> Result<(), MemoryError> {
     update_captures(config, |capture| {
-        if !plan.selected_issue_keys.contains(&capture.issue.issue_key) {
+        if capture.issue.docs_sync_status == "synced"
+            || !plan.fully_synced.contains(&capture.issue.issue_key)
+            || !plan.selected_issue_keys.contains(&capture.issue.issue_key)
+        {
             return false;
         }
         capture.issue.docs_sync_status = "synced".into();

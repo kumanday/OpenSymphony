@@ -94,7 +94,7 @@ struct Lesson {
     next_check: String,
     quote: String,
 }
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 struct SourceExcerpt {
     #[serde(default)]
     context: ReviewContext,
@@ -105,7 +105,7 @@ struct SourceExcerpt {
 }
 /// Review text, check results and changed files are displayed separately.
 /// They cannot serve as the quoted author's rationale for a proposal.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ReviewContext {
     reviews: Vec<String>,
     checks: Vec<String>,
@@ -1301,11 +1301,24 @@ pub async fn seed_controlled(
             save_job(&db, &job)?;
             continue;
         };
-        let (excerpts, gaps) = tokio::select! {
+        let (mut excerpts, gaps) = tokio::select! {
             biased;
             signal=interrupt(&mut control)=>return stop_seed(&db,&mut job,signal),
             result=recover_evidence(config,&job.repository,&item,job.github,req.tracker)=>result?,
         };
+        // Use verified observations from an offline recapture without
+        // requiring another request to a provider. A live lookup takes priority.
+        if !job.github && req.tracker.is_none() {
+            for saved in &item.recovered {
+                if let Some(current) = excerpts.iter_mut().find(|e| e.locator == saved.locator) {
+                    if current.revision == saved.revision && saved.origin.starts_with("github") {
+                        current.clone_from(saved);
+                    }
+                } else {
+                    excerpts.push(saved.clone());
+                }
+            }
+        }
         let key = &item.issue.issue_key;
         for excerpt in excerpts {
             if let Some(signal) = control
@@ -1448,6 +1461,9 @@ pub fn graph_history(
         let at=string_col(&row[1])?.parse::<DateTime<Utc>>().map_err(|_| graph_error("invalid observation timestamp"))?;
         if at > as_of {continue}
         add(string_col(&row[1])?,"capture",seed_json!({"capture":id,"concept":capture.issue.concept_id,"completed":capture.issue.completion_time,"title":capture.issue.title,"repository":string_col(&row[3])?}))?;
+        for e in &capture.recovered {
+            add(string_col(&row[1])?, "recapture", seed_json!({"capture":id,"source":e.locator,"revision":e.revision,"origin":e.origin}))?;
+        }
         for pr in &capture.prs {
             add(string_col(&row[1])?,"pull_request",seed_json!({"number":pr.number,"repository":string_col(&row[3])?,"sha":pr.merge_sha,"merged":pr.merged_at}))?;
         }

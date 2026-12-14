@@ -924,6 +924,7 @@ fn refresh_memory_index_from_okf_inner(
             body: row.body,
         };
         records.push(StoredCapture {
+            recovered: Vec::new(),
             issue,
             prs: row.prs,
             blocked_by,
@@ -1142,6 +1143,7 @@ fn index_capture_plan(config: &MemoryConfig, plan: &CapturePlan) -> Result<(), M
             body,
         };
         batch.push(StoredCapture {
+            recovered: Vec::new(),
             issue,
             prs: issue_plan.prs.clone(),
             blocked_by,
@@ -1648,6 +1650,7 @@ fn render_topic_doc(
     before: Option<&str>,
     with_diagrams: bool,
     reviewed: &BTreeMap<String, Vec<String>>,
+    public_section: Option<&str>,
 ) -> String {
     let frontmatter = format!(
         "---\ntype: topic-doc\narea: {}\nvisibility: {}\nlast_memory_sync: {}\n---\n\n",
@@ -1658,40 +1661,64 @@ fn render_topic_doc(
     let mut managed = String::new();
     managed.push_str(TOPIC_DOC_BEGIN);
     managed.push_str("\n\n");
-    if !reviewed.is_empty() {
-        managed.push_str("## Reviewed guidance\n\n");
-        for (key, lines) in reviewed {
-            for line in lines {
-                managed.push_str(&format!("{line} ({key})\n"));
+    if let Some(section) = public_section {
+        managed.push_str(section);
+    } else if area.visibility == MemoryVisibility::Public && issues.len() > 1 &&
+        issues.iter().all(|i| i.visibility == MemoryVisibility::Private) {
+        let mut numbers=BTreeSet::new();
+        for issue in issues {
+            if let Some(line)=first_section_line(&issue.body, "## Outcome")
+                && let Some(n)=line.strip_prefix("PR #").and_then(|n|n.parse::<u64>().ok()) {
+                numbers.insert(n);
             }
+        }
+        managed.push_str("## Implementation history\n\n");
+        let register = issues.iter().map(|i|i.issue_key.as_str()).collect::<Vec<_>>().join(", ");
+        managed.push_str(&format!("Private work item references include {register}."));
+        if !numbers.is_empty() {
+            let refs=numbers.iter().rev().take(6).map(|n|format!("PR #{n}")).collect::<Vec<_>>().join(", ");
+            managed.push_str(&format!(" Related changes include {refs}."));
+        }
+        managed.push_str("\n\n");
+    } else {
+        if !reviewed.is_empty() {
+            managed.push_str("## Reviewed guidance\n\n");
+            for (key, lines) in reviewed {
+                for line in lines {
+                    managed.push_str(&format!("{line} ({key})\n"));
+                }
+            }
+            managed.push('\n');
+        }
+        managed.push_str("## Current model\n\n");
+        managed.push_str(&current_model_from_issues(issues));
+        managed.push_str("\n\n## Important invariants\n\n");
+        managed.push_str(&invariants_from_issues(issues));
+        managed.push_str("\n\n## Operational flow\n\n");
+        if with_diagrams {
+            managed.push_str(&format!(
+                "```mermaid\nflowchart TD\n  memory[\"Captured issue memory\"] --> area[\"{}\"]\n  area --> docs[\"{}\"]\n```\n",
+                area.title,
+                display_path(&config.repo_root, &area.docs_target)
+            ));
+        } else {
+            managed.push_str("- No generated diagram requested for this sync.\n");
+        }
+        managed.push_str("\n## Known gotchas\n\n");
+        managed.push_str(&gotchas_from_issues(issues));
+        managed.push_str("\n\n## Recent changes\n\n");
+        for issue in issues {
+            managed.push_str(&format!("- {}: {}\n", issue.issue_key, issue.title));
+        }
+        managed.push_str("\n## Source refs\n\n");
+        for issue in issues {
+            managed.push_str(&format!("- {}\n", issue.issue_key));
         }
         managed.push('\n');
     }
-    managed.push_str("## Current model\n\n");
-    managed.push_str(&current_model_from_issues(issues));
-    managed.push_str("\n\n## Important invariants\n\n");
-    managed.push_str(&invariants_from_issues(issues));
-    managed.push_str("\n\n## Operational flow\n\n");
-    if with_diagrams {
-        managed.push_str(&format!(
-            "```mermaid\nflowchart TD\n  memory[\"Captured issue memory\"] --> area[\"{}\"]\n  area --> docs[\"{}\"]\n```\n",
-            area.title,
-            display_path(&config.repo_root, &area.docs_target)
-        ));
-    } else {
-        managed.push_str("- No generated diagram requested for this sync.\n");
+    if with_diagrams && !managed.contains("```mermaid") {
+        managed.push_str(&format!("```mermaid\nflowchart LR\n  issue[Captured work] -->|{} records| topic[Topic documentation]\n```\n\n",issues.len()));
     }
-    managed.push_str("\n## Known gotchas\n\n");
-    managed.push_str(&gotchas_from_issues(issues));
-    managed.push_str("\n\n## Recent changes\n\n");
-    for issue in issues {
-        managed.push_str(&format!("- {}: {}\n", issue.issue_key, issue.title));
-    }
-    managed.push_str("\n## Source refs\n\n");
-    for issue in issues {
-        managed.push_str(&format!("- {}\n", issue.issue_key));
-    }
-    managed.push('\n');
     managed.push_str(TOPIC_DOC_END);
     managed.push('\n');
 
@@ -1700,7 +1727,15 @@ fn render_topic_doc(
         Some(existing)
             if existing.contains(TOPIC_DOC_BEGIN) && existing.contains(TOPIC_DOC_END) =>
         {
-            replace_managed_block(existing, TOPIC_DOC_BEGIN, TOPIC_DOC_END, &managed)
+            let updated = replace_managed_block(existing, TOPIC_DOC_BEGIN, TOPIC_DOC_END, &managed);
+            if updated != existing
+                && let Some((header, _)) = updated.strip_prefix("---\n").and_then(|v|v.split_once("\n---\n"))
+                && header.lines().any(|line|line=="type: topic-doc")
+                && let Some(old) = header.lines().find(|line|line.starts_with("last_memory_sync: "))
+            {
+                return updated.replacen(old,&format!("last_memory_sync: {}",Utc::now().to_rfc3339()),1);
+            }
+            updated
         }
         Some(existing) => {
             let mut output = existing.trim_end().to_string();
