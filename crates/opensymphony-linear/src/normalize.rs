@@ -99,17 +99,26 @@ fn normalize_branch_name(branch_name: Option<String>) -> Option<String> {
 }
 
 fn normalize_pr_urls(attachments: Vec<super::graphql::LinearAttachmentNode>) -> Vec<String> {
+    attachment_urls(attachments, &["github", "api"])
+}
+
+pub(super) fn historical_pr_urls(
+    attachments: Vec<super::graphql::LinearAttachmentNode>,
+) -> Vec<String> {
+    attachment_urls(attachments, &["github", "api", "oauthClient"])
+}
+
+fn attachment_urls(
+    attachments: Vec<super::graphql::LinearAttachmentNode>,
+    sources: &[&str],
+) -> Vec<String> {
     attachments
         .into_iter()
         .filter(|attachment| {
             attachment
                 .source_type
                 .as_deref()
-                .map(|source_type| {
-                    source_type.eq_ignore_ascii_case("github")
-                        || source_type.eq_ignore_ascii_case("api")
-                })
-                .unwrap_or(false)
+                .is_some_and(|kind| sources.iter().any(|s| kind.eq_ignore_ascii_case(s)))
         })
         .map(|attachment| attachment.url)
         .filter(|url| is_canonical_github_pr_url(url))
@@ -312,6 +321,11 @@ mod tests {
                 title: None,
                 url: "https://github.com/kumanday/OpenSymphony/pull/233".to_owned(),
                 source_type: Some("api".to_owned()),
+            },
+            LinearAttachmentNode {
+                title: None,
+                url: "https://github.com/kumanday/OpenSymphony/pull/235".to_owned(),
+                source_type: Some("oauthClient".to_owned()),
             },
             LinearAttachmentNode {
                 title: None,

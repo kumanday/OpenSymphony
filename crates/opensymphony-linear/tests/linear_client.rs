@@ -154,6 +154,50 @@ async fn candidate_issues_normalize_fixture_payloads() {
 }
 
 #[tokio::test]
+async fn historical_pr_lookup_checks_scope_and_reads_archived_oauth_links() {
+    let response = r#"{"data":{"issue":{
+        "identifier":"APP-42","project":{"id":"p1","slugId":"team","name":"Project"},
+        "attachments":{"pageInfo":{"hasNextPage":false},"nodes":[
+            {"sourceType":"oauthClient","url":"https://github.com/team/project/pull/28"},
+            {"sourceType":"github","url":"https://github.com/team/project/pull/29"},
+            {"sourceType":"api","url":"https://github.com/team/project/pull/30"},
+            {"sourceType":"oauthClient","url":"https://github.com/team/project/issues/31"},
+            {"sourceType":"other","url":"https://github.com/team/project/pull/32"}
+        ]}
+    }}}"#;
+    let mut responses: Vec<_> = (0..4).map(|_| QueuedResponse::json(response)).collect();
+    responses.push(QueuedResponse::json(response.replace("false", "true")));
+    let server = MockGraphqlServer::start(responses).await;
+    let client = LinearClient::new(test_config(server.base_url())).expect("valid test config");
+    for project in ["p1", "team"] {
+        let links = client
+            .historical_pr_urls("APP-42", &[project.to_owned()].into())
+            .await
+            .expect("historical lookup");
+        assert_eq!(
+            links,
+            [
+                "https://github.com/team/project/pull/28",
+                "https://github.com/team/project/pull/29",
+                "https://github.com/team/project/pull/30",
+            ]
+        );
+    }
+    for (key, project) in [("APP-43", "p1"), ("APP-42", "other"), ("APP-42", "team")] {
+        assert!(
+            client
+                .historical_pr_urls(key, &[project.to_owned()].into())
+                .await
+                .is_err()
+        );
+    }
+    let requests = server.recorded_requests().await;
+    let query = requests[0].body["query"].as_str().expect("query");
+    assert!(query.contains("attachments(first: 32, includeArchived: true"));
+    assert_eq!(requests[0].body["variables"]["identifier"], "APP-42");
+}
+
+#[tokio::test]
 async fn issue_lookup_bounds_attachments_but_paginates_nested_children() {
     let server = MockGraphqlServer::start(vec![
         QueuedResponse::json(

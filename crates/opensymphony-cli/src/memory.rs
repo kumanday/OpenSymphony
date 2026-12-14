@@ -207,9 +207,16 @@ enum MemoryCommand {
         github: bool,
         #[arg(
             long,
-            help = "Discover PR attachments through the configured Linear client"
+            help = "Read active and archived Linear PR attachments for selected issues"
         )]
         linear: bool,
+        #[arg(
+            long = "record-review",
+            requires = "issue",
+            value_name = "TOKEN",
+            help = "Record one exact review_candidates token from a preview (repeatable). Requires a Historical evidence review section after the managed capsule."
+        )]
+        record_reviews: Vec<String>,
     },
     #[command(about = "Index a committed target branch into the local Code Graph")]
     IndexCode {
@@ -1758,9 +1765,9 @@ async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
                 ));
             }
             let mut config = load_memory_config(&repo_root, config_path.as_deref())?;
-            let (selection, repo, archived, github, linear) = match command {
+            let (selection, repo, archived, github, linear, record_reviews) = match command {
                 MemoryCommand::RegenerateCapsules(selection) => {
-                    (selection, None, true, false, false)
+                    (selection, None, true, false, false, Vec::new())
                 }
                 MemoryCommand::Recapture {
                     selection,
@@ -1768,6 +1775,7 @@ async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
                     include_archived,
                     github,
                     linear,
+                    record_reviews,
                 } => (
                     selection,
                     Some(match repository {
@@ -1777,6 +1785,7 @@ async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
                     include_archived,
                     github,
                     linear,
+                    record_reviews,
                 ),
                 MemoryCommand::IndexCode {
                     repository,
@@ -1853,6 +1862,7 @@ async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
                 tracker: tracker
                     .as_ref()
                     .map(|v| v as &dyn crate::opensymphony_memory::SeedTracker),
+                record_reviews: &record_reviews,
             };
             println!(
                 "{}",
@@ -9361,24 +9371,11 @@ struct ArchiveTracker(Option<LinearClient>);
 #[async_trait::async_trait]
 impl crate::opensymphony_memory::SeedTracker for ArchiveTracker {
     async fn attachments(&self, key: &str, projects: &BTreeSet<String>) -> Option<Vec<String>> {
-        let issue = self
-            .0
+        self.0
             .as_ref()?
-            .issues_by_identifiers(&[key])
+            .historical_pr_urls(key, projects)
             .await
-            .ok()?
-            .pop()?;
-        if !issue.identifier.eq_ignore_ascii_case(key)
-            || (!projects.is_empty()
-                && !issue
-                    .project_id
-                    .iter()
-                    .chain(issue.project_slug.iter())
-                    .any(|id| projects.contains(id)))
-        {
-            return None;
-        }
-        Some(issue.pr_urls.into_iter().chain(issue.pr_url).collect())
+            .ok()
     }
 }
 

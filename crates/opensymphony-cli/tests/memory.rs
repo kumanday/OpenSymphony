@@ -2466,3 +2466,128 @@ fn pr_lint_is_local_and_never_echoes_private_inputs() {
     }
     assert_eq!(fs::read_dir(repo.path()).expect("directory").count(), 0);
 }
+
+#[test]
+fn memory_recapture_requires_a_current_explicit_review() -> Result<(), Box<dyn std::error::Error>> {
+    let repo = TempDir::new()?;
+    let root = repo.path();
+    write_memory_config(root);
+    fs::write(
+        root.join("source.yaml"),
+        sample_source().replace("    merge_sha: abcdef1234567890\n", ""),
+    )?;
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/repo.git",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .status()?
+                .success()
+        );
+    }
+    assert_success(
+        &run(
+            root,
+            [
+                "memory",
+                "import",
+                "COE-123",
+                "--source-file",
+                "source.yaml",
+            ],
+        ),
+        "import",
+    );
+    let path = root.join(".opensymphony/memory/issues/COE-123.md");
+    let preview = || -> serde_json::Value {
+        let result = run(root, ["memory", "recapture", "--all", "--dry-run"]);
+        assert_success(&result, "preview");
+        serde_json::from_slice(&result.stdout).expect("recapture report")
+    };
+    let empty = serde_json::json!({});
+    let first = preview();
+    assert_eq!(first["review_candidates"], empty);
+    assert!(!first["gaps"]["COE-123"].is_null());
+    let note = format!(
+        "{}\n## Historical evidence review\n\nPR #456 closed in favor of #460.\n",
+        fs::read_to_string(&path)?
+    );
+    fs::write(&path, &note)?;
+    let pending = preview();
+    assert_eq!(pending["reviewed_exceptions"], empty);
+    let token = pending["review_candidates"]["COE-123"]["https://github.com/example/repo/pull/456"]
+        .as_str()
+        .expect("pending review");
+    let record = [
+        "memory",
+        "recapture",
+        "--issue",
+        "COE-123",
+        "--record-review",
+        token,
+    ];
+    let dry = run(
+        root,
+        [
+            "memory",
+            "recapture",
+            "--issue",
+            "COE-123",
+            "--record-review",
+            token,
+            "--dry-run",
+        ],
+    );
+    assert_success(&dry, "review preview");
+    assert_eq!(fs::read_to_string(&path)?, note);
+    assert_failure(
+        &run(
+            root,
+            ["memory", "recapture", "--all", "--record-review", token],
+        ),
+        "blanket approval",
+    );
+    assert_failure(
+        &run(
+            root,
+            [
+                "memory",
+                "recapture",
+                "--issue",
+                "COE-123",
+                "--record-review",
+                token,
+                "--record-review",
+                "stale",
+            ],
+        ),
+        "partial approval",
+    );
+    assert_eq!(fs::read_to_string(&path)?, note);
+    assert_success(&run(root, record), "record review");
+    let reviewed = fs::read_to_string(&path)?;
+    assert!(reviewed.contains(token));
+    assert_success(&run(root, record), "replay review");
+    assert_success(
+        &run(root, ["memory", "regenerate-capsules", "--all"]),
+        "regenerate",
+    );
+    assert_eq!(fs::read_to_string(&path)?, reviewed);
+    let result = preview();
+    assert_eq!(result["gaps"], empty);
+    assert_eq!(result["reviewed_exceptions"], pending["gaps"]);
+    assert_eq!(result["changes"], empty);
+    assert_eq!(result["revisions"], serde_json::json!([]));
+    fs::write(&path, reviewed.replace("#460", "#461"))?;
+    assert_failure(&run(root, record), "stale review");
+    assert_eq!(preview()["gaps"], pending["gaps"]);
+    Ok(())
+}

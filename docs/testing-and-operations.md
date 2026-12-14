@@ -153,6 +153,14 @@ Current implementation:
   safe status metadata and `codex_cli_login` references, never raw OAuth access
   or refresh material.
 
+For historical memory, run `cargo test --test linear_client historical_pr_lookup`
+to check archived attachments and project boundaries. Run
+`cargo test --test memory memory_recapture` and `cargo test --lib refresh_reviews`
+to test review recording, stale decisions and provider failures. On a private
+checkpoint copy, compare `memory recapture --all --include-archived --dry-run`
+before and after recording a review. Confirm that a new finding on the same
+issue remains in `gaps` and that a replay proposes no writes.
+
 Focused OKF memory validation for implementation work:
 
 - `cargo test okf_lint_fixture_reports_errors_warnings_and_info`

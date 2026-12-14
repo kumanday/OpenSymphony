@@ -643,15 +643,56 @@ pub trait SeedTracker: Sync {
     -> Option<Vec<String>>;
 }
 
+// Only absence of a link or merge can have a historical explanation.
+// Provider failures, identity conflicts and incomplete reads stay actionable.
+#[derive(Default)]
+struct EvidenceGaps {
+    open: Vec<String>,
+    reviewable: BTreeMap<String, Vec<String>>,
+}
+
+impl EvidenceGaps {
+    fn into_raw(mut self) -> Vec<String> {
+        self.open.extend(self.reviewable.into_values().flatten());
+        self.open
+    }
+}
+
+fn historical_github_pull(url: &str) -> Option<(&str, u64)> {
+    let (repo, raw) = url
+        .strip_prefix("https://github.com/")?
+        .split_once("/pull/")?;
+    if github_slug(repo).ok()? != repo {
+        return None;
+    }
+    let number = raw.parse::<u64>().ok()?;
+    (number > 0 && raw == number.to_string()).then_some((repo, number))
+}
+
+// A PR head or a temporary test merge is not evidence that the PR landed.
+fn observed_merge<'a>(view: &'a SeedJson, prior: &str) -> Result<Option<&'a str>, &'static str> {
+    let sha = view["mergeCommit"]["oid"].as_str().unwrap_or_default();
+    if !prior.is_empty() && sha != prior {
+        return Err("merge mismatch");
+    }
+    match view["state"].as_str() {
+        Some("CLOSED") if view["mergeCommit"].is_null() => Ok(None),
+        Some("MERGED") if !sha.is_empty() => Ok(Some(sha)),
+        Some("OPEN") => Err("PR is open"),
+        _ => Err("inconsistent GitHub merge state"),
+    }
+}
+
 async fn recover_evidence(
     config: &MemoryConfig,
     repository: &str,
     capture: &StoredCapture,
     github: bool,
     tracker: Option<&dyn SeedTracker>,
-) -> Result<(Vec<SourceExcerpt>, Vec<String>), MemoryError> {
+) -> Result<(Vec<SourceExcerpt>, EvidenceGaps), MemoryError> {
     let slug = seed_slug(config, repository)?;
     let mut gaps = vec![];
+    let mut reviewable = BTreeMap::new();
     let mut excerpts = vec![];
     let issue = &capture.issue.issue_key;
     let mut pulls = BTreeMap::new();
@@ -682,23 +723,25 @@ async fn recover_evidence(
         )
         .await;
         if let Ok(Some(urls)) = result {
-            let prefix = format!("https://github.com/{slug}/pull/").to_ascii_lowercase();
             for url in urls.into_iter().take(32) {
                 let normalized = url.trim_end_matches('/').to_ascii_lowercase();
-                if let Some(number) = normalized
-                    .strip_prefix(&prefix)
-                    .and_then(|n| n.parse::<u64>().ok())
-                    .filter(|n| *n > 0)
-                {
-                    pulls.entry(number).or_insert(PullRequestEvidence {
-                        number,
-                        url: Some(url),
-                        ..Default::default()
-                    });
+                let Some((repo, number)) = historical_github_pull(&normalized) else {
+                    continue;
+                };
+                if !repo.eq_ignore_ascii_case(slug) {
+                    // Never resolve another repository's number against this origin.
+                    let message = format!("{normalized} belongs to another repository");
+                    reviewable.insert(normalized, vec![message]);
+                    continue;
                 }
+                pulls.entry(number).or_insert(PullRequestEvidence {
+                    number,
+                    url: Some(url),
+                    ..Default::default()
+                });
             }
         } else {
-            gaps.push("Linear archive lookup unavailable or out of scope".to_string());
+            gaps.push("Linear archive lookup unavailable, incomplete or out of scope".to_string());
         }
     }
     if github
@@ -742,7 +785,7 @@ async fn recover_evidence(
         }
     }
     if pulls.is_empty() {
-        gaps.push("no linked PR".into())
+        reviewable.insert("no linked PR".to_owned(), vec!["no linked PR".to_owned()]);
     }
     if pulls.len() > 8 {
         gaps.push("PR limit reached".into())
@@ -781,17 +824,31 @@ async fn recover_evidence(
             text.push_str("\n\n");
             text.push_str(summary);
         }
+        let mut can_review = !github;
         if github {
-            if let Some(view)=gh_evidence(slug,&["pr","view",&number.to_string(),"--json","number,title,url,body,mergeCommit,files,reviews,comments,statusCheckRollup,commits"]).await
-                && view["url"].as_str().is_some_and(|u|u.eq_ignore_ascii_case(&locator)) && view["number"].as_u64()==Some(number){
-                let sha=view["mergeCommit"]["oid"].as_str().unwrap_or_default();
-                if !revision.is_empty() && sha!=revision {gaps.push(format!("#{number} merge mismatch"));continue}
-                revision=sha.into();
-                origin="github";
-                text=view["title"].as_str().unwrap_or_default().to_owned();
-                body=view["body"].as_str().unwrap_or_default().to_owned();
-                context=ReviewContext::from_github(&view);
-            }else{gaps.push(format!("#{number} GitHub read unavailable"))}
+            let fields = "number,title,url,body,state,mergeCommit,files,reviews,comments,statusCheckRollup,commits";
+            if let Some(view) =
+                gh_evidence(slug, &["pr", "view", &number.to_string(), "--json", fields]).await
+                && view["url"]
+                    .as_str()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(&locator))
+                && view["number"].as_u64() == Some(number)
+            {
+                match observed_merge(&view, &revision) {
+                    Ok(Some(sha)) => revision = sha.to_owned(),
+                    Ok(None) => can_review = true,
+                    Err(reason) => {
+                        gaps.push(format!("#{number} {reason}"));
+                        continue;
+                    }
+                }
+                origin = "github";
+                text = view["title"].as_str().unwrap_or_default().to_owned();
+                body = view["body"].as_str().unwrap_or_default().to_owned();
+                context = ReviewContext::from_github(&view);
+            } else {
+                gaps.push(format!("#{number} GitHub read unavailable"));
+            }
         }
         if !revision.is_empty()
             && (!(revision.len() == 40 || revision.len() == 64)
@@ -807,7 +864,17 @@ async fn recover_evidence(
         } = split_handoff(&body);
         text.push_str("\n\n");
         text.push_str(&prose);
-        if local_matches && !revision.is_empty() {
+        if revision.is_empty() && can_review {
+            let detail = if github {
+                format!("{locator} closed without merging")
+            } else {
+                format!("{locator} has no recorded merge commit. Run with --github to verify")
+            };
+            reviewable.insert(
+                locator.clone(),
+                vec![format!("#{number} local commit unverified"), detail],
+            );
+        } else if local_matches && !revision.is_empty() {
             let output = Command::new("git")
                 .current_dir(checkout)
                 .args([
@@ -852,7 +919,9 @@ async fn recover_evidence(
                 .collect();
         }
         if text.len() < 12 {
-            gaps.push(format!("#{number} insufficient content"));
+            if !revision.is_empty() {
+                gaps.push(format!("#{number} insufficient content"));
+            }
             continue;
         }
         excerpts.push(SourceExcerpt {
@@ -863,7 +932,13 @@ async fn recover_evidence(
             origin: origin.into(),
         });
     }
-    Ok((excerpts, gaps))
+    Ok((
+        excerpts,
+        EvidenceGaps {
+            open: gaps,
+            reviewable,
+        },
+    ))
 }
 
 fn local_findings(excerpt: &SourceExcerpt) -> Vec<Lesson> {
@@ -1306,6 +1381,7 @@ pub async fn seed_controlled(
             signal=interrupt(&mut control)=>return stop_seed(&db,&mut job,signal),
             result=recover_evidence(config,&job.repository,&item,job.github,req.tracker)=>result?,
         };
+        let gaps = gaps.into_raw();
         // Use verified observations from an offline recapture without
         // requiring another request to a provider. A live lookup takes priority.
         if !job.github && req.tracker.is_none() {

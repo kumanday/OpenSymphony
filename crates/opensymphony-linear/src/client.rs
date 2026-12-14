@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -367,6 +367,42 @@ impl LinearClient {
     {
         self.issues_by_state_names_with_archived(state_names, false)
             .await
+    }
+
+    /// Read PR candidates for memory maintenance, including archived attachments.
+    pub async fn historical_pr_urls(
+        &self,
+        identifier: &str,
+        projects: &BTreeSet<String>,
+    ) -> Result<Vec<String>, LinearError> {
+        let data: super::graphql::HistoricalPrAttachmentsData = self
+            .execute_graphql(
+                super::graphql::HISTORICAL_PR_ATTACHMENTS_QUERY,
+                json!({ "identifier": identifier }),
+            )
+            .await?;
+        let issue = data
+            .issue
+            .filter(|issue| {
+                issue.identifier.eq_ignore_ascii_case(identifier)
+                    && (projects.is_empty()
+                        || issue.project.as_ref().is_some_and(|p| {
+                            projects.contains(&p.id) || projects.contains(&p.slug_id)
+                        }))
+            })
+            .ok_or_else(|| {
+                LinearError::InvalidResponse(
+                    "historical issue missing or outside the capture's project".into(),
+                )
+            })?;
+        if issue.attachments.page_info.has_next_page {
+            return Err(LinearError::InvalidResponse(
+                "historical issue exceeds the 32 attachment limit".into(),
+            ));
+        }
+        Ok(super::normalize::historical_pr_urls(
+            issue.attachments.nodes,
+        ))
     }
 
     pub async fn issues_by_identifiers<S>(

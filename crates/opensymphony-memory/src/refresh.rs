@@ -10,6 +10,7 @@ pub struct RefreshRequest<'a> {
     pub recapture: bool,
     pub github: bool,
     pub tracker: Option<&'a dyn SeedTracker>,
+    pub record_reviews: &'a [String],
 }
 
 struct RefreshRow {
@@ -226,6 +227,94 @@ struct CapsuleEdit {
     before: Option<String>,
     after: String,
 }
+
+const REVIEW_HEADING: &str = "## Historical evidence review";
+const REVIEW_MARK: &str = "<!-- OPENSYMPHONY RECAPTURE REVIEW v1 ";
+
+// The note is human-authored and lives outside the managed projection. Neither
+// its heading nor text copied into PR descriptions can authorize an exception.
+fn historical_review(suffix: &str) -> Option<String> {
+    let mut headings = suffix.lines().filter(|line| line.trim() == REVIEW_HEADING);
+    headings.next()?;
+    if headings.next().is_some() {
+        return None;
+    }
+    let note = suffix
+        .lines()
+        .skip_while(|line| line.trim() != REVIEW_HEADING)
+        .skip(1)
+        .take_while(|line| !line.starts_with("## ") && !line.starts_with("# "))
+        .filter(|line| !line.starts_with(REVIEW_MARK))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let note = note.trim();
+    (!note.is_empty()).then(|| note.to_owned())
+}
+
+#[derive(Default)]
+struct ReviewReport {
+    gaps: BTreeMap<String, Vec<String>>,
+    reviewed: BTreeMap<String, Vec<String>>,
+    candidates: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl ReviewReport {
+    fn classify(
+        &mut self,
+        row: &RefreshRow,
+        mut findings: EvidenceGaps,
+        edit: &mut CapsuleEdit,
+        requested: &mut BTreeSet<&str>,
+    ) -> Result<(), MemoryError> {
+        let key = &row.record.issue.issue_key;
+        let (_, _, suffix) = capsule_block(&edit.after)?;
+        let note = historical_review(suffix);
+        let mut markers = String::new();
+        for (finding, messages) in findings.reviewable {
+            let Some(note) = &note else {
+                findings.open.extend(messages);
+                continue;
+            };
+            let token = keyed_id(&[
+                "recapture-review-v1",
+                &row.repository,
+                &row.owner,
+                key,
+                &row.id,
+                &finding,
+                note,
+            ]);
+            let marker = format!("{REVIEW_MARK}{token} -->");
+            let approved = suffix.lines().any(|line| line == marker);
+            let record = requested.remove(token.as_str());
+            if record && !approved {
+                markers.push_str(&format!("{marker}\n"));
+            }
+            if approved || record {
+                self.reviewed
+                    .entry(key.clone())
+                    .or_default()
+                    .extend(messages);
+            } else {
+                self.candidates
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(finding, token);
+                findings.open.extend(messages);
+            }
+        }
+        if !markers.is_empty() {
+            if !edit.after.ends_with('\n') {
+                edit.after.push('\n');
+            }
+            edit.after.push_str(&markers);
+        }
+        if !findings.open.is_empty() {
+            self.gaps.insert(key.clone(), findings.open);
+        }
+        Ok(())
+    }
+}
 fn project_capsule(
     config: &MemoryConfig,
     record: &StoredCapture,
@@ -390,7 +479,13 @@ pub async fn refresh_capsules(
     let next = more
         .then(|| rows.last().map(|r| r.record.issue.issue_key.clone()))
         .flatten();
-    let mut gaps = BTreeMap::new();
+    let mut report = ReviewReport::default();
+    let mut requested: BTreeSet<_> = req.record_reviews.iter().map(String::as_str).collect();
+    if !requested.is_empty() && (!req.recapture || req.issues.is_empty()) {
+        return Err(graph_error(
+            "record reviews only with an explicit issue selection",
+        ));
+    }
     let mut revisions = Vec::new();
     let mut changes = BTreeMap::new();
     let mut edits = Vec::new();
@@ -413,14 +508,16 @@ pub async fn refresh_capsules(
             )));
         }
         let mut changed = false;
+        let mut findings = EvidenceGaps::default();
         if req.recapture {
             let tracker = if key.starts_with("PR-") {
                 None
             } else {
                 req.tracker
             };
-            let (found, mut missing) =
+            let (found, missing) =
                 recover_evidence(config, &row.repository, &row.record, req.github, tracker).await?;
+            findings = missing;
             let mut evidence = row
                 .record
                 .recovered
@@ -432,9 +529,6 @@ pub async fn refresh_capsules(
                 // verified observation. Keep stronger remote context if
                 // a later invocation is local-only.
                 if e.revision.is_empty() || e.origin == "archive" {
-                    if e.revision.is_empty() {
-                        missing.push(format!("{} has no merge commit", e.locator));
-                    }
                     continue;
                 }
                 if let Some(prior) = evidence.get(&e.locator) {
@@ -446,9 +540,6 @@ pub async fn refresh_capsules(
                     }
                 }
                 evidence.insert(e.locator.clone(), e);
-            }
-            if !missing.is_empty() {
-                gaps.insert(key.clone(), missing);
             }
             let updated = evidence.into_values().collect::<Vec<_>>();
             let new_citations = attach_recovered_prs(&mut row.record, &row.repository, &updated)?;
@@ -475,7 +566,16 @@ pub async fn refresh_capsules(
                 changed = true;
             }
         }
-        let edit = project_capsule(config, &row.record)?;
+        let mut edit = project_capsule(config, &row.record)?;
+        if changed || findings.reviewable.is_empty() {
+            // A decision about the old capture cannot authorize the new one.
+            let raw = findings.into_raw();
+            if !raw.is_empty() {
+                report.gaps.insert(key.clone(), raw);
+            }
+        } else if req.recapture {
+            report.classify(row, findings, &mut edit, &mut requested)?;
+        }
         if edit.before.as_ref() != Some(&edit.after) {
             changes.insert(
                 key,
@@ -489,6 +589,11 @@ pub async fn refresh_capsules(
         edits.push((changed, edit));
     }
     drop(db);
+    if !requested.is_empty() || (!req.record_reviews.is_empty() && !revisions.is_empty()) {
+        return Err(graph_error(
+            "stale or unknown review token or pending evidence revision; recapture first, then preview the selected issues again",
+        ));
+    }
     if req.write && (!changes.is_empty() || !revisions.is_empty()) {
         let writer = (!revisions.is_empty())
             .then(|| open_index(config))
@@ -501,14 +606,24 @@ pub async fn refresh_capsules(
             // the projection without creating another observation.
             replace_projection(&edit.path, edit.before.as_deref(), &edit.after)?;
         }
-        if config.markdown_indexes {
+        if config.markdown_indexes && req.record_reviews.is_empty() {
             write_markdown_indexes(config)?;
         }
     }
-    Ok(
-        serde_json::json!({"dry_run":!req.write,"selected":rows.len(),"archived":rows.iter().filter(|r|r.archived).count(),
-        "next_after":next,"revisions":revisions,"changes":changes,"gaps":gaps}),
-    )
+    let mut result = serde_json::json!({
+        "dry_run": !req.write,
+        "selected": rows.len(),
+        "archived": rows.iter().filter(|r| r.archived).count(),
+        "next_after": next,
+        "revisions": revisions,
+        "changes": changes,
+        "gaps": report.gaps,
+    });
+    if req.recapture {
+        result["reviewed_exceptions"] = serde_json::to_value(report.reviewed)?;
+        result["review_candidates"] = serde_json::to_value(report.candidates)?;
+    }
+    Ok(result)
 }
 
 pub fn refresh_repository(config: &MemoryConfig) -> Result<String, MemoryError> {
