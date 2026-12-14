@@ -244,9 +244,10 @@ pub struct ActivitySummary {
 fn decode_message_event(event: &EventEnvelope) -> MessageEventPayload {
     let role = event
         .payload
-        .get("role")
+        .pointer("/llm_message/role")
+        .or_else(|| event.payload.get("role"))
         .and_then(Value::as_str)
-        .unwrap_or("unknown")
+        .unwrap_or(&event.source)
         .to_string();
 
     let content: Vec<TextContent> = event
@@ -257,7 +258,7 @@ fn decode_message_event(event: &EventEnvelope) -> MessageEventPayload {
         .and_then(|c| serde_json::from_value(c.clone()).ok())
         .unwrap_or_default();
 
-    let text_preview = first_text_content(&content);
+    let text_preview = text_content(&content);
 
     MessageEventPayload {
         role,
@@ -270,8 +271,10 @@ fn decode_action_event(event: &EventEnvelope) -> Option<ActionEventPayload> {
     let action = event.payload.get("action")?;
 
     let action_id = event.id.clone();
-    let tool_name = action
+    let tool_name = event
+        .payload
         .get("tool_name")
+        .or_else(|| action.get("tool_name"))
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let message = action
@@ -292,8 +295,10 @@ fn decode_observation_event(event: &EventEnvelope) -> Option<ObservationEventPay
     let observation = event.payload.get("observation")?;
 
     let observation_id = event.id.clone();
-    let tool_name = observation
+    let tool_name = event
+        .payload
         .get("tool_name")
+        .or_else(|| observation.get("tool_name"))
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let exit_code = observation
@@ -306,7 +311,7 @@ fn decode_observation_event(event: &EventEnvelope) -> Option<ObservationEventPay
         .and_then(|c| serde_json::from_value(c.clone()).ok())
         .unwrap_or_default();
 
-    let text_preview = first_text_content(&content);
+    let text_preview = text_content(&content);
 
     Some(ObservationEventPayload {
         observation_id,
@@ -317,12 +322,12 @@ fn decode_observation_event(event: &EventEnvelope) -> Option<ObservationEventPay
     })
 }
 
-fn first_text_content(content: &[TextContent]) -> Option<String> {
-    content
+fn text_content(content: &[TextContent]) -> Option<String> {
+    let text = content
         .iter()
         .filter_map(|c| c.text.as_deref())
-        .next()
-        .map(ToOwned::to_owned)
+        .collect::<String>();
+    (!text.is_empty()).then_some(text)
 }
 
 fn unknown_event(event: &EventEnvelope) -> UnknownEvent {

@@ -26,6 +26,30 @@ suite separately covers load replay, resume without replay, and the no-persisten
 fresh-session path. Replayed source frames are tagged and excluded from live
 usage accounting; a possibly submitted prompt is never replayed on recovery.
 
+## Desktop activity check
+
+On 2026-12-14 the tracked-issue test used Claude Code 2.1.346 through
+`@agentclientprotocol/claude-agent-acp` 0.117.1 and Antigravity 1.5.30
+through `agy acp`. Each agent read a synthetic file in its issue workspace
+and returned its contents. The test observed a completed tool call and
+assistant text through `/api/v1/runs/COE-429/events` with a five-minute
+tracker interval. Both agents returned the short answer in a single chunk.
+The desktop replay in Chromium and WebKit showed one expandable read and
+one reply per run. Multi-chunk replies and interleaved calls have separate
+fixture coverage. This check covers the read path only.
+
+Each invocation below submits one prompt using the local agent login.
+The test uses a local Linear fixture and rejects permission requests.
+
+```sh
+CLAUDE_CODE_EXECUTABLE="$(command -v claude)" \
+OPENSYMPHONY_TEST_ACTIVITY=claude OPENSYMPHONY_TEST_ACP_BIN="$(command -v claude-agent-acp)" \
+  cargo test --locked --test run live_agent_activity_reaches_run_events -- --ignored --nocapture
+
+OPENSYMPHONY_TEST_ACTIVITY=antigravity OPENSYMPHONY_TEST_ACP_BIN="$(command -v agy)" \
+  cargo test --locked --test run live_agent_activity_reaches_run_events -- --ignored --nocapture
+```
+
 ## Reproduce
 
 Verify the CLI versions and authenticated status locally, then set

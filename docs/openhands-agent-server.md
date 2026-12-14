@@ -214,6 +214,19 @@ conversation only reveals its active prior turn later through a `/run`
 
 The orchestration layer should not need to know OpenHands wire details.
 
+### Activity in the Inspector
+
+Set `openhands.conversation.agent.llm.stream: true` for new API-key
+conversations with a streaming provider. An existing conversation retains
+its launch settings. Without token streaming, the Inspector still receives
+messages, actions and observations.
+
+The SDK supplies the message role in `llm_message.role` and the tool name on
+the event envelope. The adapter retains the action ID, tool call ID, exit
+code and error flag so the Inspector can pair parallel calls with their
+results. A periodic token report updates the counters without replacing
+recent activity.
+
 ### Subscription credential adapter
 
 The pinned `openhands-sdk==1.24.0` exposes

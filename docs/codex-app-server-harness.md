@@ -58,14 +58,20 @@ The shared Codex summary helper extracts short previews for:
 - `thread/tokenUsage/updated` as input/output/cache token counts,
 - thread, turn, item, approval, status, and error lifecycle events.
 
-Preview text is whitespace-normalized, control characters are removed, and the
-summary is truncated to a fixed character budget. Common inline credential
+Journal previews normalize whitespace and use a fixed character budget.
+Runtime activity preserves spacing and line breaks within the first 8 KiB
+of each assistant message, plan or command result. The reader assembles
+fragments by turn and item before redaction, retaining at most 32 streams.
+It accepts both `params.itemId` and `params.item.id`. A completed item's
+text or aggregated output supplies the final preview when available.
+Common inline credential
 patterns such as `api_key=...`, `token: ...`, `password: ...`, and
 `Authorization: ...` render as `[redacted]` in summaries. Unknown or
 unsupported methods still use the stable fallback `Codex event: <method>`.
-Consecutive `item/agentMessage/delta` events for the same Codex item update one
-activity row so TUI and desktop views can show a streaming assistant message
-instead of one row per token fragment.
+Consecutive deltas of the same kind for an item replace one activity row.
+The Inspector groups interleaved events by turn and item. It reads Codex
+display text from the redacted summaries and uses payload metadata for
+identity, item type, status and exit code.
 
 ## Full-Automation Profile
 

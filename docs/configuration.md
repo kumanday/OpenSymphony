@@ -458,6 +458,7 @@ Important fields:
 | `routing.*_env` | Optional environment-variable selectors for harness, model, and model profile | `OPENSYMPHONY_*` | `MY_HARNESS` |
 | `memory.token_env` | Name of the environment variable used by the memory service | `OPENSYMPHONY_MEMORY_TOKEN` | `MEMORY_TOKEN` |
 | `openhands.conversation.agent.llm.model` | LLM model to use | `LLM_MODEL` | `openai/accounts/fireworks/models/glm-5p1` |
+| `openhands.conversation.agent.llm.stream` | Request incremental text when creating a conversation. API-key profiles inherit the SDK default when omitted. Subscription profiles require streaming. | - | `true` |
 | `openhands.conversation.agent.llm.credential_mode` | LLM credential adapter | - | `api_key` or `openai_subscription` |
 
 For Linear trackers, `tracker.project_slug` should store the project's

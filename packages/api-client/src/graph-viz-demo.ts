@@ -222,19 +222,32 @@ function demoDiff(runId: string, filePath: string): FileDiffPage {
 }
 
 function demoEvents(runId: string): RunEventPage {
-  return {
-    schema_version,
-    run_id: runId,
-    events: [
-      {
-        sequence: 1,
-        event_id: `${runId}-evt-1`,
-        happened_at: generatedAt,
-        kind: "ActionEvent",
-        summary: `Working ${runId}: iterating on graph visuals`,
-      },
-    ],
+  // Use the same newest-first runtime window as the desktop gateway.
+  const events: RunEventPage["events"] = [];
+  const emit = (method: string, itemId: string, summary: string, item?: object) => {
+    events.push({
+      sequence: 0, event_id: itemId, kind: "codex." + method, summary,
+      happened_at: new Date(Date.parse(generatedAt) + events.length * 1000).toISOString(),
+      payload: { method, params: { turnId: runId, itemId, item } },
+    });
   };
+  const command = (id: string, text: string, output?: string) => {
+    const item = { id, type: "commandExecution", command: text };
+    emit("item/started", id, "Codex command: " + text, item);
+    if (output) {
+      emit("item/commandExecution/outputDelta", id, "Codex command output: " + output);
+      emit("item/completed", id, "Codex command: " + text, { ...item, status: "completed", exitCode: 0 });
+    }
+  };
+  emit("item/agentMessage/delta", "intro", "Codex assistant: I’ll check how the graph projects nodes onto the canvas and compare the result with `THREE.js`.");
+  command("search", "rg -n projectPoint packages/ui-core/src", "knowledge-graph-scene.ts:82:export function projectPoint(");
+  command("read", "cat packages/ui-core/src/knowledge-graph-scene.ts", "export function projectPoint(point, camera) {\n  return point.clone().project(camera);\n}");
+  emit("item/agentMessage/delta", "finding", "Codex assistant: The projection is correct. The labels drift when the canvas changes size. I’ll use the new dimensions for both the labels and the nodes.");
+  emit("item/completed", "edit", "Codex file: packages/ui-core/src/knowledge-graph-renderer.ts", { id: "edit", type: "fileChange" });
+  command("tests", "npx jest knowledge-graph-scene --runInBand", "PASS knowledge-graph-scene.test.ts\nTests: 12 passed, 12 total");
+  emit("item/agentMessage/delta", "progress", "Codex assistant: All **12 tests passed**. I’ll check the desktop build next.");
+  command("build", "npm run build --workspace=@opensymphony/desktop");
+  return { schema_version, run_id: runId, events: events.reverse().map((event, i) => ({ ...event, sequence: i + 1 })) };
 }
 
 /**

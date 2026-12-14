@@ -1,3 +1,5 @@
+import { isTelemetryEventKind } from "./activity-items.js";
+import { activityStyles, captureActivityScroll, renderRunActivity, updateLatestButton } from "./run-activity.js";
 import { EvidenceHistory } from "./graph-history.js";
 import { GraphAdministration } from "./graph-administration.js";
 import type {
@@ -297,7 +299,6 @@ interface AppState {
   evidenceView: EvidenceView;
   runEvents: RunEvent[] | null;
   expandedActivityEvents: Set<string>;
-  collapsedActivityEvents: Set<string>;
   workspacePaneSizes: WorkspacePaneSizesBySurface;
   // Widths (px) of the collapsible task-graph side panes; the Current pane
   // between them flexes to absorb the remainder.
@@ -428,6 +429,8 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   private liveRefreshQueued = false;
   private liveRefreshFailureCount = 0;
   private liveRefreshTimer: ReturnType<typeof setInterval> | null = null;
+  private activityTimer: ReturnType<typeof setInterval> | null = null;
+  private activityInFlight = false;
   private knowledgeGraphLoadInFlight: Promise<void> | null = null;
   private knowledgeGraphLoadQueuedBundleId: string | null | undefined = undefined;
   private graphLayoutAdapter: GraphLayoutAdapter = createGraphLayoutAdapter(() => null);
@@ -626,7 +629,6 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       evidenceView: "diff",
       runEvents: null,
       expandedActivityEvents: new Set(),
-      collapsedActivityEvents: new Set(),
       workspacePaneSizes: createDefaultWorkspacePaneSizes(),
       taskPaneSizes: { ...defaultTaskPaneSizes },
       lowerRowHeight: defaultLowerRowHeight,
@@ -740,7 +742,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
           : [];
       } catch (error) {
         warnings.push(`Conversation activity unavailable: ${errorMessage(error)}`);
-        return [];
+        return this.state.runDetail?.run_id === runId ? this.state.runEvents ?? [] : [];
       }
     })();
     const validation = (async () => {
@@ -992,7 +994,6 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     this.state.evidenceView = "diff";
     this.state.runEvents = null;
     this.state.expandedActivityEvents = new Set();
-    this.state.collapsedActivityEvents = new Set();
     this.state.runValidation = null;
     this.state.runApprovals = null;
     this.state.runInputs = null;
@@ -1126,7 +1127,6 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       this.state.evidenceView = "diff";
       this.state.runEvents = null;
       this.state.expandedActivityEvents = new Set();
-      this.state.collapsedActivityEvents = new Set();
       this.state.runValidation = null;
       this.state.runApprovals = null;
     this.state.runInputs = null;
@@ -1147,7 +1147,6 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     this.state.evidenceView = "diff";
     this.state.runEvents = null;
     this.state.expandedActivityEvents = new Set();
-    this.state.collapsedActivityEvents = new Set();
     this.state.runValidation = null;
     this.state.runApprovals = null;
     this.state.runInputs = null;
@@ -1844,11 +1843,51 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
   }
 
   private stopLiveRefreshTimer(): void {
+    this.stopActivityTimer();
     if (!this.liveRefreshTimer) {
       return;
     }
     clearInterval(this.liveRefreshTimer);
     this.liveRefreshTimer = null;
+  }
+
+  private stopActivityTimer(): void {
+    if (this.activityTimer !== null) clearInterval(this.activityTimer);
+    this.activityTimer = null;
+  }
+
+  // Only poll the selected transcript. A graph refresh can involve tracker
+  // reads, file diffs and several other requests unrelated to streaming.
+  private async refreshActivity(): Promise<void> {
+    const run = this.state.runDetail;
+    const root = this.options.root;
+    const pane = root.querySelector<HTMLElement>(".os-activity-pane");
+    if (!pane || !run || this.destroyed || root.ownerDocument.hidden || this.activityInFlight
+        || this.liveRefreshInFlight || this.state.loading || !this.transport.runEvents) return;
+    const previous = this.state.runEvents;
+    this.activityInFlight = true;
+    let events: RunEvent[];
+    try {
+      ({ events } = await this.transport.runEvents(run.run_id));
+    } catch {
+      // Retain the last good window. The full refresh reports gateway errors.
+      return;
+    } finally {
+      this.activityInFlight = false;
+    }
+    if (this.destroyed || this.liveRefreshInFlight || this.state.runDetail !== run
+        || previous !== this.state.runEvents || root.querySelector(".os-activity-pane") !== pane) return;
+    if (events.length === previous?.length && events.every((event, i) => {
+      const old = previous[i];
+      return old.event_id === event.event_id && old.happened_at === event.happened_at
+        && old.kind === event.kind && old.summary === event.summary;
+    })) return;
+
+    const restore = captureActivityScroll(root, false);
+    this.state.runEvents = events;
+    morphChildren(pane, renderRunActivity(run, events, this.state.expandedActivityEvents));
+    this.bindActivity();
+    restore();
   }
 
   private stopEventSubscription(): void {
@@ -2184,7 +2223,6 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       this.state.runOverlays.set(runId, runDetail);
       this.state.evidenceView = "diff";
       this.state.expandedActivityEvents = new Set();
-      this.state.collapsedActivityEvents = new Set();
       this.applyRunDetailBundle(bundle);
       void this.loadRunCodeOutline(runId, bundle.selectedDiffPath, bundle.runDiff);
       void this.loadRunCodeOverlay(runId);
@@ -2200,7 +2238,6 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       this.state.evidenceView = "diff";
       this.state.runEvents = null;
       this.state.expandedActivityEvents = new Set();
-      this.state.collapsedActivityEvents = new Set();
       this.state.runValidation = null;
       this.state.runApprovals = null;
     this.state.runInputs = null;
@@ -2492,29 +2529,36 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     });
   }
 
+  private bindActivity(): void {
+    const activity = this.options.root.querySelector<HTMLElement>(".os-run-activity");
+    this.listen(activity, "activity-scroll", "scroll", event => updateLatestButton(event.currentTarget as HTMLElement));
+    this.listen(this.options.root.querySelector("[data-activity-latest]"), "activity-latest", "click", () => {
+      const log = this.options.root.querySelector<HTMLElement>(".os-run-activity");
+      if (log) {
+        log.scrollTop = log.scrollHeight;
+        log.focus({ preventScroll: true });
+        updateLatestButton(log);
+      }
+    });
+    this.options.root.querySelectorAll<HTMLElement>("[data-activity-toggle]").forEach((button) => {
+      this.listen(button, "activity-toggle", "click", () => {
+        const eventKey = button.dataset.activityToggle;
+        if (eventKey) {
+          this.toggleActivityEvent(eventKey);
+        }
+      });
+    });
+    if (!activity || this.state.runDetail?.status !== "running" || !this.transport.runEvents) {
+      this.stopActivityTimer();
+    } else if (this.activityTimer === null) {
+      this.activityTimer = setInterval(() => void this.refreshActivity(), 750);
+    }
+  }
+
   private toggleActivityEvent(eventKey: string): void {
-    const expanded = new Set(this.state.expandedActivityEvents);
-    const collapsed = new Set(this.state.collapsedActivityEvents);
-    const currentlyExpanded = this.options.root
-      .querySelector<HTMLElement>(`[data-activity-toggle="${cssEscape(eventKey)}"]`)
-      ?.getAttribute("aria-expanded") === "true";
-    if (currentlyExpanded) {
-      expanded.delete(eventKey);
-      collapsed.add(eventKey);
-      this.state.expandedActivityEvents = expanded;
-      this.state.collapsedActivityEvents = collapsed;
-      this.render();
-      return;
-    }
-    if (expanded.has(eventKey)) {
-      expanded.delete(eventKey);
-    } else {
-      expanded.add(eventKey);
-    }
-    collapsed.delete(eventKey);
-    this.state.expandedActivityEvents = expanded;
-    this.state.collapsedActivityEvents = collapsed;
-    this.render();
+    const expanded = this.state.expandedActivityEvents;
+    if (!expanded.delete(eventKey)) expanded.add(eventKey);
+    this.render(true);
   }
 
   private startPaneResize(handle: string | undefined, event: PointerEvent): void {
@@ -3138,10 +3182,11 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     return this.options.root.querySelector<T>(selector)?.value ?? "";
   }
 
-  private render(): void {
+  private render(keepActivityPosition = false): void {
     if (this.destroyed) {
       return;
     }
+    const restoreActivity = captureActivityScroll(this.options.root, keepActivityPosition);
     const scrollPositions = captureShellScrollPositions(this.options.root);
     const title = this.options.title ?? "OpenSymphony";
     // Dispose whenever the upcoming render will not include the Knowledge
@@ -3186,6 +3231,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     `);
     this.bindEvents();
     restoreShellScrollPositions(this.options.root, scrollPositions);
+    restoreActivity();
   }
 
   private renderViewContent(): string {
@@ -4230,30 +4276,24 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     const diff = this.state.runDiff
       ? renderFileDiff(this.state.runDiff, this.state.runCodeOutline, (symbolKey, path) => this.runCodeDeepLink(symbolKey || undefined, path))
       : "";
-    const activity = renderRunActivity(
-      this.state.runEvents,
-      this.state.expandedActivityEvents,
-      this.state.collapsedActivityEvents,
-    );
     const showingDiff = this.state.evidenceView === "diff";
     const showingActivity = this.state.evidenceView === "activity";
     const content = showingDiff
-      ? diff || `<div class="os-empty">Select a changed file to view its diff</div>`
-      : activity;
+      ? `<div class="os-run-section"><h3>Selected Diff</h3>${diff || '<div class="os-empty">Select a changed file to view its diff</div>'}</div>`
+      : `<div class="os-activity-pane">${renderRunActivity(run, this.state.runEvents, this.state.expandedActivityEvents)}</div>`;
     return panel(
       "Inspector",
       `
-        ${this.renderHistory("task")}
-        <div class="os-segmented" data-testid="evidence-toggle">
-          <button type="button" class="${showingDiff ? "is-selected" : ""}" data-evidence-view="diff">Diff</button>
-          <button type="button" class="${showingActivity ? "is-selected" : ""}" data-evidence-view="activity">Activity</button>
+        <div class="os-evidence-toolbar">
+          ${this.renderHistory("task")}
+          <div class="os-segmented" data-testid="evidence-toggle">
+            <button type="button" class="${showingDiff ? "is-selected" : ""}" aria-pressed="${showingDiff}" data-evidence-view="diff">Diff</button>
+            <button type="button" class="${showingActivity ? "is-selected" : ""}" aria-pressed="${showingActivity}" data-evidence-view="activity">Activity</button>
+          </div>
         </div>
-        <div class="os-run-section">
-          <h3>${showingDiff ? "Selected Diff" : "Conversation Activity"}</h3>
-          ${content}
-        </div>
+        ${content}
       `,
-      "os-run-evidence-panel",
+      showingActivity ? "os-run-evidence-panel os-activity-inspector" : "os-run-evidence-panel",
     );
   }
 
@@ -5157,14 +5197,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
         this.onLowerRowResizeKey(handle.dataset.rowResizer, event as KeyboardEvent);
       });
     });
-    this.options.root.querySelectorAll<HTMLElement>("[data-activity-toggle]").forEach((button) => {
-      this.listen(button, "activity-toggle", "click", () => {
-        const eventKey = button.dataset.activityToggle;
-        if (eventKey) {
-          this.toggleActivityEvent(eventKey);
-        }
-      });
-    });
+    this.bindActivity();
     this.options.root.querySelectorAll<HTMLElement>("[data-testid='run-action-button']").forEach((button) => {
       this.listen(button, "run-action-button", "click", () => {
         const action = button.dataset.action as RunAction | undefined;
@@ -6064,7 +6097,6 @@ const shellScrollSelectors = [
   '[data-tg-pane-body="done"]',
   '[data-tg-pane-body="current"]',
   '[data-tg-pane-body="backlog"]',
-  ".os-run-activity",
 ] as const;
 
 // Capture by (selector, index): some selectors match more than one element
@@ -6305,215 +6337,6 @@ function graphSurfaceSummary(view: GraphPaneView): string {
     case "code":
       return "Repository symbols, structure, and diff context";
   }
-}
-
-function renderRunActivity(
-  events: RunEvent[] | null,
-  expandedActivityEvents: Set<string>,
-  collapsedActivityEvents: Set<string>,
-): string {
-  if (events === null) {
-    return `<div class="os-run-activity os-empty" data-testid="run-activity">Loading conversation activity</div>`;
-  }
-  if (events.length === 0) {
-    return `<div class="os-run-activity os-empty" data-testid="run-activity">No recent activity</div>`;
-  }
-  const sorted = sortEventsNewestFirst(events);
-  const lifecycle = renderActivityLifecycleIndicator(sorted);
-  const visibleEvents = sorted.filter(shouldRenderActivityMessage);
-  if (visibleEvents.length === 0) {
-    return `<div class="os-run-activity" data-testid="run-activity">${lifecycle}<div class="os-empty">No message activity</div></div>`;
-  }
-  const items = visibleEvents
-    .map((event, index) => {
-      const eventKey = activityEventKey(event);
-      const expanded = expandedActivityEvents.has(eventKey)
-        || (index === 0 && !collapsedActivityEvents.has(eventKey));
-      return `
-      <div class="os-activity-entry os-activity-entry-${escapeAttr(activityClassName(event.kind))}" data-testid="run-activity-entry" data-event-kind="${escapeAttr(event.kind)}" data-event-id="${escapeAttr(event.event_id)}">
-        ${renderActivityEvent(event, eventKey, expanded)}
-      </div>
-    `;
-    })
-    .join("");
-  return `<div class="os-run-activity" data-testid="run-activity">${lifecycle}${items}</div>`;
-}
-
-function renderActivityEvent(event: RunEvent, eventKey: string, expanded: boolean): string {
-  const body = eventDisplaySummary(event).trim();
-  const preview = body ? compactActivityText(body) : "";
-  return `
-    <div class="os-activity-row">
-      <div class="os-activity-meta">
-        <span>${escapeHtml(formatEventTime(event.happened_at))}</span>
-        <strong>${escapeHtml(event.kind)}</strong>
-        ${preview ? `<span class="os-activity-separator">-</span><span class="os-activity-preview" title="${escapeAttr(preview)}">${escapeHtml(preview)}</span>` : ""}
-      </div>
-      ${body ? `
-        <button type="button" class="os-activity-toggle" data-activity-toggle="${escapeAttr(eventKey)}" aria-expanded="${expanded ? "true" : "false"}" aria-label="${expanded ? "Collapse" : "Expand"} ${escapeAttr(event.kind)} event">
-          <span aria-hidden="true">${expanded ? "v" : ">"}</span>
-        </button>
-      ` : ""}
-    </div>
-    ${body && expanded ? `<pre class="os-activity-detail">${escapeHtml(body)}</pre>` : ""}
-  `;
-}
-
-function renderActivityLifecycleIndicator(events: RunEvent[]): string {
-  const lifecycleEvents = events
-    .map((event) => ({ event, state: activityLifecycleState(event) }))
-    .filter((entry): entry is { event: RunEvent; state: "started" | "completed" } => Boolean(entry.state));
-  if (lifecycleEvents.length === 0) {
-    return "";
-  }
-  const latest = lifecycleEvents[0]!;
-  const started = lifecycleEvents.filter((entry) => entry.state === "started").length;
-  const completed = lifecycleEvents.filter((entry) => entry.state === "completed").length;
-  const latestLabel = latest.state === "started" ? "Working" : "Settled";
-  return `
-    <div class="os-activity-lifecycle" data-testid="activity-lifecycle">
-      <span>${escapeHtml(formatEventTime(latest.event.happened_at))}</span>
-      <strong>${latestLabel}</strong>
-      <em>${started} started, ${completed} completed</em>
-    </div>
-  `;
-}
-
-function shouldRenderActivityMessage(event: RunEvent): boolean {
-  if (activityLifecycleState(event) !== null) return false;
-  return !isTelemetryEventKind(event.kind);
-}
-
-function isTelemetryEventKind(kind: string): boolean {
-  return kind === "codex.thread/tokenUsage/updated" || kind === "codex.turn/diff/updated";
-}
-
-function activityLifecycleState(event: RunEvent): "started" | "completed" | null {
-  const normalized = `${event.kind} ${event.summary}`
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-  if (/\bitem started\b|\bturn started\b/.test(normalized)) {
-    return "started";
-  }
-  if (/\bitem completed\b|\bturn completed\b/.test(normalized)) {
-    return "completed";
-  }
-  return null;
-}
-
-function sortEventsNewestFirst(events: RunEvent[]): RunEvent[] {
-  return [...events].sort((a, b) => {
-    const timeDiff = eventTimeValue(b) - eventTimeValue(a);
-    if (timeDiff !== 0) return timeDiff;
-    const sequenceDiff = b.sequence - a.sequence;
-    if (sequenceDiff !== 0) return sequenceDiff;
-    return b.event_id.localeCompare(a.event_id);
-  });
-}
-
-function eventTimeValue(event: RunEvent): number {
-  const parsed = Date.parse(event.happened_at);
-  return Number.isNaN(parsed) ? 0 : parsed;
-}
-
-function activityEventKey(event: RunEvent): string {
-  return event.event_id || `${event.sequence}:${event.happened_at}:${event.kind}`;
-}
-
-function compactActivityText(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
-}
-
-function eventDisplaySummary(event: RunEvent): string {
-  const payloadText = eventPayloadText(event);
-  if (payloadText && isGenericEventSummary(event)) {
-    return payloadText;
-  }
-  if (isGenericEventSummary(event)) {
-    return "";
-  }
-  if (event.kind === "ActionEvent" && payloadText && payloadText !== event.summary) {
-    return `${event.summary}: ${payloadText}`;
-  }
-  return event.summary;
-}
-
-function isGenericEventSummary(event: RunEvent): boolean {
-  const summary = event.summary.trim().toLowerCase();
-  return summary === ""
-    || summary === event.kind.toLowerCase()
-    || summary === "action"
-    || summary === "tool call"
-    || summary === "tool result";
-}
-
-function eventPayloadText(event: RunEvent): string | null {
-  const payloads = [event.payload, event.raw_payload];
-  for (const payload of payloads) {
-    const text = actionPayloadText(payload) ?? observationPayloadText(payload);
-    if (text) {
-      return text;
-    }
-  }
-  return null;
-}
-
-function actionPayloadText(value: unknown): string | null {
-  const record = objectRecord(value);
-  if (!record) {
-    return null;
-  }
-  const action = objectRecord(record.action);
-  const argumentsRecord = objectRecord(record.arguments);
-  const summary = stringField(record, "summary");
-  const tool = stringField(record, "tool_name") ?? stringField(action, "tool_name");
-  const detail = stringField(record, "message")
-    ?? stringField(action, "message")
-    ?? stringField(record, "command")
-    ?? stringField(action, "command")
-    ?? stringField(argumentsRecord, "command")
-    ?? stringField(record, "thought")
-    ?? stringField(action, "thought");
-
-  if (summary && detail && summary !== detail) {
-    return `${summary}: ${detail}`;
-  }
-  if (detail && tool && detail !== tool) {
-    return `${tool}: ${detail}`;
-  }
-  return detail ?? summary ?? tool ?? null;
-}
-
-function observationPayloadText(value: unknown): string | null {
-  const record = objectRecord(value);
-  if (!record) {
-    return null;
-  }
-  const observation = objectRecord(record.observation);
-  const content = stringField(record, "content") ?? stringField(observation, "content");
-  const preview = stringField(record, "preview") ?? stringField(record, "summary");
-  const tool = stringField(record, "tool_name") ?? stringField(observation, "tool_name");
-  return content ?? preview ?? tool ?? null;
-}
-
-function objectRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
-function stringField(record: Record<string, unknown> | null, field: string): string | null {
-  const value = record?.[field];
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function activityClassName(kind: string): string {
-  return kind
-    .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
-    .replace(/[^a-zA-Z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .toLowerCase() || "event";
 }
 
 function formatEventTime(value: string): string {
@@ -7998,19 +7821,7 @@ function appShellStyles(): string {
     .os-segmented { display: inline-flex; width: fit-content; gap: 4px; padding: 3px; border: 1px solid #d8dee4; border-radius: 7px; background: #fbfcfd; margin-bottom: 12px; }
     .os-segmented button { min-height: 28px; padding: 4px 10px; border-color: transparent; background: transparent; }
     .os-segmented button.is-selected { border-color: #39708f; background: #e7f1f5; font-weight: 600; }
-    .os-run-activity { display: grid; gap: 6px; }
-    .os-activity-lifecycle { min-height: 34px; display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 8px; align-items: center; border-radius: 6px; padding: 7px 9px; background: #eef3f8; color: #536170; font-size: 12px; }
-    .os-activity-lifecycle span { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; color: #667788; }
-    .os-activity-lifecycle strong { color: #23566f; }
-    .os-activity-lifecycle em { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-style: normal; }
-    .os-activity-entry { display: grid; gap: 7px; align-items: start; border: 1px solid #d8dee4; border-radius: 6px; padding: 8px; background: #f8fafc; font-size: 12px; }
-    .os-activity-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; min-width: 0; }
-    .os-activity-meta { display: flex; gap: 6px; align-items: baseline; min-width: 0; overflow: hidden; }
-    .os-activity-entry span { color: #667788; white-space: nowrap; }
-    .os-activity-entry strong { color: #39708f; white-space: nowrap; }
-    .os-activity-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #27313a; }
     .os-activity-toggle { width: 24px; height: 24px; min-height: 24px; padding: 0; border-radius: 999px; display: inline-grid; place-items: center; font-size: 13px; line-height: 1; }
-    .os-activity-detail { margin: 0; max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid #d8dee4; border-radius: 5px; padding: 8px; background: #ffffff; font-size: 12px; line-height: 1.35; }
     .os-knowledge-graph { display: grid; gap: 10px; }
     .os-knowledge-status { display: grid; gap: 3px; border: 1px solid #d8dee4; border-radius: 6px; padding: 9px 10px; background: #f8fafc; }
     .os-knowledge-status strong { color: #23566f; }
@@ -8297,14 +8108,6 @@ function appShellStyles(): string {
       .os-node-state-backlog { background: #1e293b; color: #cbd5e1; }
       .os-node-state-todo, .os-node-state-idle { background: #164e63; color: #a5f3fc; }
       .os-node-state-neutral { background: #111820; color: #cbd5e1; border-color: #2a3440; }
-      .os-activity-entry { background: #111820; border-color: #2a3440; }
-      .os-activity-lifecycle { background: #1f2a35; color: #94a3b3; }
-      .os-activity-lifecycle span { color: #94a3b3; }
-      .os-activity-lifecycle strong { color: #8bd0e6; }
-      .os-activity-entry span { color: #94a3b3; }
-      .os-activity-entry strong { color: #5ca0b8; }
-      .os-activity-preview { color: #d9e2ea; }
-      .os-activity-detail { background: #0c1116; border-color: #2a3440; color: #d9e2ea; }
       .os-pane-resizer span { background: #344454; }
       .os-pane-resizer:hover span, .os-pane-resizer:focus-visible span { background: #5ca0b8; }
       .os-knowledge-map { background: #111820; box-shadow: inset 0 0 0 1px rgba(92, 160, 184, 0.16); }
@@ -8330,5 +8133,6 @@ function appShellStyles(): string {
       .os-plan-graph-node-sub { fill: #94a3b3; }
       .os-plan-graph-node-selected rect { fill: #18303a; stroke: #5ca0b8; }
     }
+    ${activityStyles}
   `;
 }

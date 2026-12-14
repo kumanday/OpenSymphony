@@ -219,6 +219,7 @@ pub struct OpenHandsLlmFrontMatter {
     pub model: Option<String>,
     pub api_key_env: Option<String>,
     pub base_url_env: Option<String>,
+    pub stream: Option<bool>,
     pub credential_mode: Option<String>,
     pub subscription: Option<OpenHandsSubscriptionCredentialFrontMatter>,
     #[serde(flatten)]
@@ -401,6 +402,7 @@ pub struct OpenHandsLlmConfig {
     pub model: Option<String>,
     pub api_key_env: Option<String>,
     pub base_url_env: Option<String>,
+    pub stream: Option<bool>,
     pub credential_mode: String,
     pub subscription: Option<OpenHandsSubscriptionCredentialConfig>,
     pub options: BTreeMap<String, serde_yaml::Value>,

@@ -446,6 +446,8 @@ pub struct ConversationLaunchProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_base_url_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_stream: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_subscription: Option<ConversationLaunchSubscriptionProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condenser: Option<ConversationLaunchCondenserProfile>,
@@ -542,6 +544,7 @@ impl ConversationLaunchProfile {
                 .llm
                 .as_ref()
                 .and_then(|llm| llm.base_url_env.clone()),
+            llm_stream: conversation.agent.llm.as_ref().and_then(|llm| llm.stream),
             llm_subscription: conversation
                 .agent
                 .llm
@@ -637,7 +640,7 @@ impl ConversationLaunchProfile {
             usage_id: None,
             extra_headers: None,
             litellm_extra_body: None,
-            stream: None,
+            stream: self.llm_stream,
         })
     }
 
@@ -3670,7 +3673,7 @@ impl IssueSessionRunner {
                 }
                 Ok(Ok(Some(event))) => {
                     observe_event(observer, &event);
-                    tracker.record_event(timestamp_ms_from_datetime(event.timestamp));
+                    tracker.record_event(timestamp_ms_from_datetime(Utc::now()));
                     if let Some(status) = session.stream.state_mirror().execution_status() {
                         tracker
                             .record_status_change(status, timestamp_ms_from_datetime(Utc::now()));
@@ -4394,8 +4397,31 @@ fn observe_event<O>(observer: &mut O, event: &EventEnvelope)
 where
     O: IssueSessionObserver,
 {
+    // SDK timestamps can be offset-free server-local times. The stream has
+    // already ordered and deduplicated the wire events. Compare the local
+    // receipt time with route and liveness timestamps on the same clock.
+    let observed_at = timestamp_ms_from_datetime(Utc::now());
+    // These transient frames only carry visible text to Activity. Reasoning
+    // fields and empty stream boundaries stay out of the public snapshot.
+    if event.kind == "StreamingDeltaEvent" {
+        if let Some(content) = event
+            .payload
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            observer.on_runtime_event(
+                observed_at,
+                Some(event.id.clone()),
+                Some(event.kind.clone()),
+                Some(content.to_owned()),
+                None,
+            );
+        }
+        return;
+    }
     observer.on_runtime_event(
-        timestamp_ms_from_datetime(event.timestamp),
+        observed_at,
         Some(event.id.clone()),
         Some(event.kind.clone()),
         Some(summarize_event(event)),
@@ -4545,6 +4571,7 @@ fn runtime_event_payload(event: &EventEnvelope) -> Value {
         KnownEvent::Action(action) => {
             let mut body = json!({
                 "action_id": action.action_id,
+                "tool_call_id": event.payload.get("tool_call_id"),
                 "tool_name": action.tool_name,
                 "message": action.message,
             });
@@ -4558,6 +4585,9 @@ fn runtime_event_payload(event: &EventEnvelope) -> Value {
         }
         KnownEvent::Observation(observation) => json!({
             "observation_id": observation.observation_id,
+            "action_id": event.payload.get("action_id"),
+            "tool_call_id": event.payload.get("tool_call_id"),
+            "is_error": event.payload.pointer("/observation/is_error"),
             "tool_name": observation.tool_name,
             "exit_code": observation.exit_code,
             "preview": observation.text_preview,
@@ -4576,7 +4606,7 @@ fn runtime_event_payload(event: &EventEnvelope) -> Value {
         KnownEvent::Message(message) => json!({
             "role": message.role,
             "preview": message.text_preview,
-            "content": event.payload.get("content").cloned().unwrap_or(Value::Null),
+            "content": event.payload.pointer("/llm_message/content").or_else(|| event.payload.get("content")).cloned().unwrap_or(Value::Null),
         }),
         KnownEvent::Unknown(unknown) => json!({
             "kind": unknown.kind,
@@ -4845,6 +4875,83 @@ mod tests {
     }
 
     #[test]
+    fn openhands_activity_preserves_visible_content_and_tool_correlation() {
+        let old = Utc::now() - chrono::Duration::hours(5);
+        let message = EventEnvelope::new(
+            "msg",
+            old,
+            "agent",
+            "MessageEvent",
+            json!({
+                "llm_message": {"role":"assistant","content":[{"type":"text","text":"split"},{"type":"text","text":" text"}]}
+            }),
+        );
+        let action = EventEnvelope::new(
+            "act",
+            old,
+            "agent",
+            "ActionEvent",
+            json!({
+                "tool_name":"terminal", "tool_call_id":"call", "action":{"command":"cargo test"}
+            }),
+        );
+        let result = EventEnvelope::new(
+            "obs",
+            old,
+            "environment",
+            "ObservationEvent",
+            json!({
+                "action_id":"act","tool_name":"terminal","tool_call_id":"call",
+                "observation":{"content":[{"type":"text","text":"failed"}],"exit_code":1, "is_error":true}
+            }),
+        );
+        assert_eq!(summarize_event(&message), "assistant: split text");
+        assert_eq!(runtime_event_payload(&message)["role"], "assistant");
+        assert_eq!(summarize_event(&action), "terminal: cargo test");
+        let output = runtime_event_payload(&result);
+        assert_eq!(
+            output["action_id"],
+            runtime_event_payload(&action)["action_id"]
+        );
+        assert_eq!(output["tool_call_id"], "call");
+        assert_eq!(output["exit_code"], 1);
+        assert_eq!(output["is_error"], true);
+
+        #[derive(Default)]
+        struct Observer(Vec<(TimestampMs, Option<String>, Option<Value>)>);
+        impl IssueSessionObserver for Observer {
+            fn on_runtime_event(
+                &mut self,
+                at: TimestampMs,
+                _: Option<String>,
+                _: Option<String>,
+                summary: Option<String>,
+                payload: Option<Value>,
+            ) {
+                self.0.push((at, summary, payload));
+            }
+        }
+        let mut observer = Observer::default();
+        let start = timestamp_ms_from_datetime(Utc::now());
+        for content in [None, Some(""), Some(" text")] {
+            observe_event(
+                &mut observer,
+                &EventEnvelope::new(
+                    "delta",
+                    old,
+                    "agent",
+                    "StreamingDeltaEvent",
+                    json!({"content":content,"reasoning_content":"private"}),
+                ),
+            );
+        }
+        assert_eq!(observer.0.len(), 1);
+        assert!(observer.0[0].0 >= start);
+        assert_eq!(observer.0[0].1.as_deref(), Some(" text"));
+        assert!(observer.0[0].2.is_none());
+    }
+
+    #[test]
     fn reconciliation_forwards_every_new_event_in_cache_order() {
         let timestamp = Utc::now();
         let events = vec![
@@ -5004,6 +5111,7 @@ mod tests {
             llm_credential_mode: "api_key".to_owned(),
             llm_api_key_env: None,
             llm_base_url_env: None,
+            llm_stream: None,
             llm_subscription: None,
             condenser: None,
             agent_tools: None,
@@ -5051,6 +5159,7 @@ mod tests {
             llm_credential_mode: "openai_subscription".to_string(),
             llm_api_key_env: None,
             llm_base_url_env: None,
+            llm_stream: None,
             llm_subscription: Some(ConversationLaunchSubscriptionProfile {
                 vendor: "openai".to_string(),
                 access_token_env: "OPENHANDS_OPENAI_SUBSCRIPTION_ACCESS_TOKEN".to_string(),

@@ -960,6 +960,7 @@ fn default_openhands_llm_config() -> OpenHandsLlmConfig {
         model: Some(DEFAULT_OPENHANDS_LLM_MODEL.to_owned()),
         api_key_env: None,
         base_url_env: None,
+        stream: None,
         credential_mode: OPENHANDS_LLM_CREDENTIAL_MODE_API_KEY.to_owned(),
         subscription: None,
         options: BTreeMap::new(),
@@ -1094,8 +1095,16 @@ fn resolve_openhands_llm<E: Environment>(
         });
     }
 
+    if subscription.is_some() && llm.stream == Some(false) {
+        return Err(WorkflowConfigError::InvalidField {
+            field: "openhands.conversation.agent.llm.stream",
+            message: "openai_subscription requires streaming".to_owned(),
+        });
+    }
+
     Ok(OpenHandsLlmConfig {
         model: Some(model),
+        stream: llm.stream,
         api_key_env: normalize_optional_literal(&llm.api_key_env),
         base_url_env: normalize_optional_literal(&llm.base_url_env),
         credential_mode,

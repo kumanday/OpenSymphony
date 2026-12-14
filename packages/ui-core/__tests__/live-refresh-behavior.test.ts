@@ -417,3 +417,162 @@ describe("live refresh vs. user navigation", () => {
     await handle.destroy();
   });
 });
+
+describe("conversation activity", () => {
+  // Real run pages have newest-first sequence numbers and can include
+  // several notifications for one item with the same wall clock time.
+  function page(...entries: [string, string, string, Record<string, unknown>?][]): RunEventPage {
+    return {
+      schema_version: schemaVersionV1(),
+      run_id: "RUN-A",
+      events: entries.reverse().map(([id, method, summary, params], index) => ({
+        sequence: index + 1,
+        event_id: id,
+        happened_at: "2025-09-01T00:00:05Z",
+        kind: "codex." + method,
+        summary,
+        payload: { method, params: { turnId: "turn", ...params } },
+      })),
+    };
+  }
+
+  it("updates a single message and command in place while preserving an expanded step", async () => {
+    const transport = buildGatedTransport();
+    const item = { id: "cmd", type: "commandExecution", command: "RAW_PRIVATE" };
+    const start: Parameters<typeof page> = [
+      ["msg", "item/agentMessage/delta", "Codex assistant: I’ll run `cargo test`."],
+      ["turn", "item/started", "Codex command: /bin/zsh -lc 'cargo test'", { item }],
+      ["cmd", "item/commandExecution/outputDelta", "Codex command output: first", { delta: "RAW_PRIVATE" }],
+      ["thought", "item/reasoning/summaryTextDelta", "Codex event: item/reasoning/summaryTextDelta"],
+    ];
+    const events = jest.spyOn(transport, "runEvents").mockResolvedValue(page(...start));
+    const { root, handle } = await mountApp(transport);
+    try {
+      const driver = handle as unknown as { refreshActivity(): Promise<void> };
+      root.querySelector<HTMLButtonElement>("[data-evidence-view='activity']")!.click();
+      const log = root.querySelector<HTMLElement>("[role=log]")!;
+      const rows = () => Array.from(log.querySelectorAll("[data-event-id]"), el => el.getAttribute("data-event-id"));
+      expect(rows()).toEqual(["msg", "cmd"]);
+      expect(log.querySelector("code")?.textContent).toBe("cargo test");
+      expect(log.textContent).not.toMatch(/first|codex\.|RAW_PRIVATE/i);
+      const command = log.querySelector<HTMLButtonElement>("[data-activity-toggle]")!;
+      expect(command.textContent).toContain("Running");
+      command.click();
+      command.focus();
+      expect(log.querySelector("pre")?.textContent).toBe("first");
+      const reads = transport.taskGraphReads;
+      events.mockResolvedValue(page(
+        ...start,
+        ["cmd", "item/commandExecution/outputDelta", "Codex command output: first\nsecond"],
+        ["turn", "item/completed", "Codex command: cargo test", { item: { ...item, exitCode: 1 } }],
+        ["next", "item/agentMessage/delta", "Codex assistant: Checking"],
+      ));
+      await driver.refreshActivity();
+      expect(transport.taskGraphReads).toBe(reads);
+      expect(rows()).toEqual(["msg", "cmd", "next"]);
+      expect(document.activeElement).toBe(command);
+      expect(command.textContent).toContain("Failed (exit 1)");
+      expect(command.getAttribute("aria-expanded")).toBe("true");
+      expect(log.querySelector("pre")?.textContent).toBe("first\nsecond");
+      const message = log.querySelector("[data-event-id=next]")!;
+
+      events.mockResolvedValue(page(
+        ["next", "item/agentMessage/delta", "Codex assistant: Checking"],
+        ["turn", "item/completed", "Codex assistant: **Checked** <img src=x>", { item: { id: "next", type: "agentMessage", text: "RAW_PRIVATE" } }],
+      ));
+      await driver.refreshActivity();
+      expect(rows()).toEqual(["next"]);
+      expect(log.querySelector("[data-event-id=next]")).toBe(message);
+      expect(message.querySelector("strong")?.textContent).toBe("Checked");
+      expect(message.textContent).toBe("Checked <img src=x>");
+      expect(log.querySelector("img")).toBeNull();
+    } finally {
+      await handle.destroy();
+    }
+  });
+
+  it("polls only an open Activity pane and reads older output previews without exposing raw payloads", async () => {
+    const transport = buildGatedTransport();
+    const { root, handle } = await mountApp(transport);
+    const item = { id: "old", type: "commandExecution", command: "RAW_PRIVATE" };
+    const events = jest.spyOn(transport, "runEvents").mockResolvedValue(page(
+      ["turn", "item/started", "Codex event: item/started", { item }],
+      ["old", "item/commandExecution/outputDelta", "Codex command output: first"],
+      ["old", "item/commandExecution/outputDelta", "Codex command output: token=[redacted]"],
+      ["turn", "item/completed", "Codex event: item/completed", { item }],
+    ));
+    jest.useFakeTimers();
+    try {
+      await jest.advanceTimersByTimeAsync(750);
+      expect(events).not.toHaveBeenCalled();
+      root.querySelector<HTMLButtonElement>("[data-evidence-view='activity']")!.click();
+      await jest.advanceTimersByTimeAsync(750);
+      expect(events).toHaveBeenCalledTimes(1);
+      const log = root.querySelector<HTMLElement>(".os-run-activity")!;
+      expect(log.querySelectorAll("[data-activity-toggle]")).toHaveLength(1);
+      expect(log.textContent).not.toMatch(/RAW_PRIVATE|first|codex|token=/i);
+      log.querySelector<HTMLButtonElement>("button")!.click();
+      expect(log.querySelector("pre")?.textContent).toBe("first\ntoken=[redacted]");
+      events.mockRejectedValueOnce(new Error("offline"));
+      await jest.advanceTimersByTimeAsync(750);
+      expect(log.querySelector("pre")?.textContent).toBe("first\ntoken=[redacted]");
+      events.mockResolvedValue(page(
+        ["turn", "item/completed", "Codex command: echo hello\nhello", { item }],
+      ));
+      await jest.advanceTimersByTimeAsync(750);
+      expect(log.querySelector(".os-activity-preview")?.textContent).toBe("echo hello");
+      expect(log.querySelector("pre")?.textContent).toBe("hello");
+      root.querySelector<HTMLButtonElement>("[data-evidence-view='diff']")!.click();
+      await jest.advanceTimersByTimeAsync(750);
+      expect(events).toHaveBeenCalledTimes(3);
+    } finally {
+      jest.useRealTimers();
+      await handle.destroy();
+    }
+  });
+
+  it("follows new output, keeps a reader's position, and ignores a late reply after leaving Activity", async () => {
+    const transport = buildGatedTransport();
+    const events = jest.spyOn(transport, "runEvents");
+    const { root, handle } = await mountApp(transport);
+    try {
+      const driver = handle as unknown as { refreshActivity(): Promise<void> };
+      root.querySelector<HTMLButtonElement>("[data-evidence-view='activity']")!.click();
+      const log = root.querySelector<HTMLElement>(".os-run-activity")!;
+      const jump = root.querySelector<HTMLButtonElement>("[data-activity-latest]")!;
+      let height = 400;
+      let top = 200;
+      Object.defineProperties(log, {
+        scrollHeight: { get: () => height + (log.textContent?.includes("New text") ? 100 : 0) },
+        clientHeight: { value: 200 },
+        scrollTop: { get: () => top, set: value => { top = Math.min(value, log.scrollHeight - 200); } },
+      });
+      events.mockResolvedValue(page(["msg", "item/agentMessage/delta", "Codex assistant: New text"]));
+      await driver.refreshActivity();
+      expect(top).toBe(300);
+      expect(jump.hidden).toBe(true);
+      log.scrollTop = 40;
+      log.dispatchEvent(new Event("scroll"));
+      expect(jump.hidden).toBe(false);
+      height = 550;
+      events.mockResolvedValue(page(["msg", "item/agentMessage/delta", "Codex assistant: New text arrived"]));
+      await driver.refreshActivity();
+      expect(top).toBe(40);
+      jump.click();
+      expect(top).toBe(450);
+      expect(jump.hidden).toBe(true);
+
+      let resolve!: (value: RunEventPage) => void;
+      events.mockReturnValueOnce(new Promise<RunEventPage>(done => { resolve = done; }));
+      const pending = driver.refreshActivity();
+      root.querySelector<HTMLButtonElement>("[data-evidence-view='diff']")!.click();
+      resolve(page(["late", "item/agentMessage/delta", "Codex assistant: Late response"]));
+      await pending;
+      expect(root.querySelector("[data-testid='file-diff']")).not.toBeNull();
+      expect(root.textContent).not.toContain("Late response");
+      expect(root.querySelector(".os-run-activity")).toBeNull();
+    } finally {
+      await handle.destroy();
+    }
+  });
+});

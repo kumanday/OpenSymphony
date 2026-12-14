@@ -59,6 +59,27 @@ names under `env_refs`; do not put values in the file or arguments. Omit
 `auth` when the CLI's existing login is sufficient. An explicit `auth.method_id`
 must be advertised by the agent.
 
+For Claude Code and Antigravity, these profile entries go under
+`acp.profiles`. Select one name in `routing.harness_profile` and set
+`routing.harness` to `acp`. Replace the executable paths with local ones.
+
+```yaml
+claude:
+  command: /absolute/path/to/claude-agent-acp
+  args: []
+  permissions: { mode: operator }
+antigravity:
+  command: /absolute/path/to/agy
+  args: [acp]
+  permissions: { mode: operator }
+```
+
+The [Claude Agent ACP adapter](https://github.com/agentclientprotocol/claude-agent-acp)
+can use an installed Claude Code CLI via `CLAUDE_CODE_EXECUTABLE`.
+Antigravity exposes its own [ACP server](https://antigravity.google/docs/cli/acp/).
+The [desktop activity check](acp-live-qualification.md#desktop-activity-check)
+describes the versions and operations tested.
+
 With `permissions.mode: operator`, a live TUI, web, or desktop client must be
 available to answer permission requests. `deny` selects an offered one-time
 rejection; `allow_once` selects an offered one-time approval for a trusted

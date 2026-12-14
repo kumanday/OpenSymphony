@@ -92,7 +92,26 @@ enum RunWake {
     Server(Result<io::Result<()>, tokio::task::JoinError>),
     OperatorCommand(Box<crate::opensymphony_gateway::OperatorCommand>),
     OperatorUpdate,
+    ActivityTick,
     TrackerTick,
+}
+
+struct RunTimers {
+    tracker: tokio::time::Interval,
+    activity: tokio::time::Interval,
+}
+
+impl RunTimers {
+    fn new(poll_interval: Duration) -> Self {
+        let mut tracker = interval(poll_interval);
+        tracker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // Batch streaming notifications independently of Linear. The first
+        // tracker tick is immediate, so only check the queue after one batch.
+        let batch = Duration::from_millis(500);
+        let mut activity = tokio::time::interval_at(tokio::time::Instant::now() + batch, batch);
+        activity.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        Self { tracker, activity }
+    }
 }
 
 struct OperatorDeliveryCompleted {
@@ -148,14 +167,15 @@ async fn next_run_wake(
         crate::opensymphony_gateway::OperatorCommand,
     >,
     operator_update_notify: &tokio::sync::Notify,
-    ticker: &mut tokio::time::Interval,
+    timers: &mut RunTimers,
 ) -> RunWake {
     tokio::select! {
         _ = shutdown_task => RunWake::Shutdown,
         result = server_task => RunWake::Server(result),
         Some(command) = operator_commands_rx.recv() => RunWake::OperatorCommand(Box::new(command)),
         _ = operator_update_notify.notified() => RunWake::OperatorUpdate,
-        _ = ticker.tick() => RunWake::TrackerTick,
+        _ = timers.tracker.tick() => RunWake::TrackerTick,
+        _ = timers.activity.tick() => RunWake::ActivityTick,
     }
 }
 
@@ -1382,8 +1402,7 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
         .await;
 
     let poll_interval = Duration::from_millis(runtime.workflow.config.polling.interval_ms);
-    let mut ticker = interval(poll_interval);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut timers = RunTimers::new(poll_interval);
 
     loop {
         // Only wait for the next event inside select. Scheduler mutations can
@@ -1393,7 +1412,7 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
             &mut server_task,
             &mut operator_commands_rx,
             &operator_update_notify,
-            &mut ticker,
+            &mut timers,
         )
         .await;
         match wake {
@@ -1473,7 +1492,8 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
                     }
                 }
             },
-            RunWake::OperatorUpdate => {
+            RunWake::ActivityTick if !scheduler.worker().has_pending_updates() => continue,
+            RunWake::OperatorUpdate | RunWake::ActivityTick => {
                 while let Ok(completed) = operator_deliveries_rx.try_recv() {
                     let result = scheduler
                         .complete_operator_response(&completed.interaction, completed.delivered);
@@ -1483,12 +1503,12 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
                 let snapshot = match scheduler.drain_worker_updates(observed_at).await {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
-                        warn!(%error, "operator worker update failed");
+                        warn!(%error, "worker update failed");
                         push_recent_event(
                             &mut recent_events,
                             RecentEventKind::Warning,
                             None,
-                            format!("operator worker update failed: {error}"),
+                            format!("worker update failed: {error}"),
                             Utc::now(),
                         );
                         scheduler.snapshot(observed_at)
@@ -2358,13 +2378,36 @@ mod tests {
         assert_eq!(running_state_refresh_interval_override(Some("soon")), None);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn activity_tick_batches_worker_updates_without_advancing_tracker_poll() {
+        let mut timers = RunTimers::new(Duration::from_secs(30));
+        let (_tx, mut commands) = tokio::sync::mpsc::channel(1);
+        let notify = tokio::sync::Notify::new();
+        let mut server = tokio::spawn(std::future::pending::<io::Result<()>>());
+        let mut shutdown = tokio::spawn(std::future::pending::<io::Result<()>>());
+        let start = timers.tracker.tick().await;
+        let wake = next_run_wake(
+            &mut shutdown,
+            &mut server,
+            &mut commands,
+            &notify,
+            &mut timers,
+        )
+        .await;
+        assert!(matches!(wake, RunWake::ActivityTick));
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+        assert_eq!(timers.tracker.tick().await - start, Duration::from_secs(30));
+        server.abort();
+        shutdown.abort();
+    }
+
     #[tokio::test]
     async fn pending_operator_flush_allows_worker_wake_and_shutdown() {
         use crate::opensymphony_gateway_schema::approval::{
             OperatorInteraction, OperatorInteractionKind,
         };
 
-        let mut ticker = interval(Duration::from_secs(300));
+        let mut timers = RunTimers::new(Duration::from_secs(300));
         let (_commands_tx, mut commands_rx) = tokio::sync::mpsc::channel(1);
         let notify = Arc::new(tokio::sync::Notify::new());
         let (delivered_tx, mut delivered_rx) = tokio::sync::mpsc::channel(1);
@@ -2380,7 +2423,7 @@ mod tests {
                 &mut server_task,
                 &mut commands_rx,
                 &notify,
-                &mut ticker,
+                &mut timers,
             )
             .await,
             RunWake::TrackerTick
@@ -2424,7 +2467,7 @@ mod tests {
                     &mut server_task,
                     &mut commands_rx,
                     &notify,
-                    &mut ticker,
+                    &mut timers,
                 ),
             )
             .await
@@ -2441,7 +2484,7 @@ mod tests {
                     &mut server_task,
                     &mut commands_rx,
                     &notify,
-                    &mut ticker,
+                    &mut timers,
                 ),
             )
             .await
@@ -2468,7 +2511,7 @@ mod tests {
             OperatorAnswer, OperatorInteraction, OperatorInteractionKind,
         };
 
-        let mut ticker = interval(Duration::from_secs(300));
+        let mut timers = RunTimers::new(Duration::from_secs(300));
         let (commands_tx, mut commands_rx) = tokio::sync::mpsc::channel(1);
         let operator_notify = Arc::new(tokio::sync::Notify::new());
         let mut server_task = tokio::spawn(std::future::pending::<io::Result<()>>());
@@ -2479,7 +2522,7 @@ mod tests {
                 &mut server_task,
                 &mut commands_rx,
                 &operator_notify,
-                &mut ticker,
+                &mut timers,
             )
             .await,
             RunWake::TrackerTick
@@ -2531,7 +2574,7 @@ mod tests {
             &mut server_task,
             &mut commands_rx,
             &operator_notify,
-            &mut ticker,
+            &mut timers,
         )
         .await;
         let second = next_run_wake(
@@ -2539,7 +2582,7 @@ mod tests {
             &mut server_task,
             &mut commands_rx,
             &operator_notify,
-            &mut ticker,
+            &mut timers,
         )
         .await;
         assert!(matches!(
@@ -2561,7 +2604,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_queued_during_tick_wakes_after_tick_completes() {
-        let mut ticker = interval(Duration::from_secs(300));
+        let mut timers = RunTimers::new(Duration::from_secs(300));
         let (_commands_tx, mut commands_rx) = tokio::sync::mpsc::channel(1);
         let operator_notify = tokio::sync::Notify::new();
         let mut server_task = tokio::spawn(std::future::pending::<io::Result<()>>());
@@ -2576,7 +2619,7 @@ mod tests {
                 &mut server_task,
                 &mut commands_rx,
                 &operator_notify,
-                &mut ticker,
+                &mut timers,
             )
             .await,
             RunWake::TrackerTick
@@ -2597,7 +2640,7 @@ mod tests {
                 &mut server_task,
                 &mut commands_rx,
                 &operator_notify,
-                &mut ticker,
+                &mut timers,
             )
             .await,
             RunWake::Shutdown

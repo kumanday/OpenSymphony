@@ -32,6 +32,9 @@ shutdown remain responsive during that wait. An in-flight decision excludes a
 duplicate response.
 Worker callback reports wake that actor for immediate application and snapshot
 publication, independently of the tracker polling interval.
+Every 500 ms the actor also checks the worker queue for streaming activity.
+When updates are waiting, it drains them and publishes a snapshot through
+the same path. This check leaves the tracker poll schedule unchanged.
 The run loop selects an event before mutating scheduler state, so a newly
 arriving callback or operator command cannot cancel an in-progress tick.
 Pending interactions are discarded on completion, cancellation, expiry, or

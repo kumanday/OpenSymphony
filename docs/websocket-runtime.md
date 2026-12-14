@@ -96,6 +96,18 @@ Use it for:
 - `execution_status` change tracking
 - live snapshot updates without extra REST calls
 
+## 3.4 Streaming activity
+
+The SDK sends transient `StreamingDeltaEvent` frames over the WebSocket.
+Activity uses the visible `content` field and skips empty or reasoning-only
+frames. The final assistant `MessageEvent` replaces the provisional text.
+After reconnect the durable message can stand alone.
+
+The event cache orders and deduplicates frames using the wire timestamp and
+event ID. SDK timestamps can omit the UTC offset. For scheduler activity
+and idle timeouts, the observer uses local receipt time so the timestamps
+share the clock used for dispatch.
+
 ## 4. WebSocket-first attachment algorithm
 
 Use this sequence whenever attaching to a conversation, both fresh and existing.

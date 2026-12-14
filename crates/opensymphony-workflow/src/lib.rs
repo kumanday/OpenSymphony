@@ -1896,6 +1896,7 @@ openhands:
       llm:
         model: ${LLM_MODEL}
         base_url_env: OPENHANDS_BASE_URL
+        stream: true
 ---
 {{ issue.identifier }}
 "#,
@@ -1917,6 +1918,17 @@ openhands:
                 .as_ref()
                 .and_then(|llm| llm.base_url_env.as_deref()),
             Some("OPENHANDS_BASE_URL")
+        );
+        assert_eq!(
+            resolved
+                .extensions
+                .openhands
+                .conversation
+                .agent
+                .llm
+                .as_ref()
+                .and_then(|llm| llm.stream),
+            Some(true)
         );
     }
 

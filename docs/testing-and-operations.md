@@ -373,6 +373,10 @@ Current implemented checks:
 The web and desktop clients both mount the shared `OpenSymphonyApp` shell from `@opensymphony/ui-core` against the same `GatewayTransport` interface, so remote parity is structural. Implemented checks:
 
 - app-shell mount smoke (`packages/ui-core/__tests__/app-shell.test.ts`): status, task graph, run detail, evidence, profile, and failed-connection rendering
+- `packages/ui-core/__tests__/live-refresh-behavior.test.ts` checks chronological activity, command expansion, focus, scroll following and late replies after switching to Diff.
+- `packages/ui-core/__tests__/activity-items.test.ts` covers OpenHands action/result pairing, final-message replacement, ACP plans, tool updates and message boundaries.
+- `python3 scripts/validation/openhands-activity.py` runs the pinned SDK server against a local streaming model fixture and checks the resulting gateway events. Install the pinned environment with `tools/openhands-server/install.sh` first. The test uses a disposable workspace and a local tracker.
+- The [ACP activity checks](acp-live-qualification.md#desktop-activity-check) use authenticated Claude Code and Antigravity processes.
 - auth-aware placeholder states (`packages/ui-core/__tests__/auth-states.test.ts`): unauthenticated (sign-in), unauthorized (access denied), forbidden (access forbidden), organization/project selection placeholders, and local `auth_modes:["none"]` gateways rendering the dashboard with no login gate; recovery when the gateway later permits a read
 - remote web/desktop parity (`packages/ui-core/__tests__/remote-parity.test.ts`): the shell renders the same core dashboard metrics, task graph nodes, run detail, planning workspace, and stream events in both `mode:"web"` and `mode:"desktop"` against an identical fixture transport
 - gateway error classification (`packages/api-client/__tests__/gateway-errors.test.ts`): `HttpGatewayTransport` maps HTTP 401/403 (including a 403 with an explicit `error_code:"unauthorized"` body signal) to a classified `GatewayRequestError`, and `authStateFromError` maps it to an `AuthState` from `@opensymphony/gateway-schema`

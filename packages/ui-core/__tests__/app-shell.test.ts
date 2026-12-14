@@ -805,28 +805,29 @@ describe("OpenSymphonyApp mount", () => {
     (root.querySelector("[data-evidence-view='activity']") as HTMLButtonElement).click();
     await flushUntil(() => root.querySelector(".os-run-evidence-panel [data-testid='run-activity']") !== null);
     expect(root.querySelector(".os-run-evidence-panel [data-testid='run-activity']")).not.toBeNull();
-    expect(root.querySelector("[data-testid='activity-lifecycle']")?.textContent).toContain("1 started, 1 completed");
+    expect(root.querySelector("[data-testid='activity-lifecycle']")?.textContent).toBe("Working");
     const activityEntries = Array.from(root.querySelectorAll("[data-testid='run-activity-entry']"));
     expect(activityEntries.map((entry) => entry.getAttribute("data-event-id"))).toEqual([
-      "evt-observation",
       "evt-action",
+      "evt-observation",
     ]);
     const activity = root.querySelector("[data-testid='run-activity']");
     expect(activity?.textContent).not.toContain("codex.thread/tokenUsage/updated");
     expect(activity?.textContent).not.toContain("codex.turn/diff/updated");
     expect(activity?.textContent).not.toContain("Codex token usage");
     expect(activity?.textContent).not.toContain("Codex diff updated");
-    expect(root.querySelector(".os-activity-entry-action-event .os-activity-preview")?.textContent).toBe("terminal: npm test -- apps/desktop");
-    expect(root.querySelector(".os-activity-entry-action-event .os-activity-detail")).toBeNull();
-    expect(root.querySelector(".os-activity-entry-observation-event .os-activity-meta strong")?.textContent).toBe("ObservationEvent");
-    expect(root.querySelector(".os-activity-entry-observation-event .os-activity-preview")?.textContent).toContain("Second line stays hidden");
-    expect(root.querySelector(".os-activity-entry-observation-event .os-activity-detail")?.textContent).toContain("Second line stays hidden until expanded.");
-
-    (root.querySelector(".os-activity-entry-observation-event [data-activity-toggle]") as HTMLButtonElement).click();
-    await flushUntil(
-      () => root.querySelector(".os-activity-entry-observation-event .os-activity-detail") === null,
-    );
-    expect(root.querySelector(".os-activity-entry-observation-event [data-activity-toggle]")?.getAttribute("aria-expanded")).toBe("false");
+    expect(activityEntries[0].querySelector(".os-activity-preview")?.textContent).toBe("npm test -- apps/desktop");
+    expect(activity?.querySelector(".os-activity-detail")).toBeNull();
+    const result = activityEntries[1];
+    expect(result.querySelector(".os-activity-verb")?.textContent).toBe("Result");
+    expect(result.querySelector(".os-activity-preview")?.textContent).toContain("Second line stays hidden");
+    const toggle = result.querySelector<HTMLButtonElement>("[data-activity-toggle]")!;
+    toggle.click();
+    expect(result.querySelector(".os-activity-detail")?.textContent).toContain("Second line stays hidden until expanded.");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    toggle.click();
+    expect(result.querySelector(".os-activity-detail")).toBeNull();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
 
     (root.querySelector("[data-testid='changed-file-item']") as HTMLButtonElement).click();
     await flushUntil(() => root.querySelector(".os-run-evidence-panel [data-testid='file-diff']") !== null);

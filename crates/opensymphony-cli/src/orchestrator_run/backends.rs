@@ -18,11 +18,10 @@ use crate::opensymphony_cli::{
     memory::{MemoryLiveOverlayGrant, MemoryScopeGrant, MemoryScopeGrantRegistry},
 };
 use crate::opensymphony_codex::{
-    CODEX_APP_SERVER_CONTRACT, CODEX_APP_SERVER_KIND, CodexAppServerAdapter,
+    CODEX_APP_SERVER_CONTRACT, CODEX_APP_SERVER_KIND, CodexActivity, CodexAppServerAdapter,
     CodexAppServerSchemaValidator, CodexContractGeneration, CodexJsonRpcSession,
     JsonRpcRequestEnvelope, NormalizedCodexEvent, NormalizedCodexEventKind,
-    codex_approval_request_from_event, codex_event_summary, normalize_server_notification,
-    turn_status,
+    codex_approval_request_from_event, normalize_server_notification, turn_status,
 };
 use crate::opensymphony_domain::{
     CanonicalRepositoryId, ConversationId, ConversationMetadata, HarnessInterruptReason, IssueId,
@@ -627,14 +626,16 @@ impl IssueSessionObserver for SchedulerObserver {
     }
 
     fn on_conversation_update(&mut self, conversation: &ConversationMetadata) {
-        let worker_id = self.worker_id.clone();
-        let _ = self
-            .updates_tx
-            .send(WorkerUpdate::ConversationMetadataUpdate {
-                worker_id: crate::opensymphony_domain::WorkerId::new(worker_id)
-                    .expect("worker id should remain valid"),
-                conversation: conversation.clone(),
-            });
+        // The periodic OpenHands usage report comes from a manifest without
+        // recent events. Preserve the actor's stream cursor and transcript.
+        let _ = self.updates_tx.send(WorkerUpdate::TokenUsageUpdate {
+            worker_id: crate::opensymphony_domain::WorkerId::new(self.worker_id.clone())
+                .expect("worker id should remain valid"),
+            input_tokens: conversation.input_tokens,
+            output_tokens: conversation.output_tokens,
+            cache_read_tokens: conversation.cache_read_tokens,
+            total_tokens: conversation.total_tokens,
+        });
     }
 }
 
@@ -5717,6 +5718,10 @@ impl RuntimeWorkerBackend {
         self
     }
 
+    pub(super) fn has_pending_updates(&self) -> bool {
+        !self.updates_rx.is_empty()
+    }
+
     pub(super) fn operator_update_notify(&self) -> Arc<Notify> {
         self.operator_update_notify.clone()
     }
@@ -9400,7 +9405,14 @@ async fn read_until_codex_turn_id(
             .ok_or("Codex stdout closed before reporting turn id")?;
         let value: serde_json::Value = serde_json::from_str(&line)
             .map_err(|source| format!("invalid Codex JSON: {source}"))?;
-        let Some(event) = emit_codex_notification(updates_tx, worker_id, issue, run, value) else {
+        let Some(event) = emit_codex_notification(
+            updates_tx,
+            worker_id,
+            issue,
+            run,
+            &mut read_state.activity,
+            value,
+        ) else {
             continue;
         };
         if read_state.pending_terminal.is_none()
@@ -9464,8 +9476,9 @@ struct CodexTerminalOutcome {
     status: RunStatus,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct CodexReadState {
+    activity: CodexActivity,
     pending_terminal: Option<CodexTerminalOutcome>,
     pending_turn_id: Option<String>,
 }
@@ -9492,7 +9505,14 @@ async fn read_response_line(
             reject_codex_json_rpc_error(request_id, &value)?;
             return Ok(value);
         }
-        if let Some(event) = emit_codex_notification(updates_tx, worker_id, issue, run, value) {
+        if let Some(event) = emit_codex_notification(
+            updates_tx,
+            worker_id,
+            issue,
+            run,
+            &mut read_state.activity,
+            value,
+        ) {
             capture_codex_turn_id(&event, &mut read_state.pending_turn_id);
             if read_state.pending_terminal.is_none()
                 && let Some(outcome) = codex_terminal_outcome(&event)
@@ -9598,8 +9618,14 @@ async fn read_until_codex_terminal(
             }
             continue;
         }
-        if let Some(event) = emit_codex_notification(updates_tx, worker_id, issue, run, value)
-            && let Some(outcome) = codex_terminal_outcome(&event)
+        if let Some(event) = emit_codex_notification(
+            updates_tx,
+            worker_id,
+            issue,
+            run,
+            &mut read_state.activity,
+            value,
+        ) && let Some(outcome) = codex_terminal_outcome(&event)
         {
             if codex_interrupt_response_pending(interrupt_responses) {
                 read_state.pending_terminal.get_or_insert(outcome);
@@ -9615,6 +9641,7 @@ fn emit_codex_notification(
     worker_id: &str,
     issue: &NormalizedIssue,
     run: &crate::opensymphony_domain::RunAttempt,
+    activity: &mut CodexActivity,
     value: serde_json::Value,
 ) -> Option<NormalizedCodexEvent> {
     let event = normalize_server_notification(value)?;
@@ -9627,7 +9654,7 @@ fn emit_codex_notification(
         observed_at,
         event_id: event.item_id.clone().or_else(|| event.turn_id.clone()),
         event_kind: Some(format!("codex.{}", event.method)),
-        summary: Some(codex_event_summary(&event)),
+        summary: Some(activity.summary(&event)),
         payload: Some(event.raw.clone()),
     });
     if let Some(usage) = event.token_usage {
@@ -12037,6 +12064,7 @@ mod tests {
             run.worker_id.as_str(),
             &issue,
             &run,
+            &mut CodexActivity::default(),
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "item/permissions/requestApproval",
@@ -12102,6 +12130,7 @@ mod tests {
             run.worker_id.as_str(),
             &issue,
             &run,
+            &mut CodexActivity::default(),
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "item/commandExecution/outputDelta",
@@ -12160,6 +12189,7 @@ mod tests {
             run.worker_id.as_str(),
             &issue,
             &run,
+            &mut CodexActivity::default(),
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "thread/tokenUsage/updated",

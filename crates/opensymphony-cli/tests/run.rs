@@ -191,6 +191,122 @@ async fn run_dispatches_acp_with_exact_cwd_hooks_and_no_openhands() {
     terminate_child(&mut child).await;
 }
 
+// Exercise real agent processes with a synthetic issue and a local tracker.
+// Keep this opt-in. An authenticated ACP prompt can consume model quota.
+#[tokio::test]
+#[ignore = "requires a local agent and an explicit activity test profile"]
+async fn live_agent_activity_reaches_run_events() {
+    let profile = std::env::var("OPENSYMPHONY_TEST_ACTIVITY").expect("select test agent");
+    let (endpoint, route) = match profile.as_str() {
+        "claude" | "antigravity" => {
+            let binary = std::env::var("OPENSYMPHONY_TEST_ACP_BIN").expect("ACP executable");
+            let args = if profile == "antigravity" {
+                "[acp, --disable-telemetry, '--include-default-customizations=false']"
+            } else {
+                "[]"
+            };
+            (
+                "http://127.0.0.1:9".to_owned(),
+                format!(
+                    "routing:\n  harness: acp\n  harness_profile: {profile}\nacp:\n  profiles:\n    {profile}:\n      command: {}\n      args: {args}\n      permissions:\n        mode: deny\n",
+                    json!(binary)
+                ),
+            )
+        }
+        "openhands" => {
+            let port: u16 = std::env::var("OPENSYMPHONY_TEST_AGENT_PORT")
+                .expect("SDK port")
+                .parse()
+                .expect("port");
+            let url = reqwest::Url::parse(
+                &std::env::var("OPENSYMPHONY_TEST_LLM_URL").expect("loopback fixture URL"),
+            )
+            .expect("valid fixture URL");
+            assert_eq!(url.host_str(), Some("127.0.0.1"));
+            assert_eq!(url.scheme(), "http");
+            (format!("http://127.0.0.1:{port}"), "  conversation:\n    agent:\n      llm:\n        model: openai/gpt-4o-mini\n        stream: true\n        api_key_env: OPENHANDS_API_KEY\n        base_url_env: OPENSYMPHONY_TEST_LLM_URL\n      tools:\n        - name: terminal\n".to_owned())
+        }
+        _ => panic!("unknown activity test profile"),
+    };
+    let linear = MockLinearGraphqlServer::start_with_active_issue().await;
+    let project = TempDir::new().expect("project");
+    let bind = reserve_socket_addr();
+    write_project_files_with_workflow_extra(
+        project.path(),
+        linear.base_url(),
+        &endpoint,
+        format!("control_plane:\n  bind: {bind}\nmemory:\n  auto_capture: false\n  serve: false\n"),
+        &format!(
+            "{route}agent:\n  max_turns: 1\npolling:\n  interval_ms: 300000\nhooks:\n  after_create: 'echo orchid-73 > activity-sample.txt'\n"
+        ),
+    );
+    let workflow = project.path().join("WORKFLOW.md");
+    let text = std::fs::read_to_string(&workflow).expect("workflow");
+    std::fs::write(&workflow, text.replace("Run the scheduler.", "Read only activity-sample.txt in the current issue workspace with the file read tool. Reply with just the contents. Do not modify anything, use other tools, or inspect other files.")).expect("workflow prompt");
+    write_memory_config(project.path());
+    let mut child = spawn_run_child(project.path(), &[]);
+    let workspace = project.path().join("var/workspaces/COE-429");
+    let deadline = Instant::now() + Duration::from_secs(100);
+    let mut kinds = std::collections::BTreeSet::new();
+    let mut seen_text = false;
+    let mut seen_tool = false;
+    let mut succeeded = false;
+    let mut seen_result = false;
+    let mut seen_stream = false;
+    while Instant::now() < deadline {
+        if let Ok(response) =
+            reqwest::get(format!("http://{bind}/api/v1/runs/COE-429/events")).await
+            && let Ok(window) = response.json::<Value>().await
+            && let Some(events) = window["events"].as_array()
+        {
+            let mut answer = String::new();
+            for event in events.iter().rev() {
+                let kind = event["kind"].as_str().unwrap_or_default();
+                kinds.insert(kind.to_string());
+                if kind == "acp.agent_message_chunk"
+                    || (kind == "MessageEvent" && event["payload"]["role"] == "assistant")
+                {
+                    answer.push_str(event["summary"].as_str().unwrap_or_default());
+                }
+                seen_tool |= matches!(kind, "ActionEvent" | "acp.tool_call");
+                seen_stream |= kind == "StreamingDeltaEvent";
+                seen_result |= (kind == "ObservationEvent" && event["payload"]["exit_code"] == 0)
+                    || (kind == "acp.tool_call_update"
+                        && event["payload"]["status"] == "completed");
+            }
+            seen_text |= answer.contains("orchid-73");
+        }
+        if let Ok(raw) = std::fs::read_to_string(workspace.join(".opensymphony/run.json"))
+            && let Ok(run) = serde_json::from_str::<Value>(&raw)
+        {
+            if matches!(
+                run["status"].as_str(),
+                Some("failed" | "cancelled" | "preparation_failed")
+            ) && run["pending_retry"] != true
+            {
+                break;
+            }
+            succeeded |= run["status"] == "succeeded" || run["retry_reason"] == "continuation";
+            if succeeded && seen_text && seen_tool && seen_result {
+                break;
+            }
+        }
+        if child.try_wait().expect("run status").is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(125)).await;
+    }
+    terminate_child(&mut child).await;
+    println!("{profile}: succeeded={succeeded} tool={seen_tool} reply={seen_text} kinds={kinds:?}");
+    assert!(succeeded && seen_tool && seen_result && seen_text);
+    if profile == "openhands" {
+        assert!(
+            seen_stream,
+            "expected transient SDK text before the final message"
+        );
+    }
+}
+
 // Manual qualification: these tests require locally authenticated vendor CLIs.
 // They drive the same tracked-issue `opensymphony run` route as the fake peer.
 #[tokio::test]

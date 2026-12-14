@@ -297,6 +297,31 @@ in one terminal and `cargo run` from `apps/desktop/src-tauri` in another.
 Plain `cargo run` rebuilds and reads the current `apps/desktop/dist` bundle; it
 does not start Vite.
 
+## Following a run
+
+Select a task and open **Inspector → Activity**. Read from top to bottom.
+Assistant messages and plans grow in place. Expand a command to inspect its
+output. Failed commands show their exit code when available. Scroll up to
+read earlier steps and choose **Jump to latest** to resume following.
+
+Activity shows the gateway's recent window of up to 50 events. Older records
+can leave the window during a run. While a running task's Activity pane is
+open and the document is visible, the shared desktop and web shell checks
+the run events every 750 ms. It skips overlapping reads and keeps the last
+successful window through transient read failures. The full dashboard
+refresh remains on its own schedule.
+
+OpenHands streams visible text when the provider and the conversation
+[enable streaming](openhands-agent-server.md#activity-in-the-inspector).
+The Inspector pairs observations with their actions by ID. For [ACP
+profiles](acp.md#configure-a-local-agent), it combines text chunks and
+updates the same tool step from pending through completion. Expand a step
+to read the result text supplied by the agent. A provider can omit that
+text or send the entire answer in a single chunk.
+
+Use `?fixtures` in the desktop development server to inspect the transcript
+for VIZ-101 without connecting to a daemon.
+
 ## Code Graph production smoke
 
 For an empty Code Graph store, launch the normal desktop shell, open Graph, and

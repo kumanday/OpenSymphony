@@ -918,7 +918,8 @@ pub fn normalize_server_notification(raw: Value) -> Option<NormalizedCodexEvent>
         turn_id: string_param(&params, "turnId")
             .or_else(|| nested_string_param(&params, &["turn", "id"]))
             .or_else(|| nested_string_param(&params, &["turn", "turnId"])),
-        item_id: string_param(&params, "itemId"),
+        item_id: string_param(&params, "itemId")
+            .or_else(|| nested_string_param(&params, &["item", "id"])),
         message_delta: string_param(&params, "delta"),
         token_usage: codex_token_usage(&params),
         raw,
@@ -1179,6 +1180,125 @@ fn codex_event_journal_kind_and_summary(event: &NormalizedCodexEvent) -> (EventK
     (kind, codex_event_summary(event))
 }
 
+// Runtime activity is a rolling snapshot. The journal still describes each
+// individual notification. Keep the raw fragments local to this reader so
+// redaction sees words (including credentials) split across notifications.
+const ACTIVITY_BYTES: usize = 8192;
+type ActivityKey = (Option<String>, String);
+
+pub(crate) struct CodexActivity {
+    streams: lru::LruCache<ActivityKey, String>,
+}
+
+impl Default for CodexActivity {
+    fn default() -> Self {
+        Self {
+            streams: lru::LruCache::new(
+                std::num::NonZeroUsize::new(32).expect("positive capacity"),
+            ),
+        }
+    }
+}
+
+fn codex_delta(event: &NormalizedCodexEvent) -> Option<&str> {
+    if let Some(delta) = event.message_delta.as_deref() {
+        return Some(delta);
+    }
+    let params = event.raw.get("params")?;
+    match event.kind {
+        NormalizedCodexEventKind::CommandExecutionOutputDelta => {
+            ["delta", "output", "stdout", "stderr", "text", "content"]
+                .iter()
+                .find_map(|key| params.get(key)?.as_str())
+                .or_else(|| params.pointer("/output/delta")?.as_str())
+                .or_else(|| params.pointer("/output/text")?.as_str())
+        }
+        NormalizedCodexEventKind::PlanDelta => params.get("text")?.as_str(),
+        _ => None,
+    }
+}
+
+impl CodexActivity {
+    pub(crate) fn summary(&mut self, event: &NormalizedCodexEvent) -> String {
+        let Some(id) = event.item_id.as_ref() else {
+            return codex_event_summary(event);
+        };
+        let key = (event.turn_id.clone(), id.clone());
+        let label = match event.kind {
+            NormalizedCodexEventKind::AgentMessageDelta => "assistant",
+            NormalizedCodexEventKind::PlanDelta => "plan",
+            NormalizedCodexEventKind::CommandExecutionOutputDelta => "command output",
+            NormalizedCodexEventKind::ItemStarted | NormalizedCodexEventKind::ItemCompleted => {
+                self.streams.pop(&key);
+                return activity_item_summary(event).unwrap_or_else(|| codex_event_summary(event));
+            }
+            _ => return codex_event_summary(event),
+        };
+        let Some(delta) = codex_delta(event) else {
+            return codex_event_summary(event);
+        };
+        let text = self.streams.get_or_insert_mut(key, String::new);
+        if text.len() <= ACTIVITY_BYTES {
+            // Keep one extra UTF-8 character to detect truncation.
+            let end = delta.floor_char_boundary(ACTIVITY_BYTES + 4 - text.len());
+            text.push_str(&delta[..end]);
+        }
+        format!("Codex {label}: {}", activity_preview(text))
+    }
+}
+
+fn activity_item_summary(event: &NormalizedCodexEvent) -> Option<String> {
+    let item = event.raw.pointer("/params/item")?;
+    let (label, field) = match item.get("type")?.as_str()? {
+        "commandExecution" => ("command", "command"),
+        "agentMessage" => ("assistant", "text"),
+        "plan" => ("plan", "text"),
+        "mcpToolCall" | "dynamicToolCall" => ("tool", "tool"),
+        "fileChange" => {
+            let changes = item.get("changes")?.as_array()?;
+            let path = changes.first()?.get("path")?.as_str()?;
+            let suffix = if changes.len() > 1 {
+                format!(" +{}", changes.len() - 1)
+            } else {
+                String::new()
+            };
+            return Some(format!(
+                "Codex file: {}{suffix}",
+                bounded_redacted_preview(path)?
+            ));
+        }
+        _ => return None,
+    };
+    let text = item.get(field)?.as_str()?;
+    let preview = if field == "text" {
+        activity_preview(text)
+    } else {
+        bounded_redacted_preview(text)?
+    };
+    // Some commands only report output on completion. The command preview
+    // is a single line, followed by the bounded result when available.
+    if field == "command"
+        && event.kind == NormalizedCodexEventKind::ItemCompleted
+        && let Some(output) = item.get("aggregatedOutput").and_then(Value::as_str)
+        && !output.is_empty()
+    {
+        return Some(format!(
+            "Codex command: {preview}\n{}",
+            activity_preview(output)
+        ));
+    }
+    Some(format!("Codex {label}: {preview}"))
+}
+
+fn activity_preview(text: &str) -> String {
+    let end = text.floor_char_boundary(ACTIVITY_BYTES);
+    let mut preview = redacted_text(&text[..end], true);
+    if end < text.len() {
+        preview.push_str("...");
+    }
+    preview
+}
+
 pub fn codex_event_summary(event: &NormalizedCodexEvent) -> String {
     match event.kind {
         NormalizedCodexEventKind::ThreadStarted => format!(
@@ -1225,33 +1345,11 @@ pub fn codex_event_summary(event: &NormalizedCodexEvent) -> String {
             .and_then(bounded_redacted_preview)
             .map(|preview| format!("Codex assistant: {preview}"))
             .unwrap_or_else(|| format!("Codex event: {}", event.method)),
-        NormalizedCodexEventKind::CommandExecutionOutputDelta => {
-            let params = event.raw.get("params").unwrap_or(&Value::Null);
-            event
-                .message_delta
-                .clone()
-                .or_else(|| {
-                    first_string_param(
-                        params,
-                        &["delta", "output", "stdout", "stderr", "text", "content"],
-                    )
-                })
-                .or_else(|| nested_string_param(params, &["output", "delta"]))
-                .or_else(|| nested_string_param(params, &["output", "text"]))
-                .as_deref()
-                .and_then(bounded_redacted_preview)
-                .map(|preview| format!("Codex command output: {preview}"))
-                .unwrap_or_else(|| format!("Codex event: {}", event.method))
-        }
-        NormalizedCodexEventKind::PlanDelta => event
-            .message_delta
-            .as_deref()
-            .or_else(|| {
-                event
-                    .raw
-                    .get("params")
-                    .and_then(|params| params.get("text").and_then(Value::as_str))
-            })
+        NormalizedCodexEventKind::CommandExecutionOutputDelta => codex_delta(event)
+            .and_then(bounded_redacted_preview)
+            .map(|preview| format!("Codex command output: {preview}"))
+            .unwrap_or_else(|| format!("Codex event: {}", event.method)),
+        NormalizedCodexEventKind::PlanDelta => codex_delta(event)
             .and_then(bounded_redacted_preview)
             .map(|preview| format!("Codex plan: {preview}"))
             .unwrap_or_else(|| format!("Codex event: {}", event.method)),
@@ -1342,6 +1440,11 @@ fn number_param(params: &Value, keys: &[&str]) -> Option<u64> {
 const CODEX_SUMMARY_PREVIEW_CHARS: usize = 160;
 
 fn bounded_redacted_preview(raw: &str) -> Option<String> {
+    let preview = redacted_text(raw, false);
+    (!preview.is_empty()).then(|| truncate_chars(&preview, CODEX_SUMMARY_PREVIEW_CHARS))
+}
+
+fn redacted_text(raw: &str, preserve_layout: bool) -> String {
     let cleaned = raw
         .chars()
         .map(|character| {
@@ -1352,13 +1455,20 @@ fn bounded_redacted_preview(raw: &str) -> Option<String> {
             }
         })
         .collect::<String>();
-    let words = cleaned.split_whitespace().collect::<Vec<_>>();
-    if words.is_empty() {
-        return None;
-    }
-
-    let mut redacted = Vec::with_capacity(words.len());
-    for word in words {
+    let mut redacted = String::new();
+    let mut rest = cleaned.as_str();
+    while !rest.is_empty() {
+        let trimmed = rest.trim_start();
+        if preserve_layout {
+            redacted.push_str(&rest[..rest.len() - trimmed.len()]);
+        } else if !redacted.is_empty() && !trimmed.is_empty() {
+            redacted.push(' ');
+        }
+        if trimmed.is_empty() {
+            break;
+        }
+        let word = &trimmed[..trimmed.find(char::is_whitespace).unwrap_or(trimmed.len())];
+        rest = &trimmed[word.len()..];
         let lower = word.to_ascii_lowercase();
         if let Some(index) = word.find(':') {
             let key = word[..index]
@@ -1367,24 +1477,21 @@ fn bounded_redacted_preview(raw: &str) -> Option<String> {
                 })
                 .to_ascii_lowercase();
             if key == "authorization" || secret_key(&key) {
-                redacted.push(format!("{}:[redacted]", &word[..index]));
+                redacted.push_str(&word[..index]);
+                redacted.push_str(":[redacted]");
                 break;
             }
         }
         let bare_key = lower
             .trim_matches(|character: char| !character.is_ascii_alphanumeric() && character != '_');
         if bare_key == "authorization" || secret_key(bare_key) {
-            redacted.push(word.to_string());
-            redacted.push("[redacted]".to_string());
+            redacted.push_str(word);
+            redacted.push_str(" [redacted]");
             break;
         }
-        redacted.push(redact_inline_secret(word));
+        redacted.push_str(&redact_inline_secret(word));
     }
-
-    Some(truncate_chars(
-        &redacted.join(" "),
-        CODEX_SUMMARY_PREVIEW_CHARS,
-    ))
+    redacted
 }
 
 fn redact_inline_secret(word: &str) -> String {
@@ -1511,4 +1618,91 @@ pub fn websocket_benchmark_requirements() -> Vec<CodexBenchmarkRequirement> {
             acceptance_signal: "non-loopback exposure remains gated by explicit auth settings",
         },
     ]
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    fn notification(method: &str, params: Value) -> NormalizedCodexEvent {
+        normalize_server_notification(json!({"method": method, "params": params}))
+            .expect("notification")
+    }
+
+    #[test]
+    fn codex_activity_preserves_fragments_and_redacts_across_interleaved_items() {
+        let mut activity = CodexActivity::default();
+        let mut push = |id: &str, delta: &str| {
+            activity.summary(&notification(
+                "item/agentMessage/delta",
+                json!({"itemId": id, "delta": delta}),
+            ))
+        };
+        assert_eq!(push("a", "Verif"), "Codex assistant: Verif");
+        assert_eq!(push("b", "Other"), "Codex assistant: Other");
+        assert_eq!(push("a", "ying"), "Codex assistant: Verifying");
+        push("a", "\n  ");
+        push("a", "token=");
+        assert_eq!(
+            push("a", "private"),
+            "Codex assistant: Verifying\n  token=[redacted]"
+        );
+        assert_eq!(push("b", " text."), "Codex assistant: Other text.");
+        let long = push("c", &"界".repeat(ACTIVITY_BYTES));
+        assert!(long.ends_with("..."));
+        assert!(long.len() <= ACTIVITY_BYTES + "Codex assistant: ...".len());
+        assert_eq!(push("c", "more"), long);
+    }
+
+    #[test]
+    fn codex_activity_includes_redacted_command_results_with_or_without_deltas() {
+        let mut activity = CodexActivity::default();
+        for (params, expected) in [
+            (json!({"itemId":"c", "output":{"delta":"one"}}), "one"),
+            (json!({"itemId":"c", "stdout":"\ntwo"}), "one\ntwo"),
+        ] {
+            let event = notification("item/commandExecution/outputDelta", params);
+            assert_eq!(
+                activity.summary(&event),
+                format!("Codex command output: {expected}")
+            );
+        }
+        let event = notification(
+            "item/completed",
+            json!({"item": {
+                "id":"c", "type":"commandExecution", "command":"check", "aggregatedOutput":"one\ntoken=hidden"
+            }}),
+        );
+        assert_eq!(
+            activity.summary(&event),
+            "Codex command: check\none\ntoken=[redacted]"
+        );
+    }
+
+    #[test]
+    fn codex_activity_uses_nested_item_ids_and_only_previews_display_fields() {
+        let mut activity = CodexActivity::default();
+        let command = notification(
+            "item/started",
+            json!({"turnId": "t", "item": {
+                "id": "cmd", "type": "commandExecution", "command": "check api_key=hidden"
+            }}),
+        );
+        assert_eq!(command.item_id.as_deref(), Some("cmd"));
+        assert_eq!(
+            activity.summary(&command),
+            "Codex command: check api_key=[redacted]"
+        );
+        let completed = notification(
+            "item/completed",
+            json!({"item": {
+                "id": "msg", "type": "agentMessage", "text": "Done.\n\nNext step", "other": "private"
+            }}),
+        );
+        assert_eq!(
+            activity.summary(&completed),
+            "Codex assistant: Done.\n\nNext step"
+        );
+        assert_eq!(completed.raw["params"]["item"]["other"], "private");
+    }
 }

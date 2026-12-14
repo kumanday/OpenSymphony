@@ -574,6 +574,44 @@ pub struct ConversationActivityEvent {
     pub sequence: u64,
 }
 
+const MAX_ACTIVITY_TEXT_BYTES: usize = 8192;
+
+impl ConversationActivityEvent {
+    fn continues_text(&self, kind: &str, id: &str, payload: Option<&Value>) -> bool {
+        if self.kind != kind {
+            return false;
+        }
+        match kind {
+            "StreamingDeltaEvent" => true,
+            "acp.agent_message_chunk" | "acp.user_message_chunk" => {
+                // ACP frame IDs have the form acp-<generation>-<sequence>.
+                let generation = |id: &str| {
+                    id.strip_prefix("acp-")?
+                        .split_once('-')?
+                        .0
+                        .parse::<u64>()
+                        .ok()
+                };
+                generation(&self.event_id) == generation(id)
+                    && self.payload.as_ref().and_then(|p| p.get("messageId"))
+                        == payload.and_then(|p| p.get("messageId"))
+            }
+            _ => false,
+        }
+    }
+}
+
+fn append_activity_text(text: &mut String, fragment: &str) {
+    if text.len() >= MAX_ACTIVITY_TEXT_BYTES {
+        return;
+    }
+    let end = fragment.floor_char_boundary(MAX_ACTIVITY_TEXT_BYTES - text.len());
+    text.push_str(&fragment[..end]);
+    if end < fragment.len() {
+        text.push_str("...");
+    }
+}
+
 impl ConversationMetadata {
     pub fn observe_event(
         &mut self,
@@ -590,19 +628,50 @@ impl ConversationMetadata {
             return;
         }
 
+        let summary = summary.map(|mut text| {
+            if matches!(
+                event_kind.as_deref(),
+                Some("StreamingDeltaEvent" | "acp.agent_message_chunk" | "acp.user_message_chunk")
+            ) && text.len() > MAX_ACTIVITY_TEXT_BYTES
+            {
+                text.truncate(text.floor_char_boundary(MAX_ACTIVITY_TEXT_BYTES));
+                text.push_str("...");
+            }
+            text
+        });
         self.last_event_at = Some(event_at);
         self.last_event_id = event_id.clone();
         self.last_event_kind = event_kind.clone();
         self.last_event_summary = summary.clone();
 
         if let (Some(event_id), Some(event_kind), Some(summary)) = (event_id, event_kind, summary) {
+            // Keep a long streamed message in the rolling activity window.
+            // Use the first frame as its stable row key and the latest frame
+            // as the conversation cursor. Each fragment has a distinct ID.
             if let Some(last) = self.recent_activity.last_mut()
-                && should_coalesce_codex_agent_delta(last, &event_id, &event_kind)
+                && last.continues_text(&event_kind, &event_id, payload.as_ref())
             {
+                append_activity_text(&mut last.summary, &summary);
                 last.happened_at = event_at;
-                last.summary = coalesced_codex_agent_summary(&last.summary, &summary);
                 last.payload = payload;
                 self.last_event_summary = Some(last.summary.clone());
+                return;
+            }
+
+            if let Some(last) = self.recent_activity.last_mut()
+                && last.event_id == event_id
+                && last.kind == event_kind
+                && matches!(
+                    event_kind.as_str(),
+                    "codex.item/agentMessage/delta"
+                        | "codex.item/plan/delta"
+                        | "codex.item/commandExecution/outputDelta"
+                )
+            {
+                last.happened_at = event_at;
+                // The Codex reader supplies a cumulative, redacted preview.
+                last.summary = summary;
+                last.payload = payload;
                 return;
             }
 
@@ -646,48 +715,6 @@ impl ConversationMetadata {
     pub fn add_runtime_seconds(&mut self, seconds: u64) {
         self.runtime_seconds += seconds;
     }
-}
-
-fn should_coalesce_codex_agent_delta(
-    last: &ConversationActivityEvent,
-    event_id: &str,
-    event_kind: &str,
-) -> bool {
-    event_kind == "codex.item/agentMessage/delta"
-        && last.kind == event_kind
-        && last.event_id == event_id
-}
-
-fn coalesced_codex_agent_summary(existing: &str, next: &str) -> String {
-    const PREFIX: &str = "Codex assistant: ";
-    let existing_text = existing.strip_prefix(PREFIX).unwrap_or(existing);
-    let next_text = next.strip_prefix(PREFIX).unwrap_or(next).trim();
-    if next_text.is_empty() {
-        return existing.to_owned();
-    }
-    if existing_text.trim().is_empty() {
-        return format!("{PREFIX}{next_text}");
-    }
-
-    let separator = if codex_delta_needs_space(existing_text, next_text) {
-        " "
-    } else {
-        ""
-    };
-    format!("{PREFIX}{}{separator}{next_text}", existing_text.trim_end())
-}
-
-fn codex_delta_needs_space(existing: &str, next: &str) -> bool {
-    let Some(previous) = existing.chars().rev().find(|ch| !ch.is_whitespace()) else {
-        return false;
-    };
-    let Some(first) = next.chars().next() else {
-        return false;
-    };
-    !matches!(
-        first,
-        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '\'' | '’'
-    ) && !matches!(previous, '(' | '[' | '{' | '/' | '$')
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1190,13 +1217,63 @@ mod tests {
     }
 
     #[test]
+    fn streamed_frames_preserve_boundaries_text_and_a_stable_row_key() {
+        for kind in ["StreamingDeltaEvent", "acp.agent_message_chunk"] {
+            let mut session = conversation();
+            let mut push = |n, part: &str| {
+                session.observe_event(
+                    TimestampMs::new(n),
+                    Some(format!("acp-1-{n}")),
+                    Some(kind.into()),
+                    Some(part.into()),
+                    None,
+                );
+            };
+            push(1, "Verif");
+            push(2, "ying\n  ");
+            for n in 3..103 {
+                push(n, "x");
+            }
+            assert_eq!(session.recent_activity.len(), 1);
+            assert_eq!(session.recent_activity[0].event_id, "acp-1-1");
+            assert_eq!(
+                session.recent_activity[0].summary,
+                format!("Verifying\n  {}", "x".repeat(100))
+            );
+            assert_eq!(session.last_event_id.as_deref(), Some("acp-1-102"));
+        }
+        let mut session = conversation();
+        for (id, message) in [
+            ("acp-1-1", "first"),
+            ("acp-1-2", "second"),
+            ("acp-2-1", "second"),
+        ] {
+            session.observe_event(
+                TimestampMs::new(10),
+                Some(id.into()),
+                Some("acp.agent_message_chunk".into()),
+                Some("界".repeat(4000)),
+                Some(serde_json::json!({"messageId":message})),
+            );
+        }
+        assert_eq!(session.recent_activity.len(), 3);
+        assert!(
+            session
+                .recent_activity
+                .iter()
+                .all(|row| row.summary.ends_with("...")
+                    && row.summary.len() <= MAX_ACTIVITY_TEXT_BYTES + 3)
+        );
+    }
+
+    #[test]
     fn codex_agent_deltas_stream_into_one_activity_row() {
         let mut conversation = conversation();
 
         for (offset, summary) in [
             "Codex assistant: poll",
-            "Codex assistant: is",
-            "Codex assistant: still",
+            "Codex assistant: poll is",
+            "Codex assistant: poll is still",
         ]
         .into_iter()
         .enumerate()
