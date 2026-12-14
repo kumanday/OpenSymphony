@@ -46,3 +46,7 @@ apps/desktop/src-tauri/gen/
 !.opensymphony/memory/memory.yaml
 
 output/
+
+# Python bytecode
+__pycache__/
+*.pyc

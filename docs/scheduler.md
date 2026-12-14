@@ -33,10 +33,14 @@ last_memory_sync: 2026-08-31T00:07:01.084415+00:00
 
 ## Recent changes
 
+- COE-548: Private work item
+- COE-550: Private work item
+- COE-552: Private work item
 - COE-553: Parent Execution Roots And Child Workspace Reuse
 - COE-554: Restart-Safe Parent Integration Controller
 - COE-555: Parent Repair Review And Merge Lifecycle
 - COE-556: Bottom-Up Subtree Cleanup And Recovery
+- COE-557: Private work item
 - COE-566: Implement configurable run matrices and scheduling
 - COE-608: ACP Profiles And Executable Protocol Client
 - COE-609: ACP Session Ownership And Durable Recovery
@@ -48,10 +52,14 @@ last_memory_sync: 2026-08-31T00:07:01.084415+00:00
 
 ## Source refs
 
+- COE-548
+- COE-550
+- COE-552
 - COE-553
 - COE-554
 - COE-555
 - COE-556
+- COE-557
 - COE-566
 - COE-608
 - COE-609

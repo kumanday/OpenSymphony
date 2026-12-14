@@ -376,6 +376,7 @@ evidence](acp-extension-evidence.md).
 - COE-549: Verified Checkouts Instructions And Harness Envelopes
 - COE-550: Per-Instance Memory Catalog And Source Migration
 - COE-551: Scoped Cross-Repository Memory And Leaf Overlays
+- COE-557: Private work item
 - COE-563: Implement task-packet admission and freeze tooling
 - COE-608: ACP Profiles And Executable Protocol Client
 - COE-609: ACP Session Ownership And Durable Recovery
@@ -464,6 +465,7 @@ evidence](acp-extension-evidence.md).
 - COE-549
 - COE-550
 - COE-551
+- COE-557
 - COE-563
 - COE-608
 - COE-609

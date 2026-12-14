@@ -1015,9 +1015,13 @@ checks for changes to the adapter.
 - COE-549: Verified Checkouts Instructions And Harness Envelopes
 - COE-550: Per-Instance Memory Catalog And Source Migration
 - COE-551: Scoped Cross-Repository Memory And Leaf Overlays
+- COE-552: Private work item
 - COE-554: Restart-Safe Parent Integration Controller
 - COE-555: Parent Repair Review And Merge Lifecycle
 - COE-556: Bottom-Up Subtree Cleanup And Recovery
+- COE-557: Private work item
+- COE-558: Private work item
+- COE-608: Private work item
 - COE-609: ACP Session Ownership And Durable Recovery
 - COE-610: ACP Client Callbacks And Session Configuration
 - COE-611: ACP Execution Routing And Worker Integration
@@ -1173,9 +1177,13 @@ checks for changes to the adapter.
 - COE-549
 - COE-550
 - COE-551
+- COE-552
 - COE-554
 - COE-555
 - COE-556
+- COE-557
+- COE-558
+- COE-608
 - COE-609
 - COE-610
 - COE-611

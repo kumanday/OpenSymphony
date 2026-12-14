@@ -120,6 +120,14 @@ current directory set to the issue workspace.
 
 ## Recent changes
 
+- COE-548: Private work item
+- COE-550: Private work item
+- COE-552: Private work item
+- COE-553: Private work item
+- COE-554: Private work item
+- COE-555: Private work item
+- COE-556: Private work item
+- COE-557: Private work item
 - COE-608: ACP Profiles And Executable Protocol Client
 - COE-609: ACP Session Ownership And Durable Recovery
 - COE-610: ACP Client Callbacks And Session Configuration
@@ -130,6 +138,14 @@ current directory set to the issue workspace.
 
 ## Source refs
 
+- COE-548
+- COE-550
+- COE-552
+- COE-553
+- COE-554
+- COE-555
+- COE-556
+- COE-557
 - COE-608
 - COE-609
 - COE-610

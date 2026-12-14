@@ -33,10 +33,14 @@ last_memory_sync: 2026-08-29T03:08:56.598233+00:00
 
 ## Recent changes
 
+- COE-548: Private work item
+- COE-550: Private work item
+- COE-552: Private work item
 - COE-553: Parent Execution Roots And Child Workspace Reuse
 - COE-554: Restart-Safe Parent Integration Controller
 - COE-555: Parent Repair Review And Merge Lifecycle
 - COE-556: Bottom-Up Subtree Cleanup And Recovery
+- COE-557: Private work item
 - COE-562: Implement artifact validation and digest primitives
 - COE-563: Implement task-packet admission and freeze tooling
 - COE-564: Implement verifier execution and outcome records
@@ -53,10 +57,14 @@ last_memory_sync: 2026-08-29T03:08:56.598233+00:00
 
 ## Source refs
 
+- COE-548
+- COE-550
+- COE-552
 - COE-553
 - COE-554
 - COE-555
 - COE-556
+- COE-557
 - COE-562
 - COE-563
 - COE-564

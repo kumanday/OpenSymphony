@@ -407,6 +407,7 @@ graph work; its published mapping remains available for those original issues.
 - COE-478: Harden model profile storage and validation follow-ups
 - COE-479: Codex Debug Session Resume
 - COE-505: Add scheduler-side Codex stdio interrupt channel
+- COE-557: Private work item
 
 ## Source refs
 
@@ -496,5 +497,6 @@ graph work; its published mapping remains available for those original issues.
 - COE-478
 - COE-479
 - COE-505
+- COE-557
 
 <!-- END OPENSYMPHONY MANAGED MEMORY SYNC -->
