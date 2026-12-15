@@ -32,6 +32,9 @@ Recommended CLI commands:
 During restart recovery, `opensymphony run` loads the scheduler-owned
 hierarchy and lease artifact before reconciling terminal workspaces. The
 artifact is an internal durable record; operators should not edit it manually.
+For an in-flight retry, the scheduler restores the saved attempt and retry
+count before resuming the worker or requesting a stop. The workspace stays
+in place until the worker confirms the stop.
 Recovery rebuilds ancestor retention before cleanup, and cleanup remains
 blocked while any owner-identified lease for the checkout generation is active.
 For a captured terminal parent, recovery also resumes its durable subtree

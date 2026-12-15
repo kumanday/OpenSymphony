@@ -5361,6 +5361,27 @@ where
         Ok(true)
     }
 
+    // Both reattachment and cleanup must reconstruct the existing claim
+    // without consuming another retry or dispatching a new worker.
+    fn claim_recovered_run(
+        mut execution: IssueExecution,
+        run: &RunAttempt,
+    ) -> Result<IssueExecution, SchedulerError> {
+        if let Some(attempt) = run.attempt {
+            execution = execution.restore_retry(RetryEntry {
+                issue_id: run.issue_id.clone(),
+                identifier: run.issue_identifier.clone(),
+                attempt,
+                normal_retry_count: run.normal_retry_count,
+                scheduled_at: run.claimed_at,
+                due_at: run.claimed_at,
+                reason: RetryReason::Reconciliation,
+                error: None,
+            })?;
+        }
+        Ok(execution.claim(run.clone())?)
+    }
+
     async fn stop_recovered_run_before_workspace_removal(
         &mut self,
         record: &RecoveryRecord,
@@ -5383,7 +5404,7 @@ where
         .with_repository_binding(recovered_run.repository_binding.clone());
         let mut execution = IssueExecution::new(record.issue.clone(), observed_at);
         execution.attach_workspace(record.workspace.clone())?;
-        execution = execution.claim(run.clone())?.start_running(
+        execution = Self::claim_recovered_run(execution, &run)?.start_running(
             observed_at,
             effective_stall_timeout(self.config.stall_timeout_ms),
             Some(recovered_run.conversation.clone()),
@@ -5814,20 +5835,6 @@ where
         let Some(workspace) = current_execution.workspace().cloned() else {
             return Ok(());
         };
-        let retry = if recovered_run.normal_retry_count > 0 {
-            Some(RetryEntry {
-                issue_id: current_execution.issue().id.clone(),
-                identifier: current_execution.issue().identifier.clone(),
-                attempt: RetryAttempt::new(recovered_run.normal_retry_count)?,
-                normal_retry_count: recovered_run.normal_retry_count,
-                scheduled_at: observed_at,
-                due_at: observed_at,
-                reason: RetryReason::Reconciliation,
-                error: None,
-            })
-        } else {
-            None
-        };
         let recovered_binding = recovered_run
             .repository_binding
             .clone()
@@ -5847,9 +5854,6 @@ where
         let mut execution = current_execution.clone();
         if execution.issue() != &recovery_issue {
             execution.refresh_issue(recovery_issue.clone())?;
-        }
-        if let Some(retry) = retry {
-            execution = execution.restore_retry(retry)?;
         }
         let run = RunAttempt::new(
             recovered_run.worker_id.clone(),
@@ -5874,7 +5878,7 @@ where
             decide_issue_route(&recovery_issue, &self.config)?,
             harness_kind.as_deref(),
         )?;
-        execution = execution.claim(run.clone())?;
+        execution = Self::claim_recovered_run(execution, &run)?;
         let expected_parent_conversation_id = (!recovery_issue.sub_issues.is_empty())
             .then(|| {
                 self.hierarchy_state

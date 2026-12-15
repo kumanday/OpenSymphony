@@ -5677,7 +5677,7 @@ async fn terminal_recovery_does_not_trust_success_before_parent_controller_final
             completed_run: true,
             had_in_flight_run: true,
             pending_retry: false,
-            normal_retry_count: 0,
+            normal_retry_count: 18,
             retry_scheduled_at: None,
             retry_due_at: None,
             retry_reason: None,
@@ -5687,7 +5687,7 @@ async fn terminal_recovery_does_not_trust_success_before_parent_controller_final
             recovered_run: Some(RecoveredRun {
                 worker_id: recovered_worker_id.clone(),
                 conversation: conversation(&recovered_worker_id),
-                normal_retry_count: 0,
+                normal_retry_count: 18,
                 repository_binding: None,
             }),
         }],
@@ -11594,7 +11594,7 @@ async fn unproven_recovery_keeps_workspace_and_worker_until_stop_acknowledges() 
             completed_run: false,
             had_in_flight_run: true,
             pending_retry: false,
-            normal_retry_count: 0,
+            normal_retry_count: 18,
             retry_scheduled_at: None,
             retry_due_at: None,
             retry_reason: None,
@@ -11604,7 +11604,7 @@ async fn unproven_recovery_keeps_workspace_and_worker_until_stop_acknowledges() 
             recovered_run: Some(RecoveredRun {
                 worker_id: recovered_worker_id.clone(),
                 conversation: conversation(&recovered_worker_id),
-                normal_retry_count: 0,
+                normal_retry_count: 18,
                 repository_binding: None,
             }),
         }],
@@ -11639,13 +11639,13 @@ async fn unproven_recovery_keeps_workspace_and_worker_until_stop_acknowledges() 
     assert!(scheduler.worker().launches.is_empty());
     assert_eq!(scheduler.worker().interrupts.len(), 2);
     assert_eq!(scheduler.worker().aborted.len(), 0);
-    assert_eq!(
-        scheduler
-            .execution(&IssueId::new("lin-legacy-stop-pending").expect("issue id"))
-            .expect("old generation should remain tracked")
-            .status(),
-        SchedulerStatus::Running
-    );
+    let execution = scheduler
+        .execution(&IssueId::new("lin-legacy-stop-pending").expect("issue id"))
+        .expect("old generation should remain tracked");
+    assert_eq!(execution.status(), SchedulerStatus::Running);
+    let run = execution.current_run().expect("pending stop retains retry");
+    assert_eq!(run.attempt.map(|attempt| attempt.get()), Some(18));
+    assert_eq!(run.normal_retry_count, 18);
 }
 
 #[tokio::test]
