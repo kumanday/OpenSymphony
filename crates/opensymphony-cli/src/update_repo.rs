@@ -11,6 +11,8 @@ use serde::Deserialize;
 use thiserror::Error;
 use tokio::process::Command;
 
+#[path = "auto_merge.rs"]
+mod auto_merge;
 #[path = "memory_directives.rs"]
 mod memory_directives;
 
@@ -44,14 +46,25 @@ const LEGACY_BRANCH_CONTROL_PHRASES: &[&str] = &[
 ];
 
 #[derive(Debug, Args, Clone)]
+#[command(group(clap::ArgGroup::new("offline").args(["memory_directives", "auto_merge"])))]
 pub struct UpdateArgs {
     #[arg(long, conflicts_with_all = ["target_branch", "code_review"],
         help = "Install v4 memory and handoff instructions in WORKFLOW.md only, offline")]
     memory_directives: bool,
+    #[arg(long, value_enum, value_name = "MODE", conflicts_with_all = ["target_branch", "code_review"],
+        help = "Install the Codex squash gate for develop or disable it locally, offline")]
+    auto_merge: Option<auto_merge::Mode>,
     #[arg(
         long,
-        requires = "memory_directives",
-        help = "Preview the workflow additions without writing files"
+        requires = "auto_merge",
+        value_name = "NAME",
+        help = "Required GitHub Actions check for review-gated mode (repeat for each check)"
+    )]
+    required_check: Vec<String>,
+    #[arg(
+        long,
+        requires = "offline",
+        help = "Preview offline changes without writing files"
     )]
     dry_run: bool,
     #[arg(
@@ -72,12 +85,14 @@ pub struct UpdateArgs {
 
 impl UpdateArgs {
     fn workflow_settings_mode(&self) -> bool {
-        self.target_branch.is_some() || self.code_review.is_some()
+        self.target_branch.is_some() || self.code_review.is_some() || self.auto_merge.is_some()
     }
 }
 
 #[derive(Debug, Error)]
 enum UpdateCommandError {
+    #[error("cannot configure auto-merge: {0}")]
+    GateConflict(&'static str),
     #[error(
         "cannot upgrade WORKFLOW.md: {0}. Resolve the conflict and preview again with `opensymphony update --memory-directives --dry-run`"
     )]
@@ -263,6 +278,9 @@ fn update_workflow_settings(
     }
 
     let workflow_path = current_dir.join("WORKFLOW.md");
+    if let Some(mode) = args.auto_merge {
+        return auto_merge::configure(current_dir, mode, &args.required_check, args.dry_run);
+    }
     if args.memory_directives {
         return memory_directives::upgrade(&workflow_path, args.dry_run);
     }

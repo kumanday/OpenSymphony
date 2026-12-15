@@ -1,0 +1,8 @@
+{
+  "mode": "manual",
+  "required_checks": [
+    "rust",
+    "acp-windows",
+    "typescript"
+  ]
+}

@@ -219,6 +219,11 @@ attempt to disable an existing OpenHands review workflow. If `gh` is
 unavailable, unauthorized, or cannot access Actions, verify or adjust the
 workflow state manually.
 
+For [review-gated squash merges](review-gated-auto-merge.md), verify the
+default branch policy, develop ruleset and repository variable independently.
+Follow the rollback sequence in that guide before changing target branch or
+review provider. The offline installer leaves GitHub settings untouched.
+
 The v4 memory engine uses the LadybugDB library pinned by the workspace.
 Read the [upgrade guide](graph-upgrade.md) before starting an existing
 instance. Back up the capsule tree, configuration and checkpoint together.

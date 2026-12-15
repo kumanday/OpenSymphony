@@ -373,7 +373,7 @@ When changing the pinned OpenHands assumptions, update `docs/sources.md`.
 
 This repository uses an automated AI PR review system. The active provider is
 recorded under `Automated AI PR review` in `WORKFLOW.md`: the OpenHands PR
-Review plugin (current) or Codex code review (see
+Review plugin or Codex code review (see
 `docs/codex-code-review-setup.md`).
 
 ### How it works
@@ -386,10 +386,16 @@ Review plugin (current) or Codex code review (see
   in the closest `AGENTS.md`
 - Every PR receives one clean full-PR scan for the current head and at most eight
   scans total when automated review is active. Stop on a clean no-issues or 👍
-  result; re-trigger only after remediation changes the head. After scan 8, use
+  result for that head. A new head after CI or review remediation needs
+  a new scan within the limit. After scan 8, use
   exact-commit local review instead of scan 9.
 - Reviews focus on correctness, security, and maintainability
-- The AI reviewer is **advisory only** and does not count as a human approval
+- Automated review never counts as a human approval. Manual landing is the
+  default. On opted-in projects the trusted workflow may squash eligible
+  same-repository PRs into `develop` after a clean, verified Codex review
+  and required checks for the same SHA. Follow the
+  [operator guide](docs/review-gated-auto-merge.md) and the readiness procedure
+  in `WORKFLOW.md`. Preserve human holds and keep promotion manual.
 
 ### Repository-specific review guidance
 

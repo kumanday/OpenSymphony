@@ -833,3 +833,121 @@ async fn offline_memory_directives_preserve_custom_workflows_and_refuse_conflict
         assert_eq!(fs::read_to_string(file).expect("read"), original);
     }
 }
+
+#[test]
+fn review_gate_is_offline_opt_in_and_idempotent() {
+    let repo = TempDir::new().expect("project");
+    let root = repo.path();
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_opensymphony"))
+            .arg("update")
+            .args(args)
+            .current_dir(root)
+            .env("PATH", "")
+            .env("OPENSYMPHONY_UPDATE_CRATE_METADATA_URL", "invalid")
+            .output()
+            .expect("start update")
+    };
+    let on = ["--auto-merge", "review-gated"];
+    let off = ["--auto-merge", "manual"];
+    let apply = [
+        "--auto-merge",
+        "review-gated",
+        "--required-check",
+        "rust",
+        "--required-check",
+        "acp-windows",
+        "--required-check",
+        "typescript",
+    ];
+    let workflow = root.join("WORKFLOW.md");
+    let policy = root.join(".github/opensymphony-auto-merge.json");
+    let script = root.join(".github/scripts/review_gate.py");
+    let action = root.join(".github/workflows/review-gated-auto-merge.yml");
+    let text = "Custom prompt\r\nTarget branch: `develop`\r\nActive review provider: `codex`\r\n";
+    fs::write(&workflow, text).expect("workflow");
+    assert!(!run(&apply).status.success());
+    fs::write(root.join("config.yaml"), "memory: {}\n").expect("config");
+    assert!(run(&off).status.success());
+    assert!(!run(&on).status.success());
+    for extra in [
+        ["--required-check", "rust"],
+        ["--required-check", "code-review-clean"],
+        ["--target-branch", "develop"],
+        ["--code-review", "codex"],
+    ] {
+        assert!(!run(&[&apply[..], &extra].concat()).status.success());
+    }
+    for invalid in [
+        text.replace("develop", "main"),
+        text.replace("codex", "none"),
+        format!("{text}{text}"),
+    ] {
+        fs::write(&workflow, &invalid).expect("invalid workflow");
+        assert!(!run(&apply).status.success());
+    }
+    fs::write(&workflow, text).expect("workflow");
+    let preview = run(&[&apply[..], &["--dry-run"]].concat());
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&preview.stdout)
+            .contains("Would update .github/opensymphony-auto-merge.json")
+    );
+    assert!(!root.join(".github").exists());
+    assert_eq!(fs::read_to_string(&workflow).expect("read"), text);
+
+    #[cfg(unix)]
+    {
+        let outside = TempDir::new().expect("outside");
+        std::os::unix::fs::symlink(outside.path(), root.join(".github")).expect("link");
+        assert!(!run(&apply).status.success());
+        assert!(fs::read_dir(outside.path()).expect("read").next().is_none());
+        fs::remove_file(root.join(".github")).expect("remove fixture");
+    }
+    fs::create_dir_all(script.parent().expect("parent")).expect("fixture");
+    fs::write(&script, "local changes").expect("conflict");
+    assert!(!run(&apply).status.success());
+    assert!(!action.exists() && !policy.exists());
+    assert_eq!(fs::read_to_string(&workflow).expect("read"), text);
+    fs::remove_file(&script).expect("resolve");
+
+    let result = run(&apply);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let updated = fs::read_to_string(&workflow).expect("updated");
+    assert!(updated.starts_with(text) && updated.contains("symphony-ready"));
+    assert!(!updated.replace("\r\n", "").contains('\n'));
+    assert_eq!(
+        fs::read_to_string(&script).expect("script"),
+        include_str!("../../../.github/scripts/review_gate.py")
+    );
+    assert_eq!(
+        fs::read_to_string(&action).expect("workflow"),
+        include_str!("../../../.github/workflows/review-gated-auto-merge.yml")
+    );
+    let json = fs::read_to_string(&policy).expect("policy");
+    assert!(json.contains("review-gated") && json.contains("acp-windows"));
+    for args in [&on[..], &apply] {
+        let repeat = run(args);
+        assert!(
+            repeat.status.success()
+                && String::from_utf8_lossy(&repeat.stdout).contains("unchanged.")
+        );
+        assert_eq!(fs::read_to_string(&workflow).expect("read"), updated);
+        assert_eq!(fs::read_to_string(&policy).expect("read"), json);
+    }
+    assert!(run(&off).status.success());
+    assert_eq!(
+        fs::read_to_string(&policy).expect("manual"),
+        json.replace("review-gated", "manual")
+    );
+    assert!(run(&off).status.success());
+    assert!(!root.join(".opensymphony").exists());
+}
