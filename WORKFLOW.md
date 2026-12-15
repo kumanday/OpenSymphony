@@ -437,7 +437,9 @@ Use this only when completion is blocked by missing required tools or missing au
 6.  Re-check all acceptance criteria and close any gaps.
 7.  Before every `git push` attempt, run the required validation for your scope and confirm it passes; if it fails, address issues and rerun until green, then commit and push changes.
 8.  Attach the PR URL to the Linear issue through the repo-local `linear` skill using `attachmentLinkGitHubPR` (preferred) or `attachmentLinkURL` when the target is not a GitHub PR. This is REQUIRED - do not rely on mentioning the PR URL in comments alone. The PR must appear in the issue's Links/Attachments section.
-    - Ensure the GitHub PR has label `symphony` (add it if missing).
+    - Verify the `symphony` label. Only confirmed manual projects without
+      that label may open an unlabeled PR. Follow the push skill when the
+      policy or label availability is uncertain.
     - Do **not** re-trigger AI review when this push created the PR; the PR open already triggered the initial review.
     - A branch update does not itself request a review. Follow the eight-scan
       ledger in the PR feedback sweep protocol.
@@ -562,7 +564,8 @@ For major rework:
   back in the originating thread.
 - PR feedback sweep is complete and no actionable comments remain.
 - PR checks are green, branch is pushed, and PR is linked on the issue.
-- Required PR metadata is present (`symphony` label).
+- The `symphony` label is present, or the project uses manual approval and
+  the label is unavailable.
 
 ## Guardrails
 

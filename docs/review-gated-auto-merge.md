@@ -122,9 +122,12 @@ It never checks out a proposed branch or runs its code or artifacts.
   and a successful job that skipped its review step give no clearance.
 - The gate requires successful completed checks for the head, an active
   ruleset and a clean GitHub merge state. It checks both paths of renames.
-  Changes under `.github/`, shared skills, workflow and agent instructions,
+  Changes under `.github/`, shared skills, workflow and agent instructions
+  (including nested `AGENTS.md` files),
   project config and the gate installer stay manual. Dependabot follows the
-  same rules. A human comment at or after the summary pauses automation.
+  same rules. A human comment or nonempty review summary submitted or edited at
+  or after the Codex result pauses automation. Resume after a fresh review
+  of a remediated commit or hand off to a maintainer.
   Use a hold label for durable intervention. A human may merge manually
   under normal protections or use an authorized exception when a fork,
   unsupported review or scan ceiling precludes the required check.
@@ -136,7 +139,7 @@ It never checks out a proposed branch or runs its code or artifacts.
   rejects more than seven explicit requests in addition to the initial scan.
   It never requests a scan. If the final fix needs local review, hand it off
   for manual landing. Incomplete API evidence, including more than 100
-  comments, labels, latest reviews, threads or check runs, blocks automation.
+  comments, labels, reviews, threads or check runs, blocks automation.
 - The workflow rereads checks, review, labels, head and base before a
   [SHA-bound squash request](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request).
   GitHub enforces the expected head and active rules at merge time. The API

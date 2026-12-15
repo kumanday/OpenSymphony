@@ -51,9 +51,11 @@ description:
 5. Determine the PR state and intended base. Prepare the description and
    complete the checks below before creating or editing a PR.
    - Read `WORKFLOW.md` `Target branch:` and use it as the PR base.
-   - Open a non-draft PR with `--label symphony` against the configured
-     target branch to trigger the initial review. Verify the label. Only
-     the trusted repository workflow may automate a merge.
+   - Open a non-draft PR against the configured target branch to trigger
+     the initial review. Include `--label symphony` when available and
+     verify the label. Only confirmed manual projects may open without it.
+     If automation is enabled or uncertain, stop on a missing label. Never
+     retry a failed labeled creation as an unlabeled PR.
    - For an open PR, check whether its base needs correction.
    - Start fresh for a closed, unmerged PR or a superseded attempt.
    - Write a proper PR title that clearly describes the change outcome
@@ -141,7 +143,17 @@ elif grep -Eq '<!--|TODO|TBD' "$PR_BODY_FILE"; then
   exit 1
 fi
 if [ -z "$pr_state" ]; then
-  gh pr create --label symphony --base "$target_branch" --title "$PR_TITLE" --body-file "$PR_BODY_FILE"
+  # Set merge_mode=manual only after verifying the trusted project's
+  # manual policy. An absent policy in a project without the gate is manual.
+  labels=$(gh api 'repos/{owner}/{repo}/labels?per_page=100' --paginate --jq '.[].name') || exit 1
+  if printf '%s\n' "$labels" | grep -Fxq symphony; then
+    gh pr create --label symphony --base "$target_branch" --title "$PR_TITLE" --body-file "$PR_BODY_FILE" || exit 1
+  elif [ "${merge_mode:-}" = manual ]; then
+    gh pr create --base "$target_branch" --title "$PR_TITLE" --body-file "$PR_BODY_FILE" || exit 1
+  else
+    echo "The symphony label is required unless manual approval is confirmed." >&2
+    exit 1
+  fi
 else
   gh pr edit --base "$target_branch" --title "$PR_TITLE" --body-file "$PR_BODY_FILE"
 fi

@@ -21,7 +21,6 @@ PROTECTED = (
     "crates/opensymphony-cli/src/auto_merge.",
     "crates/opensymphony-cli/src/update_repo.rs",
     "WORKFLOW.md",
-    "AGENTS.md",
     "config.yaml",
 )
 QUERY = """
@@ -33,6 +32,10 @@ query($owner:String!, $repo:String!, $number:Int!) {
       headRepository { nameWithOwner }
       mergeStateStatus reviewDecision autoMergeRequest { enabledAt }
       labels(first:100) { pageInfo { hasNextPage } nodes { name } }
+      reviews(first:100) {
+        pageInfo { hasNextPage }
+        nodes { state author { __typename } submittedAt updatedAt body }
+      }
       latestReviews(first:100) { pageInfo { hasNextPage } nodes { state } }
       reviewThreads(first:100) { pageInfo { hasNextPage } nodes { isResolved } }
       comments(first:100) {
@@ -76,7 +79,7 @@ def review(pr, comments):
     """Return a reason to withhold success and the timestamp of a verified review."""
     if any(
         pr[key]["pageInfo"]["hasNextPage"] is not False
-        for key in ("comments", "latestReviews", "reviewThreads", "labels")
+        for key in ("comments", "reviews", "latestReviews", "reviewThreads", "labels")
     ):
         return "incomplete evidence", None
     if any(t["isResolved"] is not True for t in pr["reviewThreads"]["nodes"]):
@@ -179,12 +182,22 @@ def eligibility(pr, comments, files, when):
     if pr["reviewDecision"] not in (None, "APPROVED"):
         return "review decision pending"
     if len(files) != pr["changedFiles"] or any(
-        f["filename"].startswith(PROTECTED) or f.get("previous_filename", "").startswith(PROTECTED)
+        path.startswith(PROTECTED) or Path(path).name.casefold() == "agents.md"
         for f in files
+        for path in (f["filename"], f.get("previous_filename", ""))
     ):
         return "enforcement changes or incomplete diff"
     if any(c["user"]["type"] == "User" and c["updated_at"] >= when for c in comments):
         return "new feedback"
+    # Review summaries can contain feedback without any inline thread or issue comment.
+    if any(
+        (r["author"] or {}).get("__typename") != "Bot"
+        and r["state"] != "DISMISSED"
+        and r["body"].strip()
+        and max(r["submittedAt"] or "", r["updatedAt"]) >= when
+        for r in pr["reviews"]["nodes"]
+    ):
+        return "new review feedback"
     if "symphony" in labels:
         ready = any(
             e["label"]["name"].lower() == "symphony-ready" and e["createdAt"] > when

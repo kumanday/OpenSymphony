@@ -3,6 +3,8 @@
 from copy import deepcopy
 import json
 import os
+from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -56,6 +58,7 @@ class GateTest(unittest.TestCase):
             autoMergeRequest=None,
             labels=nodes(),
             latestReviews=nodes(),
+            reviews=nodes(),
             reviewDecision=None,
             comments=nodes(node),
             reviewThreads=nodes(),
@@ -290,6 +293,43 @@ class GateTest(unittest.TestCase):
         self.pr["comments"]["nodes"].append(dict(fullDatabaseId="2", updatedAt=AFTER))
         self.assert_held()
 
+    def test_new_human_review_summary_during_final_read(self):
+        review = dict(
+            author={"__typename": "User"},
+            submittedAt=AFTER,
+            updatedAt=AFTER,
+            state="COMMENTED",
+            body="Please hold for a migration fix.",
+        )
+        self.on_second = lambda: self.pr.update(reviews=nodes(review))
+        self.assert_held()
+        self.assertEqual(self.snapshots, 2)
+
+    def test_edited_review_and_older_feedback(self):
+        earlier = "2025-12-01T00:00:00Z"
+        review = dict(
+            author={"__typename": "User"},
+            submittedAt=earlier,
+            updatedAt=AFTER,
+            state="COMMENTED",
+            body="New blocker",
+        )
+        self.pr["reviews"] = nodes(review)
+        self.assert_held()
+        review["updatedAt"] = earlier
+        self.assertEqual(self.run_gate(), "merged")
+        self.writes.clear()
+        self.pr["reviews"]["pageInfo"]["hasNextPage"] = True
+        self.assert_held()
+
+    def test_scoped_guidance_added_or_renamed(self):
+        for path in ["examples/target-repo/AGENTS.md", "packages/ui-core/AGENTS.md"]:
+            for field in ["filename", "previous_filename"]:
+                with self.subTest(path=path, field=field):
+                    self.setUp()
+                    self.files[0][field] = path
+                    self.assert_held()
+
     def test_manual_paths_and_incomplete_evidence(self):
         self.files[0]["previous_filename"] = ".github/workflows/ci.yml"
         self.assert_held()
@@ -299,6 +339,48 @@ class GateTest(unittest.TestCase):
         self.assert_held()
         self.pr["reviewThreads"]["pageInfo"]["hasNextPage"] = True
         self.assertIsNotNone(gate.review(self.pr, self.comments)[0])
+
+
+class PushSkillTest(unittest.TestCase):
+    def test_missing_label_fallback_is_manual_only(self):
+        # Exercise the command that workers copy, with no token or real gh calls.
+        skill = Path(__file__).resolve().parents[2] / ".agents/skills/push/SKILL.md"
+        snippet = skill.read_text().split('if [ -z "$pr_state" ]; then', 1)[1].split("\nelse\n", 1)[0]
+        mock = """
+gh() {
+    if [ "$1" = api ]; then
+        echo "$labels_result"
+        exit "$query_status"
+    fi
+    echo "$@"
+    return "$create_status"
+}
+"""
+        for mode, labels, query, creation, expected, success in [
+            ("manual", "", 0, 0, "pr create --base", True),
+            ("manual", "symphony", 0, 0, "pr create --label symphony", True),
+            ("review-gated", "symphony", 0, 0, "pr create --label symphony", True),
+            ("review-gated", "", 0, 0, "", False),
+            ("", "", 0, 0, "", False),
+            ("manual", "", 1, 0, "", False),
+            ("manual", "symphony", 0, 1, "pr create --label symphony", False),
+        ]:
+            with self.subTest(mode=mode, labels=labels, query=query, creation=creation):
+                result = subprocess.run(
+                    ["sh", "-c", mock + snippet],
+                    capture_output=True,
+                    text=True,
+                    env=dict(
+                        PATH="/usr/bin:/bin",
+                        merge_mode=mode,
+                        labels_result=labels,
+                        query_status=str(query),
+                        create_status=str(creation),
+                    ),
+                )
+                self.assertEqual(result.returncode == 0, success)
+                self.assertEqual(result.stdout.count("pr create"), int(bool(expected)))
+                self.assertTrue(result.stdout.startswith(expected))
 
 
 if __name__ == "__main__":
