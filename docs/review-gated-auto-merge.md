@@ -88,6 +88,69 @@ gh workflow run review-gated-auto-merge.yml
 The second command initiates a live reconciliation of **all** open
 `develop` PRs. Run it only in an activated project.
 
+## Worked example for a project with one CI job
+
+Start in an initialized checkout. This example targets `develop`, uses the
+Codex integration and has one GitHub Actions job called `workspace`. Find
+the actual check names on a recent PR before choosing the flags.
+
+```bash
+gh repo view --json defaultBranchRef --jq .defaultBranchRef.name
+gh pr checks 5 --json name,workflow --jq '.[] | [.workflow, .name] | @tsv'
+opensymphony update --auto-merge review-gated --required-check workspace --dry-run
+opensymphony update --auto-merge review-gated --required-check workspace
+cat .github/opensymphony-auto-merge.json
+```
+
+The generated policy contains exactly two fields.
+
+```json
+{
+  "mode": "review-gated",
+  "required_checks": ["workspace"]
+}
+```
+
+Use this JSON file for merge policy. The CLI has no `pull_requests` YAML
+section. The gate supplies `code-review-clean` itself. Add it to the
+GitHub ruleset alongside `workspace`, and leave it out of `required_checks`
+in the JSON. Squash, current-head review, resolved threads, the eight-scan
+limit and both hold labels are built in.
+
+Land the generated files and refreshed push and land skills on the trusted
+default branch. Set the CI workflow's top-level name to `ci` for immediate
+reconciliation on completion. The check name remains `workspace`.
+Follow the activation steps above. For a sole maintainer with admin access,
+select **Repository admin** and **Always allow** on the new `develop`
+ruleset only. This grants the exception to every repository admin. Choose
+a dedicated maintainer team instead if other admins should remain subject
+to the rules. Keep existing deletion and force-push protections separate.
+
+Verify that the effective rules require a PR with resolved conversations
+and both strict checks from GitHub Actions (app ID `15368`). Inspect open
+PRs and add holds before switching on automation. A PR without the
+`symphony` label can qualify without a worker readiness signal.
+
+```bash
+gh api 'repos/{owner}/{repo}/rules/branches/develop' --paginate
+gh label list --limit 100
+gh pr list --base develop --state open
+```
+
+After completing the checks, activate and verify the workflow.
+
+```bash
+gh variable set OPENSYMPHONY_AUTO_MERGE --body true
+gh workflow run review-gated-auto-merge.yml
+gh run list --workflow review-gated-auto-merge.yml --limit 3
+```
+
+A successful run with no open PRs confirms workflow execution. On the
+next eligible PR, verify that `workspace` and `code-review-clean` both
+succeed on the latest commit and that GitHub records the squash. For a
+managed PR, also check that the worker added `symphony-ready` after the
+review. Use the read-only inspection command below to diagnose a hold.
+
 ## Inspect a pull request
 
 From a trusted checkout with authenticated `gh`, inspect the review and
