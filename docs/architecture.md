@@ -2,6 +2,10 @@
 
 The [v4 graph service](graph-upgrade.md) owns the native memory database. The scheduler supplies dispatch reasons through its snapshots. Concurrent identical task graph reads share one tracker request per client.
 
+The [worker memory connection](worker-memory.md) uses the supervised MCP
+endpoint for both native tools and CLI reads. The issue workspace supplies
+source files for verified overlays. The owning instance retains the catalog.
+
 ## 1. Objective
 
 Implement the Symphony orchestration model in Rust. The scheduler can use the

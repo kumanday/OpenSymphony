@@ -186,8 +186,9 @@ cleanup until execution risk is reconciled.
 | Interactive auth and elicitation | Form-only capability is advertised; free-text, numeric, optional, constrained, request-scoped and URL elicitation are unavailable. |
 
 The production worker enables file and terminal callbacks for its verified
-issue workspace and supplies the active scoped memory grant as a host-owned MCP
-attachment. An explicit `routing.model` selection takes precedence over the
+issue workspace. The default profile attaches the scoped memory server over
+HTTP. [CLI mode](worker-memory.md#acp-profiles) passes the grant to the shell
+for agents without HTTP attachment support. An explicit `routing.model` selection takes precedence over the
 profile's `session.model` and is validated against negotiated options before
 prompt submission. Run capability projection reports the negotiated selectable
 model option, while profile preflight uses the same resolved worker environment

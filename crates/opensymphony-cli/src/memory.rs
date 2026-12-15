@@ -1571,6 +1571,38 @@ fn capture_binding_is_parent(
         .is_some_and(|binding| binding.parent_integration)
 }
 
+/// Grant fields provided by the runtime, in credential fingerprint order.
+/// Operator credentials must never be added to this list.
+pub(crate) const WORKER_MEMORY_VARIABLES: [&str; 8] = [
+    "OPENSYMPHONY_MEMORY_TOKEN",
+    "OPENSYMPHONY_MEMORY_ENDPOINT",
+    "OPENSYMPHONY_MEMORY_PROJECT",
+    "OPENSYMPHONY_MEMORY_PROJECT_SET",
+    "OPENSYMPHONY_MEMORY_EXECUTION_REPO",
+    "OPENSYMPHONY_MEMORY_AUTHORIZED_REPOSITORIES",
+    "OPENSYMPHONY_MEMORY_RUN_ID",
+    "OPENSYMPHONY_MEMORY_ATTEMPT",
+];
+
+/// Shell policies may strip the *entire* grant. The workspace manager writes
+/// run.json before starting the harness, including for recovered sessions.
+/// This is a routing guard, never an authorization source.
+fn worker_memory_required(cwd: &Path) -> bool {
+    [
+        "OPENSYMPHONY_MEMORY_RUN_ID",
+        "OPENSYMPHONY_MEMORY_ATTEMPT",
+        "OPENSYMPHONY_MEMORY_AUTHORIZED_REPOSITORIES",
+        "OPENSYMPHONY_MEMORY_EXECUTION_REPO",
+    ]
+    .iter()
+    .any(|name| env::var_os(name).is_some())
+        || cwd
+            .ancestors()
+            .any(|dir| dir.join(".opensymphony/run.json").is_file())
+}
+
+const WORKER_MCP_HELP: &str = "Worker memory requires the scoped MCP endpoint and worker token. Use the opensymphony-memory tools or pass OPENSYMPHONY_MEMORY_ENDPOINT and OPENSYMPHONY_MEMORY_TOKEN to the worker shell. Offline access is disabled. See docs/worker-memory.md.";
+
 async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
     let repo_root = env::current_dir().map_err(|source| MemoryError::ReadFile {
         path: PathBuf::from("."),
@@ -1598,6 +1630,29 @@ async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
             "Checked draft locally. Found {count} {label}. Verify audience and citations before posting."
         );
         return Ok(());
+    }
+    // Resolve the transport before consulting checkout configuration or
+    // performing any operator-only maintenance. A partial grant is not offline mode.
+    if worker_memory_required(&repo_root) {
+        let Some((name, arguments)) =
+            remote_memory_tool_request(&command).filter(|(name, _)| !is_admin_memory_tool(name))
+        else {
+            return Err(MemoryError::InvalidInput(
+                "Worker memory is read-only over MCP. Run maintenance from the owning checkout."
+                    .into(),
+            ));
+        };
+        let endpoint = env_scope_value("OPENSYMPHONY_MEMORY_ENDPOINT")
+            .filter(|_| env_scope_value("OPENSYMPHONY_MEMORY_TOKEN").is_some())
+            .ok_or_else(|| MemoryError::InvalidInput(WORKER_MCP_HELP.into()))?;
+        return run_remote_memory_tool(&endpoint, name, arguments).await;
+    }
+    if env::var_os("OPENSYMPHONY_MEMORY_ENDPOINT").is_some()
+        && env_scope_value("OPENSYMPHONY_MEMORY_ENDPOINT").is_none()
+    {
+        return Err(MemoryError::InvalidInput(
+            "Invalid empty memory MCP endpoint".into(),
+        ));
     }
     let selected_central_config = selected_central_config_path(&repo_root, config_path.as_deref())?;
     if memory_command_writes(&command) {
@@ -4256,6 +4311,20 @@ fn memory_server_health_payload(auth: &MemoryServerAuth) -> Value {
 }
 
 async fn memory_server_mcp(
+    state: axum::extract::State<MemoryServerState>,
+    headers: axum::http::HeaderMap,
+    request: axum::Json<MemoryMcpRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let (status, body) = handle_memory_mcp(state, headers, request).await;
+    if status == axum::http::StatusCode::ACCEPTED {
+        status.into_response()
+    } else {
+        (status, body).into_response()
+    }
+}
+
+async fn handle_memory_mcp(
     axum::extract::State(state): axum::extract::State<MemoryServerState>,
     headers: axum::http::HeaderMap,
     axum::Json(request): axum::Json<MemoryMcpRequest>,
@@ -4280,6 +4349,9 @@ async fn memory_server_mcp(
         return memory_scope_forbidden(
             "strict memory workers require a server-issued per-worker scope grant",
         );
+    }
+    if request.method == "notifications/initialized" && request.id.is_null() {
+        return (axum::http::StatusCode::ACCEPTED, axum::Json(Value::Null));
     }
     let id = request.id.clone();
     let writer_request = request.method == "tools/call"
@@ -4324,6 +4396,7 @@ async fn memory_server_mcp(
         }
     } else {
         match request.method.as_str() {
+            "ping" => Ok(json!({})),
             "initialize" => Ok(json!({
                 "protocolVersion": "2025-06-18",
                 "serverInfo": { "name": "opensymphony-memory", "version": env!("CARGO_PKG_VERSION") },
@@ -4335,7 +4408,12 @@ async fn memory_server_mcp(
                 match tokio::task::spawn_blocking(move || memory_tool_descriptors(&config, &auth))
                     .await
                 {
-                    Ok(tools) => Ok(json!({ "tools": tools })),
+                    Ok(mut tools) => {
+                        if scoped_grant.is_some() {
+                            tools.retain(|tool| tool["access"] == "read");
+                        }
+                        Ok(json!({ "tools": tools }))
+                    }
                     Err(error) => Err(MemoryError::InvalidInput(format!(
                         "memory tool discovery task failed: {error}"
                     ))),
@@ -4366,6 +4444,19 @@ async fn memory_server_mcp(
         }
     };
 
+    // Preserve the original object fields for existing OpenSymphony clients.
+    // Native MCP clients also require a CallToolResult content array.
+    let result = result.map(|mut value| {
+        if request.method == "tools/call" && value.get("content").is_none() {
+            let text = value.to_string();
+            if let Some(object) = value.as_object_mut() {
+                object.insert("content".into(), json!([{"type": "text", "text": text}]));
+            } else {
+                return mcp_text(text);
+            }
+        }
+        value
+    });
     match result {
         Ok(value) => (
             axum::http::StatusCode::OK,
@@ -4475,7 +4566,48 @@ fn memory_tool_descriptors(config: &MemoryConfig, auth: &MemoryServerAuth) -> Ve
             })
         }));
     }
+    // Native MCP clients require an object input schema on every tool.
+    for tool in &mut tools {
+        if tool.get("inputSchema").is_none() {
+            tool["inputSchema"] = memory_input_schema(tool["name"].as_str().unwrap_or_default());
+        }
+    }
     tools
+}
+
+fn memory_input_schema(name: &str) -> Value {
+    let mut properties = json!({
+        "project": {"type":"string"},
+        "projectSet": {"type":"string"},
+        "repo": {"type":"string","description":"Repository identity from the worker grant"},
+        "area": {"type":"string"},
+        "milestone": {"type":"string"},
+        "limit": {"type":"integer","minimum":1}
+    });
+    if matches!(
+        name,
+        "memory.context" | "memory.related" | "memory.show" | "memory.brief"
+    ) {
+        properties["issue"] = json!({"type":"string"});
+    }
+    if matches!(name, "memory.context" | "memory.related") {
+        properties["paths"] = json!({"type":"array","items":{"type":"string"}});
+    }
+    let required = match name {
+        "memory.context" => {
+            properties["include"] = json!({"type":"array","items":{"type":"string"}});
+            properties["includeCodeIntel"] = json!({"type":"boolean"});
+            vec!["issue"]
+        }
+        "memory.search" => {
+            properties["query"] = json!({"type":"string"});
+            vec!["query"]
+        }
+        "memory.show" | "memory.brief" => vec!["issue"],
+        "memory.docs" => vec!["area"],
+        _ => Vec::new(),
+    };
+    json!({"type":"object","properties":properties,"required":required})
 }
 
 fn code_graph_tools_enabled(config: &MemoryConfig) -> bool {
@@ -8405,6 +8537,11 @@ async fn run_archive(args: ArchiveArgs) -> Result<(), MemoryError> {
         path: PathBuf::from("."),
         source,
     })?;
+    if worker_memory_required(&repo_root) {
+        return Err(MemoryError::InvalidInput(
+            "Linear archival uses operator memory. Run it from the owning checkout.".into(),
+        ));
+    }
     let selected_central_config = selected_central_config_path(&repo_root, args.config.as_deref())?;
     let config = load_memory_config(&repo_root, args.config.as_deref())?;
     let identifiers = collect_issue_ids(
@@ -10971,6 +11108,96 @@ mod tests {
             .expect("context text");
         assert!(text.contains("function `replacement`"));
         assert!(!text.contains("function `answer`"));
+    }
+
+    #[tokio::test]
+    async fn worker_memory_http_supports_native_mcp_handshake_and_scoped_tools() {
+        let repo = TempDir::new().expect("repo");
+        let config = MemoryConfig::load(repo.path(), None).expect("config");
+        let handle = super::start_memory_server_with_workspace_root(
+            config,
+            "127.0.0.1:0".parse().expect("address"),
+            None,
+            Some(repo.path().to_owned()),
+        )
+        .await
+        .expect("server");
+        let (token, _) =
+            handle
+                .scope_grant_registry()
+                .issue_or_refresh_with_claims(MemoryScopeGrant {
+                    project: "project-alpha".into(),
+                    execution_repo: "repo-alpha".into(),
+                    authorized_repositories: BTreeSet::from(["repo-alpha".into()]),
+                    issue: "TEST-29".into(),
+                    ..MemoryScopeGrant::default()
+                });
+        let client = reqwest::Client::new();
+        let post = |message: serde_json::Value| {
+            client
+                .post(handle.endpoint())
+                .bearer_auth(&token)
+                .json(&message)
+        };
+        let notification = post(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .send()
+            .await
+            .expect("notification");
+        assert_eq!(notification.status(), reqwest::StatusCode::ACCEPTED);
+        assert!(notification.bytes().await.expect("empty body").is_empty());
+        let list = post(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .expect("list")
+            .json::<serde_json::Value>()
+            .await
+            .expect("list response");
+        let tools = list["result"]["tools"].as_array().expect("tools");
+        assert!(
+            tools
+                .iter()
+                .all(|t| t["access"] == "read" && t["inputSchema"]["type"] == "object")
+        );
+        assert!(
+            tools.iter().any(|t| t["name"] == "memory.context"
+                && t["inputSchema"]["required"] == json!(["issue"]))
+        );
+        let search = |args: serde_json::Value| {
+            post(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "memory.search", "arguments": args}
+            }))
+        };
+        let denied = search(json!({"query":"fixture"}))
+            .send()
+            .await
+            .expect("unscoped search")
+            .json::<serde_json::Value>()
+            .await
+            .expect("scope error");
+        assert!(
+            denied["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("explicit repository"))
+        );
+        let reply =
+            search(json!({"query":"fixture","project":"project-alpha","repo":"repo-alpha"}))
+                .send()
+                .await
+                .expect("search")
+                .json::<serde_json::Value>()
+                .await
+                .expect("search response");
+        assert!(reply.get("error").is_none(), "{reply}");
+        let result = &reply["result"];
+        let text = result["content"][0]["text"].as_str().expect("MCP text");
+        assert!(result["results"].is_array());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(text).expect("legacy fields")["results"],
+            result["results"]
+        );
+        handle.abort();
+        handle.wait().await.expect("shutdown");
     }
 
     #[tokio::test]

@@ -11,6 +11,12 @@ lifecycle is defined in the
 
 ## Local Harness Scope
 
+With supervised memory enabled, the runtime adds a process-local Codex
+`-c mcp_servers.opensymphony-memory=…` override before starting the app-server.
+It includes the endpoint and a bearer variable name. The same launch path
+covers new threads and resumes. The [worker memory guide](worker-memory.md)
+covers independent filtering of shell commands.
+
 - Runtime kind: `codex_app_server`.
 - Supported local transport:
   `codex --dangerously-bypass-hook-trust app-server --stdio`.

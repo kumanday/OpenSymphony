@@ -1229,6 +1229,11 @@ pub(super) async fn build_runtime_transport(
     config.extra_env = local_server.env.clone();
     config.extra_env.extend(worker_env.clone());
     config.env_remove = runtime_checkout_env_remove(runtime, &local_server.env);
+    // OpenHands shares a server. Only the per-conversation MCP config gets a grant.
+    config.env_remove.extend(ambient_memory_variables());
+    config
+        .extra_env
+        .retain(|key, _| !crate::opensymphony_acp::is_reserved_memory_environment_name(key));
     if let Some(conversation_store) = runtime.openhands_conversation_store.as_ref() {
         conversation_store.ensure_active_and_archived()?;
         config.extra_env.insert(
@@ -6478,13 +6483,10 @@ impl RuntimeWorkerBackend {
                         memory.scope_grants.is_some() && !memory.parent_scope
                     }));
             let mut worker_environment = worker_env.clone();
-            if route.harness_kind == acp::KIND {
-                // Only the run-scoped memory grant may populate reserved ACP
-                // variables; workflow/daemon values can carry an admin bearer.
-                worker_environment.retain(|name, _| {
-                    !crate::opensymphony_acp::is_reserved_memory_environment_name(name)
-                });
-            }
+            // Never inherit an operator bearer or stale sibling scope.
+            worker_environment.retain(|name, _| {
+                !crate::opensymphony_acp::is_reserved_memory_environment_name(name)
+            });
             if let Some(memory) = &worker_memory_env {
                 inject_memory_env(&mut worker_environment, memory);
             }
@@ -7547,6 +7549,26 @@ async fn finish_route_dry_run_workspace_run(
         .await
 }
 
+fn ambient_memory_variables() -> impl Iterator<Item = String> {
+    env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .filter(|key| crate::opensymphony_acp::is_reserved_memory_environment_name(key))
+}
+
+/// Install the native connection for this app-server process, including resume.
+/// Only the name of the bearer variable may appear in arguments or thread logs.
+fn configure_codex_memory(command: &mut Command, env: &BTreeMap<String, String>) {
+    for key in ambient_memory_variables() {
+        command.env_remove(key);
+    }
+    if let Some(endpoint) = env.get("OPENSYMPHONY_MEMORY_ENDPOINT") {
+        let url = toml::Value::String(endpoint.clone());
+        command.arg("-c").arg(format!(
+            "mcp_servers.opensymphony-memory={{ url = {url}, bearer_token_env_var = \"OPENSYMPHONY_MEMORY_TOKEN\", required = true, tool_timeout_sec = 330 }}"
+        ));
+    }
+}
+
 fn inject_memory_env(env: &mut BTreeMap<String, String>, memory: &RuntimeMemoryEnv) {
     env.insert(
         "OPENSYMPHONY_MEMORY_ENDPOINT".to_string(),
@@ -7595,6 +7617,8 @@ fn inject_memory_env(env: &mut BTreeMap<String, String>, memory: &RuntimeMemoryE
     }
 }
 
+const MEMORY_MCP_GUIDANCE: &str = " Use the opensymphony-memory MCP tools when attached. The opensymphony memory CLI also calls MCP when the worker shell receives the grant. Never open a local memory index or copy a bearer into a command.";
+
 fn memory_scope_prompt(memory: &RuntimeMemoryEnv) -> String {
     let mut prompt = if memory.parent_scope {
         format!(
@@ -7630,6 +7654,7 @@ fn memory_scope_prompt(memory: &RuntimeMemoryEnv) -> String {
     prompt.push_str(
         " Sibling repositories are persisted-memory and target-snapshot reads only; live workspace overlays are limited to this execution repository and verified run.",
     );
+    prompt.push_str(MEMORY_MCP_GUIDANCE);
     prompt
 }
 
@@ -7688,6 +7713,7 @@ fn memory_scope_prompt_from_environment(environment: &BTreeMap<String, String>) 
     } else {
         prompt.push_str(" Repository reads use persisted memory and target snapshots; parent scope has no live execution-repository overlay.");
     }
+    prompt.push_str(MEMORY_MCP_GUIDANCE);
     Some(prompt)
 }
 
@@ -7905,6 +7931,7 @@ async fn try_run_codex_stdio_issue(
     .await?;
     let (program, args) = adapter.launch().to_command();
     let mut command = Command::new(&program);
+    configure_codex_memory(&mut command, worker_env);
     command
         .args(args)
         .current_dir(workspace.workspace_path())
@@ -8063,11 +8090,17 @@ async fn try_run_codex_stdio_issue(
     let first_run_prompt = if existing_manifest.is_none() {
         Some(match terminal_prompt {
             Some(prompt) => prompt.to_owned(),
-            None => workflow
-                .render_prompt(issue, run.attempt.map(|attempt| attempt.get()))
-                .map_err(|source| {
-                    format!("failed to render workflow prompt for Codex route: {source}")
-                })?,
+            None => {
+                let mut prompt = workflow
+                    .render_prompt(issue, run.attempt.map(|attempt| attempt.get()))
+                    .map_err(|source| {
+                        format!("failed to render workflow prompt for Codex route: {source}")
+                    })?;
+                if let Some(scope) = memory_scope_prompt_from_environment(worker_env) {
+                    prompt.push_str(&scope);
+                }
+                prompt
+            }
         })
     } else {
         None
@@ -14745,6 +14778,77 @@ mod tests {
     }
 
     #[test]
+    fn codex_native_memory_config_references_the_grant_by_name_only() {
+        let mut command = Command::new("codex");
+        configure_codex_memory(&mut command, &BTreeMap::new());
+        assert_eq!(command.as_std().get_args().count(), 0);
+        let env = BTreeMap::from([
+            (
+                "OPENSYMPHONY_MEMORY_ENDPOINT".into(),
+                "http://127.0.0.1:9876/mcp".into(),
+            ),
+            (
+                "OPENSYMPHONY_MEMORY_TOKEN".into(),
+                "private-worker-grant".into(),
+            ),
+        ]);
+        configure_codex_memory(&mut command, &env);
+        let args = command.as_std().get_args().collect::<Vec<_>>();
+        assert_eq!(args[0], "-c");
+        let setting = args[1].to_str().expect("UTF-8 override");
+        assert!(!setting.contains("private-worker-grant"));
+        let config: toml::Table = toml::from_str(setting).expect("valid TOML override");
+        let server = &config["mcp_servers"]["opensymphony-memory"];
+        assert_eq!(server["url"].as_str(), Some("http://127.0.0.1:9876/mcp"));
+        assert_eq!(
+            server["bearer_token_env_var"].as_str(),
+            Some("OPENSYMPHONY_MEMORY_TOKEN")
+        );
+        assert_eq!(server["required"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn acp_memory_cli_is_explicit_and_retains_the_scoped_environment() {
+        let dir = tempfile::tempdir().expect("test root");
+        let mut workflow = sample_workflow(dir.path(), &dir.path().join("workspaces"));
+        let route = acp_test_request(dir.path(), "shell", 1).route;
+        let env = BTreeMap::from([
+            (
+                "OPENSYMPHONY_MEMORY_ENDPOINT".into(),
+                "http://127.0.0.1:9876/mcp".into(),
+            ),
+            ("OPENSYMPHONY_MEMORY_TOKEN".into(), "test-only".into()),
+        ]);
+        let mut resolve = |value| {
+            workflow.extensions.acp.profiles.insert(
+                "shell".into(),
+                serde_json::from_value(value).expect("profile"),
+            );
+            acp::effective_launch_identity(
+                &route,
+                &workflow,
+                &env,
+                &env,
+                &acp::production_client_limits(),
+            )
+            .expect("launch")
+        };
+        let http = resolve(serde_json::json!({"command":"agent"}));
+        let cli = resolve(serde_json::json!({"command":"agent","memory_transport":"cli"}));
+        assert_eq!(http.services.mcp_servers.len(), 1);
+        assert!(cli.services.mcp_servers.is_empty());
+        assert_ne!(http.profile_fingerprint, cli.profile_fingerprint);
+        assert_eq!(http.credential_scope, cli.credential_scope);
+        assert!(!cli.credential_scope.contains("test-only"));
+        assert!(
+            serde_json::from_value::<crate::opensymphony_acp::AcpProfile>(
+                serde_json::json!({"command":"agent","memory_transport":"offline"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn memory_env_injection_sets_worker_cli_scope() {
         let memory = RuntimeMemoryEnv {
             endpoint: "http://127.0.0.1:8765/mcp".to_string(),
@@ -17697,6 +17801,7 @@ exit 64
         let root = temp.join("workspaces");
         let mut workflow = sample_workflow(temp, &root);
         for id in [
+            "cli_memory",
             "first",
             "second",
             "hang",
@@ -17718,6 +17823,13 @@ exit 64
             })).expect("profile");
             workflow.extensions.acp.profiles.insert(id.into(), profile);
         }
+        workflow
+            .extensions
+            .acp
+            .profiles
+            .get_mut("cli_memory")
+            .expect("CLI profile")
+            .memory_transport = crate::opensymphony_workflow::AcpMemoryTransport::Cli;
         workflow
             .extensions
             .acp
@@ -19199,6 +19311,44 @@ exit 64
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[tokio::test]
+    async fn acp_cli_memory_grant_reaches_peer_without_native_http() {
+        let temp = TempDir::new().expect("temp");
+        let (mut backend, manager) = acp_test_backend(temp.path()).await;
+        backend.memory_env.as_mut().expect("memory").token = Some("test-grant".into());
+        backend
+            .start_worker(acp_test_request(&manager.config().root, "cli_memory", 1))
+            .await
+            .expect("ACP launch");
+        assert_eq!(
+            acp_test_finished(&mut backend).await.outcome,
+            WorkerOutcomeKind::Succeeded
+        );
+        let handle = manager
+            .list_all_workspaces()
+            .await
+            .expect("workspaces")
+            .remove(0)
+            .0;
+        let evidence: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(handle.workspace_path().join("acp-worker.json")).expect("evidence"),
+        )
+        .expect("JSON");
+        assert_eq!(evidence["memory_mcp_attached"], false);
+        assert_eq!(evidence["memory_token_present"], true);
+        assert_eq!(evidence["memory_endpoint_present"], true);
+        assert_eq!(evidence["memory_admin_present"], false);
+        assert!(
+            evidence["prompt"]
+                .as_str()
+                .expect("prompt")
+                .contains("CLI as its MCP client")
+        );
+        acp::retire(&manager, &handle, backend.acp_host.as_ref())
+            .await
+            .expect("retire");
     }
 
     #[tokio::test]

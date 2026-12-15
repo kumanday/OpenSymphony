@@ -1,5 +1,10 @@
 # OpenHands Agent-Server Integration
 
+Each worker receives a scoped MCP server in its conversation configuration.
+The shared process excludes memory credentials. With supervised memory
+disabled the runner skips context generation. See [worker memory
+setup](worker-memory.md).
+
 ## 1. Chosen integration surface
 
 OpenSymphony integrates with the OpenHands SDK agent-server surface from Rust.

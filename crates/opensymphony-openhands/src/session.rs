@@ -15,10 +15,6 @@ use crate::opensymphony_domain::{
 #[cfg(test)]
 use crate::opensymphony_domain::{RuntimeLivenessPhase, RuntimeProgressSnapshot};
 use crate::opensymphony_gateway_schema::capability::HarnessCapability;
-use crate::opensymphony_memory::{
-    IssueEvidence, IssueLinkEvidence, MemoryConfig, MemoryContextOptions, SourceFile,
-    context_for_issue_with_options,
-};
 use crate::opensymphony_workflow::{
     Environment, OpenHandsConversationToolConfig, ProcessEnvironment, ResolvedWorkflow,
 };
@@ -4127,6 +4123,7 @@ fn append_memory_scope_guidance(
     let Some(memory) = memory else {
         return guidance;
     };
+    guidance.push_str("\nUse the attached opensymphony-memory MCP tools. Never open a local memory index or copy a bearer into a command.");
     let (Some(project), Some(repo)) = (memory.project.as_deref(), memory.execution_repo.as_deref())
     else {
         return guidance;
@@ -4169,61 +4166,8 @@ async fn write_memory_context_artifact(
             .map(|_| Some(context));
     }
 
-    let config = MemoryConfig::load(workspace.workspace_path(), None).map_err(|error| {
-        format!(
-            "failed to load memory config from {}: {error}",
-            workspace.workspace_path().display()
-        )
-    })?;
-    if !config.enabled || (!config.config_path.exists() && !config.index_path.exists()) {
-        return Ok(None);
-    }
-    let source = SourceFile {
-        issues: vec![IssueEvidence {
-            id: Some(issue.id.as_str().to_string()),
-            identifier: issue.identifier.as_str().to_string(),
-            title: issue.title.clone(),
-            url: issue.url.clone(),
-            description: issue.description.clone(),
-            state: Some(issue.state.name.clone()),
-            labels: issue.labels.clone(),
-            children: issue
-                .sub_issues
-                .iter()
-                .map(|child| IssueLinkEvidence {
-                    id: Some(child.id.as_str().to_string()),
-                    identifier: child.identifier.as_str().to_string(),
-                    state: Some(child.state.clone()),
-                    ..IssueLinkEvidence::default()
-                })
-                .collect(),
-            blocked_by: issue
-                .blocked_by
-                .iter()
-                .filter_map(|blocker| {
-                    blocker
-                        .identifier
-                        .as_ref()
-                        .map(|identifier| IssueLinkEvidence {
-                            id: blocker.id.as_ref().map(|id| id.as_str().to_string()),
-                            identifier: identifier.as_str().to_string(),
-                            state: blocker.state.clone(),
-                            ..IssueLinkEvidence::default()
-                        })
-                })
-                .collect(),
-            ..IssueEvidence::default()
-        }],
-        ..SourceFile::default()
-    };
-    let options = MemoryContextOptions::for_issue(issue.identifier.as_str(), 20);
-    let context = context_for_issue_with_options(&config, &source, &options)
-        .map_err(|error| format!("failed to build memory context: {error}"))?;
-    workspace_manager
-        .write_text_artifact(workspace, &workspace.memory_context_path(), &context)
-        .await
-        .map_err(|error| format!("failed to write memory context artifact: {error}"))
-        .map(|_| Some(context))
+    // A disabled service must not silently switch to the worker checkout's index.
+    Ok(None)
 }
 
 async fn fetch_memory_context_from_server(
