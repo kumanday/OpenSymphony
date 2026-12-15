@@ -40,11 +40,12 @@ Current workflow contract:
   a typed central configuration normally keeps the provider ID and slug
   aligned, so an unresolved ID fails startup before polling. A resolved
   project without a `slugId` always fails startup.
-- `LINEAR_API_KEY` must be available when Linear mode is enabled
-- if `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` are both present,
-  `opensymphony run` mints a Linear OAuth client-credentials access token at
-  startup, uses it for the scheduler's Linear tracker client, and exposes it to
-  workers as `LINEAR_API_KEY`
+- With both `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` set,
+  `opensymphony run` obtains an OAuth token before resolving the workflow.
+  The scheduler and workers use that token even if the launching shell has a
+  personal key. Workers receive the bearer value as `LINEAR_API_KEY`.
+- Without the OAuth pair, configure `tracker.api_key` or export
+  `LINEAR_API_KEY` for the target Linear workspace.
 - the scheduler's Linear tracker client remains mandatory for `opensymphony run`;
   the gateway task graph reader is optional and, when unavailable, causes only
   the task graph endpoint to return `503`
@@ -192,9 +193,12 @@ The agent path is intentionally simple:
 3. pass variables as JSON
 4. inspect the returned JSON
 
-When `opensymphony run` minted a Linear OAuth client-credentials token, spawned
-workers receive that value as an environment overlay. The target repo's shell
-startup files do not need to be changed for those workers.
+A worker shell can overwrite the token it inherited. Remove unconditional
+`LINEAR_API_KEY` assignments from shell startup files such as `~/.zshrc`.
+After changing them, start a fresh shell and restart the orchestrator to
+refresh worker shell snapshots. To diagnose a mismatch, query
+`viewer { organization { urlKey } }` in the worker and compare the returned
+workspace with the issue's Linear URL. Never print the authorization header.
 
 Example:
 

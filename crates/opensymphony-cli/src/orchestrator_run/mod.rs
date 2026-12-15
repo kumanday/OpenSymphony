@@ -1066,7 +1066,12 @@ pub async fn run_command(args: RunArgs) -> ExitCode {
 
 async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
     let strict_run_marker = preclaim_strict_run_marker(&args).await?;
-    let mut runtime = resolve_runtime_config(&args).await?;
+    let linear_worker_env = linear_oauth_worker_env().await?;
+    let runtime = resolve_runtime_config(
+        &args,
+        linear_worker_env.get("LINEAR_API_KEY").map(String::as_str),
+    )
+    .await?;
     if let Some(marker) = strict_run_marker.as_ref() {
         marker
             .update_generation(&runtime.config_generation)
@@ -1085,7 +1090,6 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
         Some(marker) => Some(marker),
         None => acquire_strict_run_marker(&runtime)?,
     };
-    let linear_worker_env = apply_linear_oauth_client_credentials(&mut runtime).await?;
     info!(
         config = runtime
             .config_path
@@ -1881,9 +1885,7 @@ struct LinearOAuthTokenResponse {
     access_token: String,
 }
 
-async fn apply_linear_oauth_client_credentials(
-    runtime: &mut RunRuntimeConfig,
-) -> Result<BTreeMap<String, String>, RunCommandError> {
+async fn linear_oauth_worker_env() -> Result<BTreeMap<String, String>, RunCommandError> {
     let Some((client_id, client_secret)) = linear_oauth_credentials_from_env() else {
         return Ok(BTreeMap::new());
     };
@@ -1911,7 +1913,11 @@ async fn apply_linear_oauth_client_credentials(
     let token: LinearOAuthTokenResponse = serde_json::from_str(&body)
         .map_err(|error| RunCommandError::LinearOAuthToken(error.to_string()))?;
     let authorization = format!("Bearer {}", token.access_token.trim());
-    runtime.workflow.config.tracker.api_key = authorization.clone();
+    if token.access_token.trim().is_empty() {
+        return Err(RunCommandError::LinearOAuthToken(
+            "empty access token".to_owned(),
+        ));
+    }
 
     info!("using Linear OAuth client-credentials token for orchestrator and workers");
     Ok(BTreeMap::from([(

@@ -501,6 +501,7 @@ pub(super) struct RunRuntimeConfig {
 
 pub(super) async fn resolve_runtime_config(
     args: &RunArgs,
+    linear_authorization: Option<&str>,
 ) -> Result<RunRuntimeConfig, RunCommandError> {
     let cwd = env::current_dir().map_err(RunCommandError::CurrentDir)?;
     let config_path = select_config_path(&cwd, args.config.as_deref());
@@ -620,7 +621,7 @@ pub(super) async fn resolve_runtime_config(
             }
         })?
     };
-    let workflow = central_workflow_front_matter
+    let mut workflow = central_workflow_front_matter
         .map(|front_matter| {
             // Central config owns orchestration fields, while repository-local
             // codex/logging/extensions remain implementation guidance. Merge
@@ -635,6 +636,11 @@ pub(super) async fn resolve_runtime_config(
             }
         })
         .unwrap_or(workflow);
+    // Resolve only the tracker with the same bearer passed to workers.
+    // Do not expose it through unrelated workflow environment references.
+    if let Some(authorization) = linear_authorization {
+        workflow.front_matter.tracker.api_key = Some(authorization.to_owned());
+    }
     let mut workflow = workflow
         .resolve_with_process_env(&target_repo)
         .map_err(|source| RunCommandError::ResolveWorkflow {
@@ -2788,6 +2794,36 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn oauth_resolves_tracker_before_requiring_a_personal_key() {
+        let root = tempfile::tempdir().expect("config root");
+        let path = root.path().join("config.yaml");
+        std::fs::write(&path, "target_repo: .\nmemory:\n  auto_capture: false\n  auto_archive: false\n  serve: false\n").expect("write config");
+        let args = RunArgs {
+            config: Some(path),
+            dry_run: true,
+        };
+        for key in [
+            "",
+            "  api_key: $LINEAR_API_KEY\n",
+            "  api_key: unrelated-key\n",
+        ] {
+            std::fs::write(
+                root.path().join("WORKFLOW.md"),
+                format!("---\ntracker:\n  kind: linear\n  project_slug: example\n  active_states: [Todo]\n  terminal_states: [Done]\n{key}---\nTest\n"),
+            )
+            .expect("write workflow");
+            let runtime = resolve_runtime_config(&args, Some("Bearer worker"))
+                .await
+                .expect("OAuth");
+            assert_eq!(runtime.workflow.config.tracker.api_key, "Bearer worker");
+        }
+        let runtime = resolve_runtime_config(&args, None)
+            .await
+            .expect("explicit API key");
+        assert_eq!(runtime.workflow.config.tracker.api_key, "unrelated-key");
+    }
+
+    #[tokio::test]
     async fn release_candidate_selected_central_config_validates() {
         let Some(path) = env::var_os("OPENSYMPHONY_RELEASE_CONFIG") else {
             return;
@@ -3771,10 +3807,13 @@ scheduler:
         ] {
             std::fs::write(&path, raw).expect("write config");
             assert!(looks_like_central_config(raw));
-            let error = resolve_runtime_config(&RunArgs {
-                config: Some(path.clone()),
-                dry_run: true,
-            })
+            let error = resolve_runtime_config(
+                &RunArgs {
+                    config: Some(path.clone()),
+                    dry_run: true,
+                },
+                None,
+            )
             .await
             .err()
             .expect("incomplete central config must fail");

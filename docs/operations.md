@@ -437,11 +437,10 @@ OpenSymphony 1.0.0 is GraphQL-only for agent-side Linear operations.
 Operational implications:
 
 - there is no separate local Linear bridge process to start
-- initialized target repos rely on `LINEAR_API_KEY`
-- operators may set `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` instead of
-  relying on a long-lived `LINEAR_API_KEY`; `opensymphony run` mints a Linear
-  OAuth client-credentials token at startup and uses it for scheduler and
-  worker Linear calls
+- Set both `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` for OAuth, or
+  supply a personal `LINEAR_API_KEY`. The OAuth pair takes precedence.
+  Worker shells must preserve the injected `LINEAR_API_KEY`. See
+  [Linear authentication](linear-and-tools.md) for workspace verification.
 - `opensymphony run` keeps its local worker/snapshot tick every 5s, while
   Linear reads use cheaper internal cadences: running state every 30s,
   dispatch discovery every 60s, terminal cleanup every 5 minutes, and full
