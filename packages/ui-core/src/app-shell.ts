@@ -7632,16 +7632,19 @@ function appShellStyles(): string {
     .os-code-graph .os-kg-status { background: #18303a; color: #dff7ff; border-color: #5ca0b8; }
     .os-code-graph .os-kg-label { background: rgba(24, 34, 44, 0.96); color: #f2f7fb; border-color: #526579; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35); }
     .os-code-graph .os-kg-label.is-selected { background: rgba(47, 32, 23, 0.98); color: #ffedd5; border-color: #fb923c; }
-    .os-code-graph .os-kg-label.is-hovered { color: #ffffff; border-color: #8bd0e6; }
-    .os-code-graph .os-kg-tooltip { background: rgba(17, 24, 32, 0.98); color: #f2f7fb; border-color: #526579; box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48); }
-    .os-code-graph .os-kg-tooltip span { color: #cbd5e1; }
-    .os-code-graph .os-kg-tooltip em { color: #8bd0e6; }
+    .os-code-graph .os-kg-label:hover, .os-code-graph .os-kg-label.is-hovered { background: #18303a; color: #ffffff; border-color: #8bd0e6; }
     .os-code-graph .os-kg-controls-hint { color: #a8b3bf; }
     .os-kg-area-label { position: absolute; transform: translate(-50%, -50%); font-size: 17px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.8; text-shadow: 0 1px 0 rgba(255, 255, 255, 0.75); transition: opacity 0.18s ease; pointer-events: none; white-space: nowrap; }
-    .os-kg-tooltip { position: absolute; transform: translate(-50%, -100%); display: grid; gap: 2px; max-width: 260px; padding: 8px 10px; border: 1px solid #cbd5df; border-radius: 8px; background: rgba(255, 255, 255, 0.97); box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16); pointer-events: none; z-index: 3; }
+    /* Code Graph stays dark even when the surrounding app is light. */
+    .os-kg-tooltip { position: absolute; transform: translate(-50%, -100%); display: grid; gap: 2px; max-width: 260px; padding: 8px 10px; border: 1px solid #526579; border-radius: 8px; background: #18232e; color: #f2f7fb; box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48); pointer-events: none; z-index: 3; overflow-wrap: anywhere; }
     .os-kg-tooltip strong { font-size: 12px; line-height: 1.25; white-space: normal; }
-    .os-kg-tooltip span { color: #536170; font-size: 11px; }
-    .os-kg-tooltip em { color: #23566f; font-size: 11px; font-style: normal; }
+    .os-kg-tooltip span { color: #cbd5e1; font-size: 11px; }
+    .os-kg-tooltip em { color: #8bd0e6; font-size: 11px; font-style: normal; }
+    @media (prefers-color-scheme: light) {
+      .os-knowledge-graph:not(.os-code-graph) .os-kg-tooltip { background: #fff; color: #17202a; border-color: #cbd5df; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16); }
+      .os-knowledge-graph:not(.os-code-graph) .os-kg-tooltip span { color: #536170; }
+      .os-knowledge-graph:not(.os-code-graph) .os-kg-tooltip em { color: #23566f; }
+    }
     .os-kg-controls-hint { position: absolute; right: 8px; bottom: 6px; color: #8a97a3; font-size: 10.5px; letter-spacing: 0.02em; pointer-events: none; user-select: none; }
     @media (prefers-reduced-motion: reduce) { .os-kg-label { transition: none; } }
     .os-knowledge-stage :is(.os-kg-label, .os-kg-area-label) { inset: 0 auto auto 0; transform: none; transform-origin: 0 0; width: max-content; max-width: min(255px, 70%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; pointer-events: auto; transition: none; }
@@ -8030,6 +8033,7 @@ function appShellStyles(): string {
       .os-code-delta-badge { color: #fbbf24; }
       .os-kg-list li, .os-kg-inspector { background: #111820; border-color: #2a3440; }
       .os-kg-label { background: rgba(17, 24, 32, 0.92); color: #d9e2ea; border-color: #2a3440; }
+      .os-kg-label.is-hovered { color: #fed7aa; border-color: #fb923c; }
       .os-kg-label.is-selected { background: rgba(47, 32, 23, 0.95); color: #fed7aa; border-color: #fb923c; box-shadow: 0 0 0 1px rgba(251, 146, 60, 0.22), 0 8px 18px rgba(0, 0, 0, 0.2); }
       .os-kg-list li.is-selected { background: #2a2118; border-color: #fb923c; box-shadow: inset 3px 0 0 rgba(251, 146, 60, 0.95); }
       .os-kg-list button { color: #d9e2ea; }

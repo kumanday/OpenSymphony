@@ -57,11 +57,13 @@ adapter instead of the local gateway (see `apps/desktop/src/index.ts`).
 Packaged Tauri builds never carry a query string, so production behavior is
 unchanged.
 
-Knowledge Graph repaints its canvas when the system switches between light
-and dark mode. Code Graph keeps a dark canvas in both modes. For website
-screenshots, open `?fixtures` in a 1440 × 940 viewport with dark mode and
-reduced motion enabled. Wait for `canvas[data-nonblank=true]` and the area
-labels to appear before capturing the full page.
+Knowledge Graph follows the system appearance for its canvas, labels and
+hover cards. Hover a node to see its full title, type, link count and areas
+when available. Code Graph keeps a dark canvas and overlays in both modes.
+
+For website screenshots, open `?fixtures` in a 1440 × 940 viewport with dark
+mode and reduced motion enabled. Wait for `canvas[data-nonblank=true]` and
+the area labels to appear before capturing the full page.
 
 ### Renderer architecture
 
@@ -268,6 +270,9 @@ deterministic workbench only.
 
 ### Tests that gate this area
 
+- `scripts/validation/graph-browser.mjs` checks the contrast of area labels,
+  hovered node labels and each line of the hover card in both themes.
+  Run it against the built desktop frontend in Chromium and with `--webkit`.
 - `packages/ui-core/__tests__/knowledge-graph-scene.test.ts` — projector ↔
   THREE parity, camera ops, hulls (incl. multi-area and outlier trimming),
   label LOD, hover emphasis, hit-tests, fixture density/determinism.

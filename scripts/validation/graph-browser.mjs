@@ -21,6 +21,58 @@ const url = "http://127.0.0.1:" + server.address().port + "/?fixtures";
 const errors = [];
 const slow = [];
 const percentile = samples => samples.sort((a,b) => a - b)[Math.ceil(samples.length * .95) - 1];
+
+// Exercise the same rendered labels on both paint backends in each theme.
+// The Code Graph keeps its dark surface when the system switches to light.
+async function checkGraphContrast(page, canvas, surface) {
+  for (const colorScheme of ["dark", "light"]) {
+    await page.emulateMedia({ colorScheme });
+    const { samples, backdrop } = await canvas.evaluate(c => {
+      const stage = c.closest("[data-kg-stage]");
+      const style = selector => {
+        const element = stage.querySelector(selector);
+        if (!element) throw new Error(`Missing graph element: ${selector}`);
+        return getComputedStyle(element);
+      };
+      const area = style(".os-kg-area-label:not([hidden])");
+      const samples = [["area", area.color, area.backgroundColor]];
+      const rect = c.getBoundingClientRect();
+      const node = c.__kgDebug.scene.nodes.find(n =>
+        n.x > 140 && n.x < rect.width - 140 && n.y > 120 && n.y < rect.height - 100);
+      if (!node) throw new Error("No visible graph node for hover test");
+      c.dispatchEvent(new PointerEvent("pointermove", {
+        clientX: rect.x + node.x, clientY: rect.y + node.y, pointerType: "mouse",
+      }));
+      const label = style(".os-kg-label.is-hovered:not([hidden])");
+      samples.push(["hovered node", label.color, label.backgroundColor]);
+      const card = style("[data-kg-tooltip]");
+      for (const tag of ["strong", "span", "em"]) {
+        samples.push([tag, style("[data-kg-tooltip] " + tag).color, card.backgroundColor]);
+      }
+      c.dispatchEvent(new PointerEvent("pointerleave"));
+      return { samples, backdrop: getComputedStyle(stage).backgroundColor };
+    });
+    const dark = surface === "code" || colorScheme === "dark";
+    for (const [part, foreground, background] of samples) {
+      const fg = luminance(foreground);
+      const bg = luminance(background, backdrop);
+      const ratio = dark ? (fg + 0.05) / (bg + 0.05) : (bg + 0.05) / (fg + 0.05);
+      assert.ok(ratio >= 4.5, `${surface} ${colorScheme} ${part}: ${foreground} on ${background}`);
+    }
+  }
+}
+
+function luminance(rgb, backdrop = "rgb(0, 0, 0)") {
+  const channels = rgb.match(/[\d.]+/g).map(Number);
+  const base = backdrop.match(/[\d.]+/g).map(Number);
+  const alpha = channels[3] ?? 1;
+  const [r, g, b] = channels.slice(0, 3).map((value, i) => {
+    const c = (value * alpha + base[i] * (1 - alpha)) / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
 try {
   for (const scale of [1,2]) for (const mode of engine === chromium ? ["auto","overlay","fault"] : ["auto"]) {
     const page = await browser.newPage({ viewport: {width:1440,height:940}, deviceScaleFactor:scale, reducedMotion:"reduce" });
@@ -73,6 +125,7 @@ try {
       assert.ok(stats.colors > 3 && stats.nodes > 0 && stats.pinched && stats.reduced === "true");
       if (mode === "auto" && stats.api === "function") assert.equal(stats.backend, "drawable");
       if (stats.ready > 500 || pan > 33) slow.push({surface,mode,scale,ready:stats.ready,pan});
+      await checkGraphContrast(page, canvas, surface);
       if (surface === "knowledge") {
         await page.locator("[data-camera=fit]").first().click();
         await page.locator(".os-facets summary").click();
