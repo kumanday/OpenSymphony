@@ -33,6 +33,9 @@ sequenceDiagram
 
 ## Configure a local agent
 
+[Worker memory setup](worker-memory.md#acp-profiles) covers HTTP attachments
+and the explicit CLI option for adapters such as pi-acp.
+
 Install the agent's CLI and complete its own login first. Then add a named
 profile to the selected central config. This excerpt assumes the rest of the
 instance and tracker configuration already exists:

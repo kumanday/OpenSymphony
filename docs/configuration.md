@@ -852,6 +852,11 @@ When archive succeeds and the repo uses the managed local OpenHands server,
 OpenSymphony also moves the issue's persisted conversation from the repo-scoped
 `active/` store to `archived/`.
 
+See [worker memory setup](worker-memory.md) to check a harness, use
+`init --configure-codex-memory` with an existing Codex shell allowlist or
+select an ACP profile's memory transport. With `memory.serve: false` the
+worker cannot fall back to the issue checkout's database.
+
 When `memory.serve` uses the default `127.0.0.1:0` bind, the first successful
 run records the selected loopback address in
 `<workspace-root>/.opensymphony-memory-bind.json`. Later daemon starts reuse
@@ -1081,8 +1086,12 @@ The host supplies `LaunchContext.services: HostServices`. Its `read_files`,
 implemented callbacks. `mcp_servers` contains resolved host-owned scoped MCP
 attachments: stdio is baseline support, while HTTP and SSE require the peer's
 advertisement. Every supplied server is required; unsupported transports fail
-before session creation. Existing memory grants can be passed as an HTTP server
-named `opensymphony-memory` with the issued Authorization header. Resolved values
+before session creation. The default
+`acp.profiles.<name>.memory_transport: http` attaches `opensymphony-memory`
+with the issued Authorization header. Set `memory_transport: cli` for a
+shell-capable agent that cannot accept HTTP attachments. The scoped CLI
+still uses the supervised MCP endpoint. Changing this option changes the
+launch identity. Resolved values
 stay out of the profile. Every stdio MCP argument value is structurally masked
 in captured requests; credential option values in separate and equals forms,
 including generic header values, are also redacted from echoed events and

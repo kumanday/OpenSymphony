@@ -87,6 +87,9 @@ Choose [OpenHands](#openhands-runtime-environment),
 [Codex](#codex-runtime-environment), or [an ACP agent](#acp-agents) for
 your first run. The [configuration guide](docs/configuration.md) covers
 model profiles, credentials, and routing overrides.
+[Connect workers to project memory](docs/worker-memory.md) for Codex,
+OpenHands, Pi, Claude Code, OpenCode and DeepSeek Harness. The guide covers
+MCP setup, Codex shell allowlists and a live read check.
 
 ### OpenHands runtime environment
 
@@ -187,6 +190,9 @@ for mirrors, install paths, and checksum verification.
 </details>
 
 ## Project memory
+
+Workers read shared memory through the [scoped MCP server](docs/worker-memory.md).
+The orchestrator supplies the connection when it starts a worker.
 
 When an issue reaches a terminal state, OpenSymphony can capture its Linear
 history, linked GitHub pull requests, and changed files. It stores the

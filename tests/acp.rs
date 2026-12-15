@@ -20,6 +20,7 @@ fn profile(mode: &str) -> AcpProfile {
         ],
         transport: "stdio".into(),
         protocol_versions: vec![1],
+        memory_transport: Default::default(),
         env_refs: BTreeMap::new(),
         auth: Some(AcpAuth {
             method_id: "test_auth".into(),

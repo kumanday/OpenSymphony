@@ -934,6 +934,7 @@ fn memory_read_commands_forward_worker_scope_to_mcp_endpoint() {
         .env("OPENSYMPHONY_MEMORY_ENDPOINT", &server.base_url)
         .env("OPENSYMPHONY_MEMORY_PROJECT", "project-alpha")
         .env("OPENSYMPHONY_MEMORY_EXECUTION_REPO", "services/api")
+        .env("OPENSYMPHONY_MEMORY_TOKEN", "worker-grant")
         .output()
         .expect("command should run");
 
@@ -2590,4 +2591,93 @@ fn memory_recapture_requires_a_current_explicit_review() -> Result<(), Box<dyn s
     assert_failure(&run(root, record), "stale review");
     assert_eq!(preview()["gaps"], pending["gaps"]);
     Ok(())
+}
+
+#[test]
+fn worker_memory_rejects_stripped_or_incomplete_grants_even_in_subdirectories() {
+    let repo = TempDir::new().expect("valid test fixture");
+    let nested = repo.path().join("src/nested");
+    fs::create_dir_all(&nested).expect("valid test fixture");
+    fs::create_dir(repo.path().join(".opensymphony")).expect("valid test fixture");
+    fs::write(repo.path().join(".opensymphony/run.json"), "{}").expect("valid test fixture");
+    for (args, envs, expected) in [
+        (vec!["context", "--issue", "TEST-29"], vec![], "scoped MCP"),
+        (
+            vec!["status"],
+            vec![("OPENSYMPHONY_MEMORY_ENDPOINT", "  ")],
+            "scoped MCP",
+        ),
+        (
+            vec!["search", "shared"],
+            vec![
+                ("OPENSYMPHONY_MEMORY_ENDPOINT", "http://127.0.0.1:1/mcp"),
+                ("OPENSYMPHONY_MEMORY_ADMIN_TOKEN", "never-use-admin"),
+            ],
+            "scoped MCP",
+        ),
+        (vec!["init"], vec![], "read-only"),
+        (vec!["reindex"], vec![], "read-only"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_opensymphony"))
+            .current_dir(&nested)
+            .env_clear()
+            .envs(envs)
+            .arg("memory")
+            .args(args)
+            .output()
+            .expect("valid test fixture");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && message.contains(expected),
+            "{message}"
+        );
+        assert!(!message.contains("never-use-admin"));
+    }
+    assert!(!nested.join(".opensymphony").exists());
+}
+
+#[test]
+fn worker_memory_context_sends_canonical_repo_to_mcp_without_opening_local_config() {
+    let repo = TempDir::new().expect("valid test fixture");
+    fs::create_dir(repo.path().join(".opensymphony")).expect("valid test fixture");
+    fs::write(repo.path().join(".opensymphony/run.json"), "{}").expect("valid test fixture");
+    fs::write(repo.path().join("config.yaml"), "[invalid").expect("valid test fixture");
+    let server = TinyGraphqlServer::start([
+        r#"{"jsonrpc":"2.0","id":"opensymphony-cli","result":{"content":[{"type":"text","text":"scoped handoff"}]}}"#,
+        r#"{"jsonrpc":"2.0","id":"opensymphony-cli","error":{"code":-32000,"message":"scope denied"}}"#,
+    ]);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_opensymphony"));
+    cmd.current_dir(repo.path())
+        .env_clear()
+        .env("OPENSYMPHONY_MEMORY_ENDPOINT", &server.base_url)
+        .env("OPENSYMPHONY_MEMORY_TOKEN", "worker-grant")
+        .args([
+            "memory",
+            "context",
+            "--issue",
+            "TEST-29",
+            "--repo",
+            "/owner/checkout",
+            "--include",
+            "TEST-28",
+            "--paths",
+            "src",
+            "--include-code-intel",
+        ]);
+    let out = cmd.output().expect("valid test fixture");
+    assert_success(&out, "worker context");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "scoped handoff"
+    );
+    let failure = cmd.output().expect("valid test fixture");
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("scope denied"));
+    for body in server.requests() {
+        let msg: serde_json::Value = serde_json::from_str(&body).expect("valid test fixture");
+        assert_eq!(msg["params"]["name"], "memory.context");
+        assert_eq!(msg["params"]["arguments"]["repo"], "/owner/checkout");
+        assert_eq!(msg["params"]["arguments"]["includeCodeIntel"], true);
+        assert!(!body.contains("worker-grant"));
+    }
 }

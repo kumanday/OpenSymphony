@@ -573,8 +573,9 @@ as a fresh attempt.
 For worker or tool access, `opensymphony run` starts the read-only memory server
 when memory is initialized and `memory.serve` is not disabled. The supervised
 server binds to loopback on an ephemeral port by default, reports the endpoint
-through the control-plane recent events, and passes
-`OPENSYMPHONY_MEMORY_ENDPOINT` into managed local OpenHands workers. Manual
+through the control-plane recent events, and supplies a scoped connection
+to each worker. [Test the connection inside the harness](worker-memory.md#verify-a-worker-read)
+to catch environment filtering and missing ACP capabilities. Manual
 operation is also available with `opensymphony memory serve --addr
 127.0.0.1:8765`, which exposes MCP-style `initialize`, `tools/list`, and
 `tools/call` JSON-RPC methods at `/mcp`. Set `OPENSYMPHONY_MEMORY_TOKEN` or
@@ -583,9 +584,8 @@ pass `--token` to require bearer-token access for read tools. Admin tools
 `memory.export_okf`, `memory.import_okf`, and `memory.ingest_code_intel`)
 require `OPENSYMPHONY_MEMORY_ADMIN_TOKEN` or `--admin-token`. When only the
 admin token is configured, it also gates read tools; do not inject that token
-into ordinary worker or shared managed-server environments. A configured
-read token is likewise injected only as the per-conversation worker grant, not
-into the shared managed-server environment. Authenticated operator calls using
+into ordinary worker or shared managed-server environments. OpenHands receives a separate
+grant through each conversation's MCP configuration. Authenticated operator calls using
 the configured read or admin bearer may still perform ordinary read calls on a
 supervised server; only unauthenticated unscoped reads are rejected as worker
 requests. When `code_intel.enabled` is true,
