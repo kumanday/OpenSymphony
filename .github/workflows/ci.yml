@@ -50,6 +50,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      - name: review gate fixtures
+        run: python3 -B .github/scripts/test_review_gate.py
       - name: build tests
         run: cargo test --workspace --no-run --timings
       - name: test

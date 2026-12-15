@@ -185,6 +185,8 @@ fn update_help_explains_self_update_and_skill_refresh() {
         "Usage: opensymphony update",
         "--target-branch <BRANCH>",
         "--code-review <PROVIDER>",
+        "--auto-merge <MODE>",
+        "--required-check <NAME>",
     ] {
         assert!(
             stdout.contains(snippet),

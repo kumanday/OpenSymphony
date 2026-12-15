@@ -166,10 +166,13 @@ workflow.
    - `Merging` -> on entry, open and follow `.agents/skills/land/SKILL.md`; do not call `gh pr merge` directly.
    - `Rework` -> run rework flow.
    - `Done` -> do nothing and shut down.
-4. Check whether a PR already exists for the current branch and whether it is closed.
-   - For `Todo`, `In Progress`, or `Rework`: if a branch PR exists and is `CLOSED` or `MERGED`, treat prior branch work as non-reusable for this run.
-   - For `Todo`, `In Progress`, or `Rework`: create a fresh branch from the configured target branch and restart execution flow as a new attempt.
-   - For `Human Review` or `Merging`: if the attached PR is already `MERGED`, do **not** reset the branch; update the workpad/dashboard as needed and move the issue to `Done`.
+4. Before resuming branch work, check the attached PR for this attempt.
+   - Verify the repository, target and head against the issue and workpad.
+     Only when GitHub confirms `MERGED` on that PR, finalize the handoff,
+     workpad and dashboard and move the issue to `Done`. This applies to
+     every active state, including after a restart.
+   - Keep an open PR and its branch. Start a fresh branch from the configured
+     target only for a closed, unmerged PR or a superseded attempt.
 5. For `Todo` tickets, do startup sequencing in this exact order:
    - `update_issue(..., state: "In Progress")`
    - find/create `## Agent Harness Workpad` bootstrap comment
@@ -274,7 +277,7 @@ Active review provider: `codex`
 Both providers post standard GitHub reviews with inline comments. Every PR gets
 at least one and at most eight completed full-PR scans when a provider is active:
 the automatic scan at PR creation, then only the re-triggers needed after the
-review finds issues and remediation changes the head. Treat findings from either
+head changes after review, CI remediation or conflict resolution. Treat findings from either
 provider identically under the PR feedback sweep protocol below.
 
 Track completed scans in the single workpad with scan number, reviewed head SHA,
@@ -317,6 +320,30 @@ Codex guardrails (mandatory whenever the active provider is `codex`):
 AI review comments are posted by `github-actions[bot]` (openhands, job name
 `openhands-review`) or by the Codex connector bot (`chatgpt-codex-connector`).
 Treat both as actionable AI feedback in the sweep protocol.
+
+## Review-gated auto-merge
+
+Manual approval is the default. This section takes precedence over manual waiting
+instructions only when the trusted default branch enables `review-gated` in
+`.github/opensymphony-auto-merge.json`, the repository switch
+`OPENSYMPHONY_AUTO_MERGE` is true, and this ready same-repository PR targets
+`develop` with Codex review. Keep promotion and enforcement changes manual.
+
+- Open managed PRs with the `symphony` label. Only add `symphony-ready` after
+  validation, green required CI, a successful `code-review-clean` for this
+  head, and the full Linear-first feedback sweep. Missing or pending review
+  evidence means wait for the current scan. Never infer readiness from emoji.
+- Remove your readiness label before any push or immediately on new feedback.
+  Preserve `human-review` and `do-not-merge`. Resolve feedback, rerun validation
+  and obtain a clean review of the new head within the eight-scan limit. If
+  automation cannot qualify, use the normal Human Review path.
+- After signaling readiness, `gh workflow run review-gated-auto-merge.yml` on
+  the default branch can accelerate the scheduled check. Use no inputs.
+- While eligible, monitor checks, feedback and the head in In Progress. The
+  trusted workflow alone performs the squash. Never enable native auto-merge.
+  On confirmed GitHub MERGED, update the workpad and dashboard and move the
+  linked issue to Done. Leave memory capture and workspace cleanup to the
+  configured lifecycle.
 
 ## PR feedback sweep protocol (required)
 
@@ -410,7 +437,9 @@ Use this only when completion is blocked by missing required tools or missing au
 6.  Re-check all acceptance criteria and close any gaps.
 7.  Before every `git push` attempt, run the required validation for your scope and confirm it passes; if it fails, address issues and rerun until green, then commit and push changes.
 8.  Attach the PR URL to the Linear issue through the repo-local `linear` skill using `attachmentLinkGitHubPR` (preferred) or `attachmentLinkURL` when the target is not a GitHub PR. This is REQUIRED - do not rely on mentioning the PR URL in comments alone. The PR must appear in the issue's Links/Attachments section.
-    - Ensure the GitHub PR has label `symphony` (add it if missing).
+    - Verify the `symphony` label. Only confirmed manual projects without
+      that label may open an unlabeled PR. Follow the push skill when the
+      policy or label availability is uncertain.
     - Do **not** re-trigger AI review when this push created the PR; the PR open already triggered the initial review.
     - A branch update does not itself request a review. Follow the eight-scan
       ledger in the PR feedback sweep protocol.
@@ -430,12 +459,13 @@ Use this only when completion is blocked by missing required tools or missing au
     - Stop after a clean scan. At the eight-scan limit, verify any remaining
       fixes by exact-commit local review. Resolve feedback and rerun checks.
     - Re-open and refresh the workpad before state transition so `Plan`, `Acceptance Criteria`, and `Validation` exactly match completed work.
-12. Only then move issue to `Human Review`.
+12. For manual landing, move the issue to `Human Review` after these checks.
+    For an eligible automated landing, follow Review-gated auto-merge above.
     - Exception: if blocked by missing required non-GitHub tools/auth per the blocked-access escape hatch, move to `Human Review` with the blocker brief and explicit unblock actions.
 13. For `Todo` tickets that already had a PR attached at kickoff:
     - Ensure all existing PR feedback was reviewed and resolved, including inline review comments (code changes or explicit, justified pushback response).
     - Ensure branch was pushed with any required updates.
-    - Then move to `Human Review`.
+    - Then apply the landing route in step 12.
 
 ## Step 3: Human Review and merge handling
 
@@ -497,7 +527,8 @@ For most code review feedback (addressing comments, small fixes, requested tweak
    not received a clean scan and fewer than eight scans have completed. A clean
    scan for the unchanged head ends the cycle. At the ceiling, use exact-commit
    local review and never request scan 9.
-7. Move the issue back to `Human Review` once all feedback is addressed.
+7. After resolving feedback, repeat the Step 2 readiness checks and use
+   the applicable manual or review-gated route.
 
 **Preserve review history**: Keeping the same PR preserves all discussion context, review threads, and decision history. Reviewers can see incremental changes rather than starting from scratch.
 
@@ -533,12 +564,13 @@ For major rework:
   back in the originating thread.
 - PR feedback sweep is complete and no actionable comments remain.
 - PR checks are green, branch is pushed, and PR is linked on the issue.
-- Required PR metadata is present (`symphony` label).
+- The `symphony` label is present, or the project uses manual approval and
+  the label is unavailable.
 
 ## Guardrails
 
-- If the branch PR is already closed/merged, do not reuse that branch or prior implementation state for continuation.
-- For closed/merged branch PRs, create a new branch from the configured target branch and restart from reproduction/planning as if starting fresh.
+- Verify the current attached attempt and reconcile a confirmed merge before
+  branch work. Restart only for a closed, unmerged or superseded attempt.
 - **Do not close an open PR for minor feedback or incremental changes** - address feedback in the same branch/PR to preserve review history and discussion context.
 - Only close a PR and start fresh for major rework (fundamentally flawed approach, unrecoverable branch, or completely changed scope).
 - If issue state is `Backlog`, do not modify it; wait for human to move it to `Todo`.

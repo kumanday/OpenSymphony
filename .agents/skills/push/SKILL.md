@@ -35,8 +35,10 @@ description:
    - Always run a whitespace/conflict-marker check such as `git diff --check`.
    - If no runnable validation is available, state that explicitly before
      pushing.
-3. Push branch to `origin` with upstream tracking if needed, using whatever
-   remote URL is already configured.
+3. Check for an attached PR before pushing. Reconcile a merged attempt
+   under `WORKFLOW.md`. For an open managed PR remove `symphony-ready`
+   if present and verify its removal before updating the branch. Keep
+   `symphony` and all operator holds. Push to the configured `origin`.
 4. If push is not clean/rejected:
    - If the failure is a non-fast-forward or sync problem, run the `pull`
      skill to merge the configured target branch, resolve conflicts, and rerun
@@ -49,9 +51,13 @@ description:
 5. Determine the PR state and intended base. Prepare the description and
    complete the checks below before creating or editing a PR.
    - Read `WORKFLOW.md` `Target branch:` and use it as the PR base.
-   - For a new PR, use the configured target branch.
+   - Open a non-draft PR against the configured target branch to trigger
+     the initial review. Include `--label symphony` when available and
+     verify the label. Only confirmed manual projects may open without it.
+     If automation is enabled or uncertain, stop on a missing label. Never
+     retry a failed labeled creation as an unlabeled PR.
    - For an open PR, check whether its base needs correction.
-   - If branch is tied to a closed/merged PR, create a new branch + PR.
+   - Start fresh for a closed, unmerged PR or a superseded attempt.
    - Write a proper PR title that clearly describes the change outcome
    - For branch updates, explicitly reconsider whether current PR title still
      matches the latest scope; update it if it no longer does.
@@ -70,7 +76,15 @@ description:
    `opensymphony memory lint --pr-body < "$PR_BODY_FILE"`. Resolve findings
    and run any project checker. Inspect the complete draft for confidential
    information even when checks pass. Create or edit with that same file.
-8. Reply with the PR URL from `gh pr view`.
+8. Attach the PR and verify its head commit and checks. Follow the review
+   ledger in `WORKFLOW.md` for new commits, including CI fixes. A clean
+   review of an older commit does not authorize the new head. If this
+   attempt has already merged, follow the merge policy and reconcile the
+   issue before pushing or creating any replacement.
+9. Report the PR URL. In an opted-in project leave `symphony-ready` off
+   until the final validation and feedback sweep for this head.
+   If the project lacks `## Review-gated auto-merge` in `WORKFLOW.md`,
+   follow the manual path. A push alone never establishes readiness.
 
 ## Commands
 
@@ -88,7 +102,9 @@ git diff --check
 # go test ./...
 # make test
 
-# Initial push: respect the current origin remote.
+# Before any push to an existing PR, check its state and withdraw
+# symphony-ready if present. Verify removal. Preserve all other labels.
+# For a new branch, push to the configured origin.
 git push -u origin HEAD
 
 # If that failed because the remote moved, use the pull skill. After
@@ -109,7 +125,7 @@ if [ -z "$target_branch" ]; then
 fi
 pr_state=$(gh pr view --json state -q .state 2>/dev/null || true)
 if [ "$pr_state" = "MERGED" ] || [ "$pr_state" = "CLOSED" ]; then
-  echo "Current branch is tied to a closed PR; create a new branch + PR." >&2
+  echo "Check the attached PR and reconcile a merged attempt before starting new work." >&2
   exit 1
 fi
 
@@ -127,7 +143,17 @@ elif grep -Eq '<!--|TODO|TBD' "$PR_BODY_FILE"; then
   exit 1
 fi
 if [ -z "$pr_state" ]; then
-  gh pr create --base "$target_branch" --title "$PR_TITLE" --body-file "$PR_BODY_FILE"
+  # Set merge_mode=manual only after verifying the trusted project's
+  # manual policy. An absent policy in a project without the gate is manual.
+  labels=$(gh api 'repos/{owner}/{repo}/labels?per_page=100' --paginate --jq '.[].name') || exit 1
+  if printf '%s\n' "$labels" | grep -Fxq symphony; then
+    gh pr create --label symphony --base "$target_branch" --title "$PR_TITLE" --body-file "$PR_BODY_FILE" || exit 1
+  elif [ "${merge_mode:-}" = manual ]; then
+    gh pr create --base "$target_branch" --title "$PR_TITLE" --body-file "$PR_BODY_FILE" || exit 1
+  else
+    echo "The symphony label is required unless manual approval is confirmed." >&2
+    exit 1
+  fi
 else
   gh pr edit --base "$target_branch" --title "$PR_TITLE" --body-file "$PR_BODY_FILE"
 fi

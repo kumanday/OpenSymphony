@@ -1,0 +1,45 @@
+name: Review-gated squash
+
+# These events use the default branch. Never run a PR checkout with this token.
+on:
+  issue_comment:
+    types: [created, edited, deleted]
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: opensymphony-review-gate
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    if: >-
+      vars.OPENSYMPHONY_AUTO_MERGE == 'true' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name != 'issue_comment' || github.event.issue.pull_request != null)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      checks: write
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/scripts/review_gate.py
+            /.github/opensymphony-auto-merge.json
+            /WORKFLOW.md
+          sparse-checkout-cone-mode: false
+      - name: Reconcile current review and check evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/review_gate.py --apply

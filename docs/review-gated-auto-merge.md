@@ -1,0 +1,161 @@
+# Review-gated squash merges
+
+Manual approval is the default. An operator can let GitHub squash eligible
+same-repository PRs into `develop`. The workflow checks CI and the latest
+Codex review against the same commit. It leaves `main`, release promotion,
+forks, drafts and changes to enforcement for maintainers.
+
+## Install locally
+
+For a new checkout, run `opensymphony init --target-branch develop --review-provider codex`
+and complete [Codex review setup](codex-code-review-setup.md). For an existing
+checkout, check the target and provider in `WORKFLOW.md`. Refresh the shared
+push and land skills with `opensymphony update` after saving local edits.
+Keep any repository-specific rules in `AGENTS.md`.
+
+Run the offline installer from the initialized project root. OpenSymphony
+requires the aggregate `rust` job, `acp-windows` and `typescript`. Other
+projects supply their own unique GitHub Actions job names.
+
+```bash
+opensymphony update --auto-merge review-gated --required-check rust \
+  --required-check acp-windows --required-check typescript --dry-run
+opensymphony update --auto-merge review-gated --required-check rust \
+  --required-check acp-windows --required-check typescript
+git status --short
+```
+
+The CLI bundles `.github/workflows/review-gated-auto-merge.yml` and
+`.github/scripts/review_gate.py`. It appends worker guidance if missing and
+writes `.github/opensymphony-auto-merge.json` last. Repeating the command
+preserves identical files. Omit all check flags to reuse installed names.
+Supplying any names replaces the list. The CLI refuses symlinks and conflicting
+gate assets. To upgrade a customized script or workflow, preserve it separately,
+inspect the bundled version and reconcile the changes before committing.
+The installer leaves GitHub permissions, rules and variables unchanged.
+
+## Activate deliberately
+
+1. Review and land the files through the normal manual process. The trusted
+   copy belongs on the repository's **default branch**, including when that
+   requires a separate manual promotion from `develop`. Confirm that branch
+   selects `review-gated`, `develop` and `codex`. Protect it and every promotion
+   branch independently with human approval. Allow squash merges. Leave native
+   auto-merge off and cancel any existing enrollment.
+2. Create `human-review`, `do-not-merge`, `symphony` and `symphony-ready` labels.
+   Hold any open PRs that should remain manual before enabling the project.
+   Review repository write access and workflow changes. Check names pinned to
+   GitHub Actions identify the app, so keep those job names unique across
+   trusted workflows. Keep write permissions out of PR test jobs.
+3. In **Settings → Rules → Rulesets**, create a branch ruleset targeting
+   `refs/heads/develop`. Require a pull request, resolved review threads,
+   up-to-date branches and the four required checks below. Select GitHub
+   Actions as each check source. Zero required approvals lets qualifying PRs
+   land without a manual wait. Any additional required approvals still apply.
+   Restrict **Always allow** bypass to the designated maintainer team for
+   deliberate direct pushes and documented manual exceptions. Keep Actions
+   and automation accounts off that list. Inspect active rules with
+   [Get rules for a branch](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch).
+4. Set the Actions repository variable `OPENSYMPHONY_AUTO_MERGE` to `true`
+   only when ready. If GitHub needs a sample check to select its source,
+   first put all open PRs on hold and run the workflow with the new ruleset
+   disabled. The workflow can publish review checks while the ruleset is
+   incomplete. Verify the sample, activate the complete ruleset and inspect
+   the results before releasing holds.
+
+For OpenSymphony, the required-check portion of the ruleset has this shape.
+
+```json
+{
+  "type": "required_status_checks",
+  "parameters": {
+    "strict_required_status_checks_policy": true,
+    "required_status_checks": [
+      {"context": "rust", "integration_id": 15368},
+      {"context": "acp-windows", "integration_id": 15368},
+      {"context": "typescript", "integration_id": 15368},
+      {"context": "code-review-clean", "integration_id": 15368}
+    ]
+  }
+}
+```
+
+```bash
+gh api repos/{owner}/{repo}/rules/branches/develop --paginate
+gh workflow run review-gated-auto-merge.yml
+```
+
+The second command initiates a live reconciliation of **all** open
+`develop` PRs. Run it only in an activated project.
+
+## Inspect a pull request
+
+From a trusted checkout with authenticated `gh`, inspect the review and
+successful job names without publishing a check or requesting a merge.
+
+```bash
+GITHUB_REPOSITORY=kumanday/OpenSymphony python3 -I .github/scripts/review_gate.py --pr 266
+GITHUB_REPOSITORY=kumanday/OpenSymphony python3 -I .github/scripts/review_gate.py --pr 267
+```
+
+Both examples have green CI. PR #266 has a clean review on `dbd757b`.
+PR #267 has a clean review on `fafed1f` and a final head of `b0a4cf6`.
+The script reports a stale review for #267. Both PRs are already merged.
+
+## How the workflow decides
+
+The workflow runs on issue-comment events, completion of the `ci` workflow,
+manual dispatch on the default branch and a 15-minute schedule. The schedule
+also picks up label changes and projects with differently named CI workflows.
+Each run reads the trusted default branch at the event SHA and verifies it
+is still current. It uses the job token with read access to issues and PRs,
+write access to [checks](https://docs.github.com/en/rest/checks/runs)
+and contents for the squash. It reads PR metadata through GitHub APIs.
+It never checks out a proposed branch or runs its code or artifacts.
+
+- `code-review-clean` requires the Codex App (1144995), bot (199175422)
+  and verified editor for an edited summary. The single structured
+  `codex-review-state:v1` entry must mark code review completed on the full
+  head SHA with both finding flags false. Unresolved threads, requested
+  changes, hidden summaries, malformed data and stale commits block success.
+  A missing or running scan stays pending. Reactions, arbitrary comments
+  and a successful job that skipped its review step give no clearance.
+- The gate requires successful completed checks for the head, an active
+  ruleset and a clean GitHub merge state. It checks both paths of renames.
+  Changes under `.github/`, shared skills, workflow and agent instructions
+  (including nested `AGENTS.md` files),
+  project config and the gate installer stay manual. Dependabot follows the
+  same rules. A human comment or nonempty review summary submitted or edited at
+  or after the Codex result pauses automation. Resume after a fresh review
+  of a remediated commit or hand off to a maintainer.
+  Use a hold label for durable intervention. A human may merge manually
+  under normal protections or use an authorized exception when a fork,
+  unsupported review or scan ceiling precludes the required check.
+- Workers open PRs with `symphony`. They add `symphony-ready` after the
+  verified summary, green CI, validation and the Linear-first feedback sweep.
+  The workflow verifies that timing. The worker owns Linear access and removes
+  readiness before pushing or responding to new feedback. Preserve operator
+  holds. Follow the workpad ledger for the eight-scan cap. The workflow
+  rejects more than seven explicit requests in addition to the initial scan.
+  It never requests a scan. If the final fix needs local review, hand it off
+  for manual landing. Incomplete API evidence, including more than 100
+  comments, labels, reviews, threads or check runs, blocks automation.
+- The workflow rereads checks, review, labels, head and base before a
+  [SHA-bound squash request](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request).
+  GitHub enforces the expected head and active rules at merge time. The API
+  lacks atomic conditions for a label change, comment edit or base retarget.
+  Keep independent protections on other branches. Cancel running jobs before
+  intervening in a race. A rejected request leaves no standing enrollment.
+- While eligible, keep the issue In Progress and monitor the PR. After GitHub
+  confirms MERGED on the attached PR, finalize the handoff and dashboard,
+  then move the issue to Done. Normal terminal reconciliation handles capture
+  and cleanup according to project settings.
+
+## Roll back
+
+Set `OPENSYMPHONY_AUTO_MERGE` to `false`, cancel in-flight jobs and verify
+which PRs, if any, merged. Restore the manual ruleset, including human review
+and CI, and remove the required `code-review-clean` check before relying on
+manual landing. Run `opensymphony update --auto-merge manual`, review the
+policy diff and land it on the trusted default branch. The disabled workflow
+and saved CI names can remain installed.

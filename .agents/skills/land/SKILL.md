@@ -2,7 +2,7 @@
 name: land
 description:
   Land a PR by monitoring conflicts, resolving them, waiting for checks, and
-  squash-merging when green; use when asked to land, merge, or shepherd a PR to
+  reconciling manual or automatic merges. Use when asked to shepherd a PR to
   completion.
 ---
 
@@ -14,7 +14,8 @@ description:
 - Keep CI green and fix failures when they occur.
 - Address all review feedback.
 - Confirm PR is ready for merge (green CI, no unresolved comments).
-- **DO NOT MERGE** - the user does the final merge. Hand off when ready.
+- Leave merging to the operator or the trusted repository workflow. Never
+  run a merge command, enable auto-merge or bypass branch protection.
 
 ## Preconditions
 
@@ -23,7 +24,10 @@ description:
 
 ## Steps
 
-1. Locate the PR for the current branch.
+1. Identify the attached PR for the current attempt. Verify repository,
+   target and head. If GitHub reports `MERGED`, reconcile the workpad,
+   handoff and issue under `WORKFLOW.md` before any further branch work.
+   Stop on a closed, unmerged PR.
 2. Confirm the full gauntlet is green locally before any push.
 3. If the working tree has uncommitted changes, commit with the `commit` skill
    and push with the `push` skill before proceeding.
@@ -35,8 +39,10 @@ description:
 7. Watch checks until complete.
 8. If checks fail, pull logs, fix the issue, commit with the `commit` skill,
    push with the `push` skill, and re-run checks.
-9. When all checks are green and review feedback is addressed, set the Linear
-   issue to "Human Review" state. **DO NOT MERGE YOURSELF.**
+9. After validation and review, check the PR state again. Monitor eligible
+   PRs in `In Progress`. For manual approval, use `Human Review` or preserve
+   an existing `Merging` decision. Reconcile a verified merge under
+   `WORKFLOW.md`.
 10. **Context guard:** Before implementing review feedback, confirm it does not
     conflict with the user's stated intent or task context. If it conflicts,
     respond inline with a justification and ask the user before changing code.
@@ -93,14 +99,9 @@ if ! gh pr checks --watch; then
   exit 1
 fi
 
-# PR is ready - move Linear issue to Human Review
-echo "PR #$pr_number is ready:"
-echo "  - CI: green"
-echo "  - Conflicts: resolved"
-echo "  - Review: addressed"
-echo ""
-echo "Move the Linear issue to 'Human Review' state via the repo-local Linear GraphQL helper."
-echo "**DO NOT MERGE** - the user reviews and merges."
+# Check for a merge while checks were running
+gh pr view "$pr_number" --json state,baseRefName,headRefOid,mergeCommit,labels
+echo "Follow WORKFLOW.md for monitoring and merge reconciliation."
 ```
 
 ## Failure Handling
@@ -108,8 +109,7 @@ echo "**DO NOT MERGE** - the user reviews and merges."
 - If checks fail, pull details with `gh pr checks` and `gh run view --log`, then
   fix locally, commit with the `commit` skill, push with the `push` skill, and
   re-run the watch.
-- Use judgment to identify flaky failures. If a failure is a flake (e.g., a
-  timeout on only one platform), you may proceed without fixing it.
+- Investigate flaky checks and confirm a passing rerun for the current head.
 - If CI pushes an auto-fix commit (authored by GitHub Actions), it does not
   trigger a fresh CI run. Detect the updated PR head, pull locally, merge the
   configured target branch if needed, add a real author commit, and force-push
@@ -119,8 +119,10 @@ echo "**DO NOT MERGE** - the user reviews and merges."
   and rerun CI.
 - If mergeability is `UNKNOWN`, wait and re-check.
 - Do not merge while review comments are outstanding.
-- Do not enable auto-merge; this repo has no required checks so auto-merge can
-  skip tests.
+- Keep `human-review` and `do-not-merge` holds in place. Withdraw
+  `symphony-ready` on blocking feedback or before any branch update.
+  A new head needs a fresh clean review, including after a CI or conflict
+  fix. At the scan limit send outstanding work to a human.
 - If the remote PR branch advanced due to your own prior force-push or merge,
   avoid redundant merges; re-run the formatter locally if needed and
   `git push --force-with-lease`.
@@ -152,8 +154,8 @@ To address AI review feedback:
 4. If accepting, implement the fix, commit, and push
 5. Consult the workpad review ledger. A clean completed scan for the current
    head ends automated review. Request another full scan only after remediation
-   changes the head and fewer than eight scans have completed; the automatic
-   scan is scan 1.
+   changes the head and fewer than eight scans have completed. Count the
+   opening scan as scan 1.
 6. After scan 8, use exact-commit local review for later fixes or merge-conflict
    resolution and never request a ninth automated scan.
 

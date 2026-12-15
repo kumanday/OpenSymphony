@@ -144,6 +144,12 @@ Current implementation:
 - `tests/live_pinned_server.rs` provides an opt-in live integration check against the pinned `openhands-agent-server==1.24.0` surface for external-mode auth success and failure
 - `tests/issue_session_runner.rs` now covers continuation reuse, already-running conversation wait/retry behavior, launch reporting for reused running conversations before prior-turn drain completes, delayed `/run` conflicts that surface an active prior turn only after attach, missing-conversation recreation that stays on continuation guidance, **simplified conversation resumption that reuses conversations as-is without LLM config drift checks**, configured `persistence_dir_relative` handling, terminal-error normalization, and temp-repo smoke execution
 - `tests/supervisor.rs` now covers startup rejection when a foreign ready server is already bound to the supervised target port
+- Run `python3 -B .github/scripts/test_review_gate.py` for offline review,
+  CI and head-change fixtures. Run `actionlint .github/workflows/review-gated-auto-merge.yml`
+  for workflow syntax and `cargo test --locked --test update --test help`
+  for installation, preview and rollback. See the
+  [read-only audit](review-gated-auto-merge.md#inspect-a-pull-request).
+
 - `tests/update.rs` covers the new `opensymphony update` maintenance flow: skipping `cargo install opensymphony --locked` when the running CLI already matches the newest published release, running the locked install when a newer release exists, refreshing template-managed skill files in place for an existing target repo, and skipping that skill refresh outside a repo that lacks `WORKFLOW.md` plus `config.yaml`
 - `tests/memory.rs` covers the first memory workflow: capture dry runs, capsule writes, LadybugDB indexing, compact briefs, search, docs-sync dry-run diffs, public/private link handling, OKF lint fixture diagnostics, OKF MCP admin payloads, date-grouped generated memory logs, and Linear archive eligibility gating
 - `opensymphony-gateway-schema/tests/gateway_schema.rs` and

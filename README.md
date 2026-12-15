@@ -282,6 +282,9 @@ review workflow exists, the CLI uses `gh` to enable it for OpenHands or
 disable it for the other choices. See [configuration](docs/configuration.md)
 for review setup and permissions.
 
+Projects using Codex review can opt into [automatic squash merges to
+`develop`](docs/review-gated-auto-merge.md). Manual approval is the default.
+
 ## Architecture
 
 The Rust scheduler owns dispatch, concurrency limits, retries, and recovery.

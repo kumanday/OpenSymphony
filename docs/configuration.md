@@ -335,6 +335,13 @@ Upgrades from a CLI older than 2.11 must first satisfy the Rust 1.97.1 minimum;
 the one-time `cargo +stable` recovery command is documented in
 [Operations](operations.md).
 
+The offline [review gate](review-gated-auto-merge.md) uses
+`.github/opensymphony-auto-merge.json`. Its default mode is `manual`.
+Use `opensymphony update --auto-merge review-gated --required-check rust --dry-run`
+to preview installation for a Codex project targeting `develop`. Repeat
+`--required-check` for every required CI job. Activation also requires a
+protected branch and a separate Actions variable.
+
 Use `opensymphony update --memory-directives --dry-run` to preview the
 v4 prompt and workpad additions. Apply them with `opensymphony update
 --memory-directives`. This offline mode changes only `WORKFLOW.md` and
