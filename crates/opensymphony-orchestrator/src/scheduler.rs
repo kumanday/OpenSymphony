@@ -751,6 +751,12 @@ pub trait WorkspaceBackend {
 pub trait WorkerBackend {
     type Error: std::fmt::Display + Send + Sync + 'static;
 
+    /// True only for process-local workers from a prior invocation that
+    /// have no live owner here. This does not authorize workspace deletion.
+    fn detached_local_run(&self, _record: &RecoveryRecord) -> bool {
+        false
+    }
+
     async fn start_worker(
         &mut self,
         request: WorkerStartRequest,
@@ -4867,6 +4873,14 @@ where
                     self.record_terminal_orchestrator_success(&issue_id).await?;
                 }
                 if let Some(recovered_run) = record.recovered_run.as_ref() {
+                    // A process-local interrupt channel cannot survive restart.
+                    // Keep the manifest for reconciliation if the issue reopens,
+                    // without inventing a running worker or confirming a stop.
+                    if self.worker.detached_local_run(&record) {
+                        self.terminal_child_failure_ids.insert(issue_id.clone());
+                        retry_records.push(record);
+                        continue;
+                    }
                     // A tracker terminal state does not prove that a run which
                     // was in flight at restart has stopped. Fence and stop the
                     // recovered worker before exposing a terminal outcome to
@@ -6301,6 +6315,16 @@ where
 
             let normalized = normalize_tracker_issue(&tracker_issue, &self.config)?;
             let issue_id = normalized.id.clone();
+            // Summary discovery may see a reopened issue before the next
+            // full snapshot can reconcile its retained run.
+            if self.pending_recovery.as_ref().is_some_and(|records| {
+                records
+                    .iter()
+                    .any(|record| record.issue.id == issue_id && record.recovered_run.is_some())
+            }) {
+                self.last_full_detail_refresh_at = None;
+                continue;
+            }
             let should_dispatch = match self.executions.get(&issue_id) {
                 Some(execution) => match execution.status() {
                     SchedulerStatus::Unclaimed => true,
@@ -8912,10 +8936,9 @@ where
     }
 
     async fn load_recovery_state(&mut self) -> Result<(), SchedulerError> {
-        if self.pending_recovery.is_some()
-            && self.pending_retry_exhaustion.is_some()
-            && self.pending_retry_recovery.is_some()
-        {
+        // Bootstrap drains the retry lists independently. Rescanning here
+        // would replace pending records with this process's live workers.
+        if self.recovered || self.pending_recovery.is_some() {
             return Ok(());
         }
 

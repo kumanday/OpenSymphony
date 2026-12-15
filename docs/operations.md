@@ -35,6 +35,16 @@ artifact is an internal durable record; operators should not edit it manually.
 For an in-flight retry, the scheduler restores the saved attempt and retry
 count before resuming the worker or requesting a stop. The workspace stays
 in place until the worker confirms the stop.
+
+If the tracker already reports a terminal issue when the orchestrator
+restarts, a saved local Codex stdio run may have no worker or interrupt
+channel in the new process. The scheduler keeps its workspace and manifests
+for recovery, leaves the issue out of the running count and reserves no
+dispatch slot. It checks a reopened issue against a full tracker snapshot
+before dispatch. A retained manifest alone does not prove that the worker
+stopped or that its work succeeded. Live workers and remote harnesses still
+require stop confirmation before cleanup.
+
 Recovery rebuilds ancestor retention before cleanup, and cleanup remains
 blocked while any owner-identified lease for the checkout generation is active.
 For a captured terminal parent, recovery also resumes its durable subtree

@@ -10178,6 +10178,18 @@ fn pending_launch_failure_detail(result: &Result<IssueSessionResult, IssueSessio
 impl WorkerBackend for RuntimeWorkerBackend {
     type Error = CliWorkerError;
 
+    fn detached_local_run(&self, record: &RecoveryRecord) -> bool {
+        // Local Codex uses a kill-on-drop stdio child and an in-memory
+        // interrupt registry. Remote harnesses still need a confirmed stop.
+        record.harness_kind.as_deref() == Some(CODEX_APP_SERVER_KIND)
+            && record.recovered_run.as_ref().is_some_and(|run| {
+                !self.tasks.contains_key(run.worker_id.as_str())
+                    && self.codex_interrupts.lock().is_ok_and(|channels| {
+                        !channels.contains_key(run.conversation.conversation_id.as_str())
+                    })
+            })
+    }
+
     async fn start_worker(
         &mut self,
         request: WorkerStartRequest,

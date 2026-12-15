@@ -944,6 +944,10 @@ struct FakeWorker {
 impl WorkerBackend for FakeWorker {
     type Error = FakeError;
 
+    fn detached_local_run(&self, record: &RecoveryRecord) -> bool {
+        record.harness_kind.as_deref() == Some("codex_app_server")
+    }
+
     async fn start_worker(
         &mut self,
         request: WorkerStartRequest,
@@ -10500,6 +10504,83 @@ async fn recovered_in_flight_run_restores_persisted_interrupt_intent() {
         scheduler.worker().interrupts[0].reason,
         HarnessInterruptReason::OperatorCancel
     );
+}
+
+#[tokio::test]
+async fn terminal_detached_stdio_retry_preserves_workspace_without_consuming_capacity() {
+    let recovered_workspace = workspace_record("COE-283-A", "/tmp/recovered/COE-283-A");
+    let tracker = FakeTracker {
+        active: vec![tracker_issue("lin-283-b", "COE-283-B", "In Progress", 1)],
+        terminal: vec![tracker_issue("lin-283-a", "COE-283-A", "Done", 0)],
+        ..Default::default()
+    };
+    let id = WorkerId::new("old-worker").expect("valid id");
+    let workspace = FakeWorkspace {
+        recoveries: vec![RecoveryRecord {
+            issue: normalized_issue("lin-283-a", "COE-283-A", "In Progress"),
+            workspace: recovered_workspace,
+            successful_run: false,
+            cancelled_run: false,
+            completed_run: false,
+            had_in_flight_run: true,
+            pending_retry: false,
+            normal_retry_count: 18,
+            retry_scheduled_at: None,
+            retry_due_at: None,
+            retry_reason: None,
+            retry_error: None,
+            harness_kind: Some("codex_app_server".to_string()),
+            interrupt_reason: None,
+            recovered_run: Some(RecoveredRun {
+                conversation: conversation(&id),
+                worker_id: id,
+                normal_retry_count: 18,
+                repository_binding: None,
+            }),
+        }],
+        ..Default::default()
+    };
+    let worker = FakeWorker::default();
+    let mut config = scheduler_config();
+    config.max_concurrent_agents = 1;
+    config.stall_timeout_ms = None;
+    let mut scheduler = Scheduler::new(tracker, workspace, worker, config);
+    // A fresh scan after bootstrap could mistake this process's own live
+    // workspace for another interrupted run.
+    scheduler.bootstrap(ts(100)).await.expect("bootstrap");
+    scheduler.workspace_mut().recoveries.clear();
+    for now in [100, 30_101, 3_600_101] {
+        scheduler.tick(ts(now)).await.expect("reconcile");
+        assert!(
+            scheduler
+                .execution(&IssueId::new("lin-283-a").expect("valid id"))
+                .is_none()
+        );
+        assert!(scheduler.worker().interrupts.is_empty());
+        assert!(scheduler.worker().aborted.is_empty());
+        assert!(scheduler.workspace().cleaned.is_empty());
+        assert!(scheduler.workspace().removed.is_empty());
+        assert_eq!(scheduler.worker().launches.len(), 1);
+        assert_eq!(
+            scheduler.worker().launches[0].issue.identifier.as_str(),
+            "COE-283-B"
+        );
+    }
+
+    scheduler.tracker_mut().terminal.clear();
+    scheduler
+        .tracker_mut()
+        .active
+        .push(tracker_issue("lin-283-a", "COE-283-A", "In Progress", 0));
+    scheduler.bootstrap(ts(3_700_101)).await.expect("reopen");
+    let resumed = scheduler
+        .worker()
+        .launches
+        .last()
+        .expect("recovered launch");
+    assert_eq!(resumed.run.worker_id.as_str(), "old-worker");
+    assert_eq!(resumed.run.normal_retry_count, 18);
+    assert_eq!(resumed.route.harness_kind, "codex_app_server");
 }
 
 #[tokio::test]
