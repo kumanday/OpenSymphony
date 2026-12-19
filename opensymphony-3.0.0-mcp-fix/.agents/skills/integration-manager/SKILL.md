@@ -30,10 +30,10 @@ description: |
 
 ```bash
 # 1. Merge dependencies before implementation
-# Usage: ./.agents/skills/integration-manager/scripts/merge_dependencies.sh <branch1> <branch2> ...
-./.agents/skills/integration-manager/scripts/merge_dependencies.sh <branch1> <branch2> ...
+# Usage: ./scripts/merge_dependencies.sh <branch1> <branch2> ...
+./scripts/merge_dependencies.sh <branch1> <branch2> ...
 
 # 2. Execute global validation
-./.agents/skills/integration-manager/scripts/run_validation.sh
-```
+./scripts/run_validation.sh
+```,old_str:
 

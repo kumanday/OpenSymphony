@@ -1,0 +1,28 @@
+{
+  "name": "@opensymphony/ui-core",
+  "version": "2.0.0",
+  "description": "Shared UI core components for OpenSymphony clients",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "files": ["dist", "src"],
+  "scripts": {
+    "build": "tsc --build tsconfig.json",
+    "type-check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@opensymphony/gateway-schema": "*",
+    "@opensymphony/graph": "*",
+    "three": "^0.171.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.171.0",
+    "typescript": "^5.8.0"
+  }
+}

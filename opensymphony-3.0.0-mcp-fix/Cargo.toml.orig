@@ -1,0 +1,141 @@
+[package]
+name = "opensymphony"
+description = "A Rust implementation of the OpenAI Symphony orchestration design"
+license = "MIT"
+homepage = "https://opensymphony.dev"
+repository = "https://github.com/kumanday/OpenSymphony"
+authors = ["Leonardo Gonzalez <leonardo.gonzalez@trilogy.com>"]
+readme = "README.md"
+keywords = ["ai", "agents", "orchestration", "linear", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["docs/specs/task-graph-phases/*.png"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[workspace]
+members = ["."]
+resolver = "3"
+
+[features]
+default = ["duckdb-bundled"]
+duckdb-bundled = ["duckdb/bundled"]
+duckdb-prebuilt = []
+openhands-subscription-credentials = []
+
+[dependencies]
+agent-client-protocol = "=2.2.0"
+agent-client-protocol-schema = "=1.9.1"
+aho-corasick = "=1.1.4"
+async-stream.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+lru.workspace = true
+duckdb.workspace = true
+flate2.workspace = true
+ftui.workspace = true
+futures-util.workspace = true
+jsonschema.workspace = true
+liquid.workspace = true
+reqwest.workspace = true
+reqwest-eventsource.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio-tungstenite.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tree-sitter.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-typescript.workspace = true
+unicode-width.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+process-wrap = { version = "=10.0.0", default-features = false, features = ["tokio1", "job-object", "kill-on-drop"] }
+windows-sys = { version = "=0.61.2", features = ["Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/kumanday/OpenSymphony"
+rust-version = "1.97.1"
+version = "3.0.0"
+
+[workspace.lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+unsafe_code = "deny"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+manual_assert = "warn"
+todo = "warn"
+unnecessary_wraps = "warn"
+unwrap_used = "warn"
+
+[workspace.dependencies]
+async-stream = "0.3"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros", "ws"] }
+chrono = { version = "0.4", features = ["clock", "serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+crossterm = "0.29"
+duckdb = { version = "=1.10503.1", default-features = false }
+flate2 = "1"
+ftui = { version = "0.2.1", features = ["crossterm"] }
+lru = "0.16"
+futures-util = "0.3"
+jsonschema = { version = "0.46.5", default-features = false }
+libc = "0.2"
+liquid = "0.26"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "stream"] }
+reqwest-eventsource = "0.6"
+rustix = { version = "1", features = ["process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+time = "=0.3.47"
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+tokio-util = { version = "0.7", features = ["io", "codec"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tree-sitter = "=0.26.9"
+tree-sitter-javascript = "=0.25.0"
+tree-sitter-python = "=0.25.0"
+tree-sitter-rust = "=0.24.2"
+tree-sitter-typescript = "=0.23.2"
+unicode-width = "0.2"
+url = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
