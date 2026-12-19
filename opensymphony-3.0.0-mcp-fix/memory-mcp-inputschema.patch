@@ -1,0 +1,343 @@
+--- a/crates/opensymphony-cli/src/memory.rs
++++ b/crates/opensymphony-cli/src/memory.rs
+@@ -3980,20 +3980,20 @@
+ 
+ fn memory_tool_descriptors(config: &MemoryConfig, auth: &MemoryServerAuth) -> Vec<Value> {
+     let mut tools = vec![
+-        json!({ "name": "memory.context", "description": "Build a pre-implementation memory context bundle", "access": "read" }),
+-        json!({ "name": "memory.show", "description": "Return one issue capsule", "access": "read" }),
+-        json!({ "name": "memory.search", "description": "Search captured issue memory", "access": "read" }),
+-        json!({ "name": "memory.related", "description": "Find related issue memory by issue, area, or paths", "access": "read" }),
+-        json!({ "name": "memory.brief", "description": "Return a compact issue memory brief", "access": "read" }),
+-        json!({ "name": "memory.docs", "description": "Return topic documentation for an area", "access": "read" }),
+-        json!({ "name": "memory.status", "description": "Return capture and docs-sync status", "access": "read" }),
+-        json!({ "name": "memory.capture", "description": "Capture completed issue evidence into memory", "access": "admin" }),
+-        json!({ "name": "memory.sync_docs", "description": "Sync captured memory into topic docs", "access": "admin" }),
+-        json!({ "name": "memory.lint", "description": "Lint memory and docs", "access": "admin" }),
+-        json!({ "name": "memory.reindex", "description": "Refresh memory catalog schema and generated indexes", "access": "admin" }),
+-        json!({ "name": "memory.export_okf", "description": "Export an OKF memory bundle", "access": "admin" }),
+-        json!({ "name": "memory.import_okf", "description": "Import an OKF memory bundle", "access": "admin" }),
+-        json!({ "name": "memory.ingest_code_intel", "description": "Generate code-intelligence artifacts for future ingestion", "access": "admin" }),
++        json!({ "name": "memory.context", "description": "Build a pre-implementation memory context bundle", "access": "read", "inputSchema": memory_tool_input_schema("memory.context") }),
++        json!({ "name": "memory.show", "description": "Return one issue capsule", "access": "read", "inputSchema": memory_tool_input_schema("memory.show") }),
++        json!({ "name": "memory.search", "description": "Search captured issue memory", "access": "read", "inputSchema": memory_tool_input_schema("memory.search") }),
++        json!({ "name": "memory.related", "description": "Find related issue memory by issue, area, or paths", "access": "read", "inputSchema": memory_tool_input_schema("memory.related") }),
++        json!({ "name": "memory.brief", "description": "Return a compact issue memory brief", "access": "read", "inputSchema": memory_tool_input_schema("memory.brief") }),
++        json!({ "name": "memory.docs", "description": "Return topic documentation for an area", "access": "read", "inputSchema": memory_tool_input_schema("memory.docs") }),
++        json!({ "name": "memory.status", "description": "Return capture and docs-sync status", "access": "read", "inputSchema": memory_tool_input_schema("memory.status") }),
++        json!({ "name": "memory.capture", "description": "Capture completed issue evidence into memory", "access": "admin", "inputSchema": memory_tool_input_schema("memory.capture") }),
++        json!({ "name": "memory.sync_docs", "description": "Sync captured memory into topic docs", "access": "admin", "inputSchema": memory_tool_input_schema("memory.sync_docs") }),
++        json!({ "name": "memory.lint", "description": "Lint memory and docs", "access": "admin", "inputSchema": memory_tool_input_schema("memory.lint") }),
++        json!({ "name": "memory.reindex", "description": "Refresh memory catalog schema and generated indexes", "access": "admin", "inputSchema": memory_tool_input_schema("memory.reindex") }),
++        json!({ "name": "memory.export_okf", "description": "Export an OKF memory bundle", "access": "admin", "inputSchema": memory_tool_input_schema("memory.export_okf") }),
++        json!({ "name": "memory.import_okf", "description": "Import an OKF memory bundle", "access": "admin", "inputSchema": memory_tool_input_schema("memory.import_okf") }),
++        json!({ "name": "memory.ingest_code_intel", "description": "Generate code-intelligence artifacts for future ingestion", "access": "admin", "inputSchema": memory_tool_input_schema("memory.ingest_code_intel") }),
+     ];
+     if code_graph_tools_enabled(config) {
+         tools.push(json!({
+@@ -4055,6 +4055,305 @@
+         }));
+     }
+     tools
++}
++
++
++fn memory_tool_input_schema(name: &str) -> Value {
++    let mut properties = json!({
++        "repo": { "type": "string", "description": "Repository scope" },
++        "repository": { "type": "string", "description": "Canonical repository scope" },
++        "project": { "type": "string", "description": "Project scope" },
++        "projectSet": { "type": "string", "description": "Project-set scope" },
++        "milestone": { "type": "string", "description": "Milestone scope" },
++        "issue": { "type": "string", "description": "Issue identifier" },
++        "area": { "type": "string", "description": "Memory area scope" },
++        "allAccessible": { "type": "boolean", "description": "Use all accessible scopes" },
++        "all_accessible": { "type": "boolean", "description": "Legacy alias for allAccessible" },
++        "visibility": { "type": "string", "enum": ["public", "private"] }
++    })
++    .as_object()
++    .cloned()
++    .unwrap_or_default();
++
++    let (specific, required, alternatives) = match name {
++        "memory.context" => (
++            json!({
++                "include": {
++                    "description": "Sections to include in the context bundle",
++                    "anyOf": [
++                        { "type": "string" },
++                        { "type": "array", "items": { "type": "string" } }
++                    ]
++                },
++                "paths": { "type": "array", "items": { "type": "string" } },
++                "limit": { "type": "integer", "minimum": 1 },
++                "includeCodeIntel": { "type": "boolean" },
++                "include_code_intel": { "type": "boolean" }
++            }),
++            vec!["issue"],
++            None,
++        ),
++        "memory.search" => (
++            json!({
++                "query": { "type": "string", "description": "Memory search query" },
++                "limit": { "type": "integer", "minimum": 1 }
++            }),
++            vec!["query"],
++            None,
++        ),
++        "memory.related" => (
++            json!({
++                "paths": { "type": "array", "items": { "type": "string" } },
++                "limit": { "type": "integer", "minimum": 1 }
++            }),
++            Vec::<&str>::new(),
++            Some(json!([
++                { "required": ["issue"] },
++                { "required": ["area"] },
++                { "required": ["paths"] }
++            ])),
++        ),
++        "memory.brief" | "memory.show" => (
++            json!({}),
++            vec!["issue"],
++            None,
++        ),
++        "memory.docs" => (
++            json!({}),
++            vec!["area"],
++            None,
++        ),
++        "memory.status" => (
++            json!({}),
++            Vec::<&str>::new(),
++            None,
++        ),
++        "memory.capture" => (
++            json!({
++                "workItem": { "type": "string" },
++                "work_item": { "type": "string" },
++                "issues": {
++                    "anyOf": [
++                        { "type": "string" },
++                        { "type": "array", "items": { "type": "string" } }
++                    ]
++                },
++                "issuesFile": { "type": "string" },
++                "issues_file": { "type": "string" },
++                "issueRange": { "type": "string" },
++                "issue_range": { "type": "string" },
++                "sourceFile": { "type": "string" },
++                "source_file": { "type": "string" },
++                "state": { "type": "string" },
++                "beforeDate": { "type": "string" },
++                "before_date": { "type": "string" },
++                "beforeIssue": { "type": "string" },
++                "before_issue": { "type": "string" },
++                "dryRun": { "type": "boolean" },
++                "dry_run": { "type": "boolean" },
++                "noGithub": { "type": "boolean" },
++                "no_github": { "type": "boolean" },
++                "force": { "type": "boolean" }
++            }),
++            Vec::<&str>::new(),
++            Some(json!([
++                { "required": ["issue"] },
++                { "required": ["workItem"] },
++                { "required": ["work_item"] },
++                { "required": ["issues"] },
++                { "required": ["issuesFile"] },
++                { "required": ["issues_file"] },
++                { "required": ["issueRange"] },
++                { "required": ["issue_range"] }
++            ])),
++        ),
++        "memory.sync_docs" => (
++            json!({
++                "workItem": { "type": "string" },
++                "work_item": { "type": "string" },
++                "issues": {
++                    "anyOf": [
++                        { "type": "string" },
++                        { "type": "array", "items": { "type": "string" } }
++                    ]
++                },
++                "issuesFile": { "type": "string" },
++                "issues_file": { "type": "string" },
++                "issueRange": { "type": "string" },
++                "issue_range": { "type": "string" },
++                "sinceLastSync": { "type": "boolean" },
++                "since_last_sync": { "type": "boolean" },
++                "dryRun": { "type": "boolean" },
++                "dry_run": { "type": "boolean" },
++                "withDiagrams": { "type": "boolean" },
++                "with_diagrams": { "type": "boolean" }
++            }),
++            Vec::<&str>::new(),
++            Some(json!([
++                { "required": ["issue"] },
++                { "required": ["workItem"] },
++                { "required": ["work_item"] },
++                { "required": ["issues"] },
++                { "required": ["issuesFile"] },
++                { "required": ["issues_file"] },
++                { "required": ["issueRange"] },
++                { "required": ["issue_range"] },
++                { "required": ["sinceLastSync"] },
++                { "required": ["since_last_sync"] }
++            ])),
++        ),
++        "memory.lint" => (
++            json!({
++                "publicDocs": { "type": "boolean" },
++                "public_docs": { "type": "boolean" },
++                "okf": { "type": "boolean" },
++                "bundleRoot": { "type": "string" },
++                "bundle_root": { "type": "string" }
++            }),
++            Vec::<&str>::new(),
++            None,
++        ),
++        "memory.reindex" => (
++            json!({
++                "fromOkf": { "type": "boolean" },
++                "from_okf": { "type": "boolean" },
++                "bundleRoot": { "type": "string" },
++                "bundle_root": { "type": "string" }
++            }),
++            Vec::<&str>::new(),
++            None,
++        ),
++        "memory.export_okf" => (
++            json!({
++                "output": { "type": "string" }
++            }),
++            vec!["visibility"],
++            None,
++        ),
++        "memory.import_okf" => (
++            json!({
++                "bundleRoot": { "type": "string" },
++                "force": { "type": "boolean" }
++            }),
++            vec!["bundleRoot"],
++            None,
++        ),
++        "memory.ingest_code_intel" => (
++            json!({
++                "paths": { "type": "array", "items": { "type": "string" } },
++                "limit": { "type": "integer", "minimum": 1 },
++                "persist": { "type": "boolean" },
++                "languages": { "type": "array", "items": { "type": "string" } },
++                "symbols": { "type": "array", "items": { "type": "string" } },
++                "queryPack": {
++                    "anyOf": [
++                        { "type": "string" },
++                        { "type": "array", "items": { "type": "string" } }
++                    ]
++                },
++                "queryPacks": {
++                    "anyOf": [
++                        { "type": "string" },
++                        { "type": "array", "items": { "type": "string" } }
++                    ]
++                },
++                "query_pack": {
++                    "anyOf": [
++                        { "type": "string" },
++                        { "type": "array", "items": { "type": "string" } }
++                    ]
++                },
++                "query_packs": {
++                    "anyOf": [
++                        { "type": "string" },
++                        { "type": "array", "items": { "type": "string" } }
++                    ]
++                }
++            }),
++            Vec::<&str>::new(),
++            None,
++        ),
++        _ => (json!({}), Vec::<&str>::new(), None),
++    };
++
++    properties.extend(
++        specific
++            .as_object()
++            .cloned()
++            .unwrap_or_default(),
++    );
++
++    let mut schema = json!({
++        "type": "object",
++        "properties": properties,
++        "additionalProperties": false
++    });
++
++    if !required.is_empty() {
++        schema["required"] = json!(required);
++    }
++
++    if let Some(alternatives) = alternatives {
++        schema["anyOf"] = alternatives;
++    }
++
++    schema
++}
++
++#[cfg(test)]
++mod memory_tool_input_schema_tests {
++    use super::memory_tool_input_schema;
++
++    #[test]
++    fn all_memory_tools_have_valid_object_schemas() {
++        let names = [
++            "memory.context",
++            "memory.search",
++            "memory.related",
++            "memory.brief",
++            "memory.docs",
++            "memory.status",
++            "memory.show",
++            "memory.capture",
++            "memory.sync_docs",
++            "memory.lint",
++            "memory.reindex",
++            "memory.export_okf",
++            "memory.import_okf",
++            "memory.ingest_code_intel",
++        ];
++
++        for name in names {
++            let schema = memory_tool_input_schema(name);
++            assert_eq!(schema["type"], "object", "{name}");
++            assert!(schema["properties"].is_object(), "{name}");
++            assert_eq!(schema["additionalProperties"], false, "{name}");
++        }
++    }
++
++    #[test]
++    fn required_arguments_are_declared() {
++        assert_eq!(
++            memory_tool_input_schema("memory.context")["required"],
++            serde_json::json!(["issue"])
++        );
++        assert_eq!(
++            memory_tool_input_schema("memory.search")["required"],
++            serde_json::json!(["query"])
++        );
++        assert_eq!(
++            memory_tool_input_schema("memory.docs")["required"],
++            serde_json::json!(["area"])
++        );
++        assert_eq!(
++            memory_tool_input_schema("memory.export_okf")["required"],
++            serde_json::json!(["visibility"])
++        );
++        assert_eq!(
++            memory_tool_input_schema("memory.import_okf")["required"],
++            serde_json::json!(["bundleRoot"])
++        );
++    }
+ }
+ 
+ fn code_graph_tools_enabled(config: &MemoryConfig) -> bool {
