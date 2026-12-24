@@ -998,8 +998,17 @@ impl LinearClient {
             },
         )?;
         Ok(IssueActivity {
-            title: issue.title,
-            description: issue.description.unwrap_or_default(),
+            edits: issue
+                .history
+                .nodes
+                .into_iter()
+                .filter(|entry| entry.updated_description == Some(true) || entry.to_title.is_some())
+                .map(|entry| IssueActivityEdit {
+                    id: entry.id,
+                    at: entry.updated_at,
+                    is_me: entry.actor.is_some_and(|actor| actor.is_me),
+                })
+                .collect(),
             comments: issue
                 .comments
                 .nodes
@@ -1764,13 +1773,20 @@ fn normalize_required_string(field_name: &str, value: &str) -> Result<String, Li
     }
 }
 
-/// Current issue content and comments, for deciding whether a wait is over.
+/// Recent edits and comments, for deciding whether a wait is over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueActivity {
-    pub title: String,
-    pub description: String,
+    pub edits: Vec<IssueActivityEdit>,
     pub comments: Vec<IssueActivityComment>,
     pub pr_urls: Vec<String>,
+}
+
+/// A change to the title or description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueActivityEdit {
+    pub id: String,
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub is_me: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

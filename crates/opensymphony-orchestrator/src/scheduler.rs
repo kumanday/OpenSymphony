@@ -5209,6 +5209,18 @@ where
             self.upsert_active_execution(normalized, observed_at, None)?;
         }
 
+        // An issue completed while OpenSymphony was stopped has no execution to
+        // release, and a reopened issue starts with fresh totals.
+        let ledgers = self.hierarchy_state.dispatch.len();
+        self.hierarchy_state.dispatch.retain(|issue_id, _| {
+            self.executions.contains_key(issue_id)
+                || tracker_snapshot.contains_active(issue_id.as_str())
+                || tracker_snapshot
+                    .terminal_state_name(issue_id.as_str())
+                    .is_none()
+        });
+        self.hierarchy_state_dirty |= self.hierarchy_state.dispatch.len() != ledgers;
+
         let existing_ids = self.executions.keys().cloned().collect::<Vec<_>>();
         for issue_id in existing_ids {
             if tracker_snapshot.contains_active(issue_id.as_str()) {

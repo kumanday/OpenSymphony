@@ -32,9 +32,9 @@ confirmed the issue's current state.
 
 | Waiting for | Ends when |
 | --- | --- |
-| Human feedback | A person comments or reviews, a reviewer bot files findings, checks fail, the issue text changes, or the pull request merges or closes |
+| Human feedback | A person comments, reviews or replies inline, a reviewer bot files findings, checks fail, the issue text changes, or the pull request merges or closes |
 | Checks, or no progress | Any of the above, or all checks pass |
-| Review | Any of the above, or a bot comments |
+| Review | Any of the above, a bot comments, or Codex reacts with 👍 |
 | External dependency | Same as checks |
 | Scheduled time | The time arrives, a person comments, or the issue text changes |
 | Repeated failures | A person comments or the issue text changes |
@@ -47,8 +47,8 @@ Each change starts one run. OpenSymphony ignores duplicate deliveries,
 workpad edits, a bot rewriting its own comment, and check results that have not
 changed. While any check is still running, it reports nothing.
 
-Comments written during a run under the worker's own Linear or GitHub account
-are treated as the worker's. If you share that account, comment after the run
+Comments and issue edits made during a run under the worker's own Linear or
+GitHub account are treated as the worker's. If you share that account, comment after the run
 ends or move the issue to another state.
 
 OpenSymphony does not watch for merge conflicts. Move the issue or comment on it

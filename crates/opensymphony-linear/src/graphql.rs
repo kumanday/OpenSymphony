@@ -606,8 +606,18 @@ pub(super) const ISSUE_ACTIVITY_QUERY: &str = r#"
 query IssueActivity($issueId: String!, $first: Int!) {
   issue(id: $issueId) {
     id
-    title
-    description
+    history(first: 50, orderBy: updatedAt) {
+      nodes {
+        id
+        updatedAt
+        updatedDescription
+        toTitle
+        actor {
+          isMe
+          app
+        }
+      }
+    }
     comments(first: $first, orderBy: updatedAt) {
       nodes {
         id
@@ -989,11 +999,27 @@ pub(super) struct IssueActivityData {
 #[derive(Debug, Deserialize)]
 pub(super) struct LinearIssueActivityNode {
     pub id: String,
-    pub title: String,
-    #[serde(default)]
-    pub description: Option<String>,
+    pub history: LinearActivityHistoryConnection,
     pub comments: LinearActivityCommentConnection,
     pub attachments: LinearAttachmentConnection,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct LinearActivityHistoryConnection {
+    pub nodes: Vec<LinearActivityHistoryNode>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LinearActivityHistoryNode {
+    pub id: String,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub updated_description: Option<bool>,
+    #[serde(default)]
+    pub to_title: Option<String>,
+    #[serde(default)]
+    pub actor: Option<LinearActivityUserNode>,
 }
 
 #[derive(Debug, Deserialize)]

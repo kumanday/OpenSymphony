@@ -2027,10 +2027,15 @@ impl RuntimeTrackerBackend {
         }
         let number_text = number.to_string();
         let head = pull.head.sha.as_deref().unwrap_or_default();
-        let (own_login, reviews, comments, checks, statuses) = tokio::join!(
+        let inline_endpoint = format!("{api_root}/repos/{owner}/{name}/pulls/{number}/comments");
+        let reaction_endpoint =
+            format!("{api_root}/repos/{owner}/{name}/issues/{number}/reactions");
+        let (own_login, reviews, comments, inline, reactions, checks, statuses) = tokio::join!(
             self.github_own_login(&api_root, repository),
             self.github_reviews(&api_root, &owner, &name, &number_text, repository),
             self.github_issue_comments(&api_root, &owner, &name, &number_text, repository),
+            self.github_list::<GitHubIssueComment>(&inline_endpoint, repository),
+            self.github_list::<GitHubReaction>(&reaction_endpoint, repository),
             self.github_check_runs(&api_root, &owner, &name, head, repository),
             self.github_commit_statuses(&api_root, &owner, &name, head, repository),
         );
@@ -2043,8 +2048,10 @@ impl RuntimeTrackerBackend {
             number,
             &reviews?,
             &comments?,
+            &inline?,
             &worker_logins,
         ));
+        events.extend(codex_approval_events(number, &reactions?));
         events.extend(github_check_event(number, head, &checks?.1, &statuses?));
         Ok(events)
     }
@@ -2636,19 +2643,31 @@ impl RuntimeTrackerBackend {
         issue_number: &str,
         repository: &CheckoutRepository,
     ) -> Result<Vec<GitHubIssueComment>, LinearError> {
+        self.github_list(
+            &format!("{api_root}/repos/{owner}/{repository_name}/issues/{issue_number}/comments"),
+            repository,
+        )
+        .await
+    }
+
+    async fn github_list<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        repository: &CheckoutRepository,
+    ) -> Result<Vec<T>, LinearError> {
         let mut page = 1;
-        let mut comments = Vec::new();
+        let mut items = Vec::new();
         loop {
-            let endpoint = format!(
-                "{api_root}/repos/{owner}/{repository_name}/issues/{issue_number}/comments?per_page=100&page={page}"
-            );
-            let page_comments = self
-                .github_get_json::<Vec<GitHubIssueComment>>(&endpoint, repository)
+            let page_items = self
+                .github_get_json::<Vec<T>>(
+                    &format!("{endpoint}?per_page=100&page={page}"),
+                    repository,
+                )
                 .await?;
-            let page_count = page_comments.len();
-            comments.extend(page_comments);
+            let page_count = page_items.len();
+            items.extend(page_items);
             if page_count < 100 || page >= 1000 {
-                return Ok(comments);
+                return Ok(items);
             }
             page += 1;
         }
@@ -3125,38 +3144,35 @@ fn github_remote_repository(locator: &str) -> Option<(String, String)> {
 
 const PROGRESS_FINGERPRINT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_OBSERVED_PULL_REQUESTS: usize = 2;
+const CODEX_REVIEW_SUMMARY: &str = "<!-- codex-pull-request-review-summary -->";
 
 fn linear_activity_events(activity: &IssueActivity) -> Vec<ExternalEvent> {
-    let mut hasher = Sha256::new();
-    hasher.update(activity.title.as_bytes());
-    hasher.update([0]);
-    hasher.update(activity.description.as_bytes());
-    let content = ExternalEvent {
-        id: format!("linear:content:{:x}", hasher.finalize()),
-        kind: ExternalEventKind::IssueContent,
-        at: None,
-        worker_identity: false,
+    let timestamp = |at: chrono::DateTime<chrono::Utc>| {
+        u64::try_from(at.timestamp_millis())
+            .ok()
+            .map(TimestampMs::new)
     };
-    std::iter::once(content)
-        .chain(activity.comments.iter().map(|comment| {
-            ExternalEvent {
-                id: format!(
-                    "linear:comment:{}:{}",
-                    comment.id,
-                    comment.at.timestamp_millis()
-                ),
-                kind: if comment.automated {
-                    ExternalEventKind::BotComment
-                } else {
-                    ExternalEventKind::HumanFeedback
-                },
-                at: u64::try_from(comment.at.timestamp_millis())
-                    .ok()
-                    .map(TimestampMs::new),
-                worker_identity: comment.is_me,
-            }
-        }))
-        .collect()
+    let edits = activity.edits.iter().map(|edit| ExternalEvent {
+        id: format!("linear:edit:{}:{}", edit.id, edit.at.timestamp_millis()),
+        kind: ExternalEventKind::IssueContent,
+        at: timestamp(edit.at),
+        worker_identity: edit.is_me,
+    });
+    let comments = activity.comments.iter().map(|comment| ExternalEvent {
+        id: format!(
+            "linear:comment:{}:{}",
+            comment.id,
+            comment.at.timestamp_millis()
+        ),
+        kind: if comment.automated {
+            ExternalEventKind::BotComment
+        } else {
+            ExternalEventKind::HumanFeedback
+        },
+        at: timestamp(comment.at),
+        worker_identity: comment.is_me,
+    });
+    edits.chain(comments).collect()
 }
 
 fn github_event_time(value: &str) -> Option<TimestampMs> {
@@ -3187,6 +3203,7 @@ fn github_feedback_events(
     number: u64,
     reviews: &[GitHubPullRequestReview],
     comments: &[GitHubIssueComment],
+    inline_comments: &[GitHubIssueComment],
     worker_logins: &[String],
 ) -> Vec<ExternalEvent> {
     let bot = |user: Option<&GitHubReviewUser>| {
@@ -3220,7 +3237,18 @@ fn github_feedback_events(
             worker_identity: worker(user),
         })
     });
-    let comments = comments.iter().filter_map(|comment| {
+    // Codex posts its summary when a review starts and edits it afterwards. A
+    // review with findings or a reaction reports the result.
+    let comments = comments
+        .iter()
+        .filter(|comment| !comment.body.starts_with(CODEX_REVIEW_SUMMARY))
+        .map(|comment| ("comment", comment))
+        .chain(
+            inline_comments
+                .iter()
+                .map(|comment| ("inline-comment", comment)),
+        );
+    let comments = comments.filter_map(|(source, comment)| {
         let user = comment.user.as_ref();
         let automated = bot(user);
         // Bots rewrite their status comments constantly; people edit to say
@@ -3231,7 +3259,7 @@ fn github_feedback_events(
             .filter(|_| !automated)
             .unwrap_or(&comment.created_at);
         Some(ExternalEvent {
-            id: format!("github:{number}:comment:{}:{at}", comment.id),
+            id: format!("github:{number}:{source}:{}:{at}", comment.id),
             kind: if automated {
                 ExternalEventKind::BotComment
             } else {
@@ -3242,6 +3270,30 @@ fn github_feedback_events(
         })
     });
     reviews.chain(comments).collect()
+}
+
+/// Codex reports a review without findings only as a thumbs-up on the pull
+/// request. It removes and re-adds the reaction for each review.
+fn codex_approval_events(number: u64, reactions: &[GitHubReaction]) -> Vec<ExternalEvent> {
+    reactions
+        .iter()
+        .filter(|reaction| {
+            reaction.content == "+1"
+                && reaction
+                    .user
+                    .as_ref()
+                    .and_then(|user| user.login.as_deref())
+                    .is_some_and(is_codex_connector_login)
+        })
+        .filter_map(|reaction| {
+            Some(ExternalEvent {
+                id: format!("github:{number}:reaction:{}", reaction.id),
+                kind: ExternalEventKind::BotComment,
+                at: Some(github_event_time(&reaction.created_at)?),
+                worker_identity: false,
+            })
+        })
+        .collect()
 }
 
 /// One event per settled check result. Nothing is reported while any check is
@@ -3710,6 +3762,15 @@ struct GitHubPullRequestReview {
     commit_id: Option<String>,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    user: Option<GitHubReviewUser>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GitHubReaction {
+    id: u64,
+    content: String,
+    created_at: String,
     #[serde(default)]
     user: Option<GitHubReviewUser>,
 }
@@ -9825,6 +9886,7 @@ async fn read_until_codex_turn_id(
         ) else {
             continue;
         };
+        read_state.observe(&event)?;
         if read_state.pending_terminal.is_none()
             && let Some(outcome) = codex_terminal_outcome(&event)
         {
@@ -13167,6 +13229,47 @@ mod tests {
         (outcome, launch, log, handle)
     }
 
+    /// The tier can rise before Codex names the turn.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tier_increase_before_the_turn_id_stops_the_run() {
+        let mut child = Command::new("printf")
+            .arg("%s\\n%s\\n")
+            .arg(r#"{"jsonrpc":"2.0","method":"thread/settings/updated","params":{"threadId":"t","threadSettings":{"serviceTier":"ultrafast"}}}"#)
+            .arg(r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"t","turnId":"turn-1"}}"#)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("printf");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout")).lines();
+        let (updates_tx, _updates_rx) = mpsc::unbounded_channel();
+        let mut read_state = CodexReadState {
+            authorized_tier: Some(ServiceTier::Standard),
+            ..Default::default()
+        };
+        let issue = sample_issue();
+        let run = RunAttempt::new(
+            WorkerId::new("worker").expect("worker id"),
+            issue.id.clone(),
+            issue.identifier.clone(),
+            PathBuf::from("/workspace"),
+            TimestampMs::new(1),
+            None,
+            8,
+        );
+        let error = read_until_codex_turn_id(
+            &mut reader,
+            &updates_tx,
+            "worker",
+            &issue,
+            &run,
+            &mut read_state,
+        )
+        .await
+        .expect_err("a dearer tier must stop the run");
+        assert!(error.contains("stopping the Codex run"), "{error}");
+        child.wait().await.expect("printf exits");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_runs_request_and_verify_the_authorized_tier() {
@@ -13313,6 +13416,7 @@ mod tests {
                     comment(2, "ci[bot]", "Bot", updated),
                     comment(3, "Worker", "User", updated),
                 ],
+                &[comment(1, "reviewer", "User", updated)],
                 &["worker".to_owned()],
             )
         };
@@ -13326,6 +13430,36 @@ mod tests {
         assert_eq!(first[0].kind, ExternalEventKind::HumanFeedback);
         assert_eq!(first[1].kind, ExternalEventKind::BotComment);
         assert!(!first[0].worker_identity && first[2].worker_identity);
+        assert_eq!(first[3].kind, ExternalEventKind::HumanFeedback);
+        assert_ne!(first[3].id, first[0].id, "an inline reply is its own event");
+
+        let summary = GitHubIssueComment {
+            body: format!("{CODEX_REVIEW_SUMMARY}\nRunning"),
+            ..comment(
+                4,
+                "chatgpt-codex-connector[bot]",
+                "Bot",
+                "2026-01-01T00:00:00Z",
+            )
+        };
+        assert_eq!(github_feedback_events(7, &[], &[summary], &[], &[]), []);
+        let reaction = |id, content: &str, login: &str| GitHubReaction {
+            id,
+            content: content.to_owned(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            user: user(login, "User"),
+        };
+        let approvals = codex_approval_events(
+            7,
+            &[
+                reaction(1, "eyes", "chatgpt-codex-connector[bot]"),
+                reaction(2, "+1", "reviewer"),
+                reaction(3, "+1", "chatgpt-codex-connector[bot]"),
+            ],
+        );
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].id, "github:7:reaction:3");
+        assert_eq!(approvals[0].kind, ExternalEventKind::BotComment);
 
         let check = |id, status: &str, conclusion: &str| GitHubCheckRun {
             id,

@@ -1213,7 +1213,15 @@ async fn fetch_workpad_comment_returns_latest_active_workpad_comment() {
 async fn issue_activity_skips_the_workpad_and_classifies_authors() {
     let server = MockGraphqlServer::start(vec![QueuedResponse::json(
         r###"{"data": {"issue": {
-          "id": "issue-1", "title": "Title", "description": null,
+          "id": "issue-1",
+          "history": {"nodes": [
+            {"id": "text", "updatedAt": "2026-01-02T00:00:00.000Z", "updatedDescription": true,
+             "toTitle": null, "actor": {"isMe": false, "app": false}},
+            {"id": "title", "updatedAt": "2026-01-01T00:00:00.000Z", "updatedDescription": null,
+             "toTitle": "Title", "actor": {"isMe": true, "app": false}},
+            {"id": "label", "updatedAt": "2026-01-01T00:00:00.000Z", "updatedDescription": null,
+             "toTitle": null, "actor": null}
+          ]},
           "comments": {"nodes": [
             {"id": "workpad", "body": "## Agent Harness Workpad\n\nProgress",
              "createdAt": "2026-01-01T00:00:00.000Z", "editedAt": "2026-01-03T00:00:00.000Z",
@@ -1253,6 +1261,12 @@ async fn issue_activity_skips_the_workpad_and_classifies_authors() {
         "2026-01-02T00:00:00+00:00"
     );
     assert_eq!(activity.pr_urls, ["https://github.com/example/repo/pull/3"]);
+    let edits = activity
+        .edits
+        .iter()
+        .map(|edit| (edit.id.as_str(), edit.is_me))
+        .collect::<Vec<_>>();
+    assert_eq!(edits, [("text", false), ("title", true)]);
 }
 
 #[tokio::test]

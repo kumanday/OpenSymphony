@@ -12434,6 +12434,48 @@ async fn a_tracker_transition_ends_the_wait_and_completion_releases_it() {
 }
 
 #[tokio::test]
+async fn an_issue_completed_while_stopped_reopens_with_fresh_totals() {
+    let mut sim = WaitSim::new("In Progress");
+    sim.work = true;
+    sim.run_minutes(5).await;
+    let issue_id = normalized_issue("lin-30", "COE-30", "Done").id;
+    let has_ledger = |sim: &WaitSim| {
+        sim.scheduler
+            .workspace()
+            .durable_state
+            .as_ref()
+            .is_some_and(|state| state["dispatch"].get(issue_id.as_str()).is_some())
+    };
+    assert!(has_ledger(&sim));
+
+    sim.restart(false);
+    sim.set_state("Done");
+    sim.run_minutes(10).await;
+    assert!(!has_ledger(&sim));
+}
+
+#[tokio::test]
+async fn an_issue_edit_right_after_a_run_wakes_it_once() {
+    let mut sim = WaitSim::new("Human Review");
+    sim.poll().await;
+    sim.now += 1_000;
+    sim.event("comment", ExternalEventKind::HumanFeedback);
+    for _ in 0..100 {
+        if sim.launches() > 0 {
+            break;
+        }
+        sim.poll().await;
+    }
+    assert_eq!(sim.launches(), 1);
+    // The run ends on the next poll; the edit lands before any observation.
+    sim.poll().await;
+    sim.now += 1_000;
+    sim.event("edit", ExternalEventKind::IssueContent);
+    sim.run_minutes(60).await;
+    assert_eq!(sim.launches(), 2);
+}
+
+#[tokio::test]
 async fn a_spent_budget_suspends_until_the_limit_is_raised() {
     let policy = DispatchPolicy {
         max_tokens_per_issue: Some(1_000),

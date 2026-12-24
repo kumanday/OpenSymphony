@@ -6,9 +6,9 @@ mod schema_drift;
 mod task_graph_cache;
 
 pub use client::{
-    IssueActivity, IssueActivityComment, LinearClient, LinearCommentMutationResult, LinearConfig,
-    LinearIssueMutationResult, LinearIssueRelationMutationResult, LinearMilestoneMutationResult,
-    RetryPolicy, WorkpadComment,
+    IssueActivity, IssueActivityComment, IssueActivityEdit, LinearClient,
+    LinearCommentMutationResult, LinearConfig, LinearIssueMutationResult,
+    LinearIssueRelationMutationResult, LinearMilestoneMutationResult, RetryPolicy, WorkpadComment,
 };
 pub use error::{GraphqlError, LinearError};
 pub use graphql::{

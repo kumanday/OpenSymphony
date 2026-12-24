@@ -2,7 +2,8 @@
 //! the evidence used to tell whether a run changed anything.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -21,6 +22,8 @@ const MAX_DISPOSITION_BYTES: u64 = 16 * 1024;
 const MAX_REASON_CHARS: usize = 500;
 /// How far below the workspace root managed checkouts are looked for.
 const CHECKOUT_SEARCH_DEPTH: usize = 2;
+/// Untracked content read for one fingerprint. Files past it count by size.
+const MAX_UNTRACKED_CONTENT_BYTES: u64 = 64 * 1024 * 1024;
 
 const WAITING_CONTRACT: &str = r#"
 
@@ -132,6 +135,7 @@ pub fn workspace_progress_fingerprint(workspace: &Path) -> Option<String> {
     }
     checkouts.sort();
     let mut hasher = Sha256::new();
+    let mut content_budget = MAX_UNTRACKED_CONTENT_BYTES;
     for checkout in checkouts {
         hasher.update(checkout.as_os_str().as_encoded_bytes());
         // A repository without commits has no tree yet.
@@ -170,14 +174,33 @@ pub fn workspace_progress_fingerprint(workspace: &Path) -> Option<String> {
             .filter(|name| !name.is_empty())
         {
             hasher.update(name);
-            let size = std::str::from_utf8(name)
-                .ok()
-                .and_then(|name| fs::symlink_metadata(checkout.join(name)).ok())
-                .map_or(0, |metadata| metadata.len());
-            hasher.update(size.to_le_bytes());
+            if let Ok(name) = std::str::from_utf8(name) {
+                hash_untracked_file(&checkout.join(name), &mut hasher, &mut content_budget);
+            }
         }
     }
     Some(format!("{:x}", hasher.finalize()))
+}
+
+/// Hash the size, and the content while the budget lasts. Links are not
+/// followed.
+fn hash_untracked_file(path: &Path, hasher: &mut Sha256, content_budget: &mut u64) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let size = metadata.len();
+    hasher.update(size.to_le_bytes());
+    if metadata.is_symlink() {
+        if let Ok(target) = fs::read_link(path) {
+            hasher.update(target.as_os_str().as_encoded_bytes());
+        }
+    } else if metadata.is_file() && size <= *content_budget {
+        *content_budget -= size;
+        if let Ok(file) = fs::File::open(path) {
+            // An unreadable file still counts by name and size.
+            let _ = io::copy(&mut file.take(size), hasher);
+        }
+    }
 }
 
 fn find_checkouts(directory: &Path, depth: usize, found: &mut Vec<PathBuf>) {
@@ -345,7 +368,10 @@ mod tests {
         let edited = workspace_progress_fingerprint(root);
         assert_ne!(edited, first);
         fs::write(root.join("b"), "new").expect("write");
-        assert_ne!(workspace_progress_fingerprint(root), edited);
+        let untracked = workspace_progress_fingerprint(root);
+        assert_ne!(untracked, edited);
+        fs::write(root.join("b"), "old").expect("write");
+        assert_ne!(workspace_progress_fingerprint(root), untracked, "same size");
 
         // Filters configured by the agent must not run on the host.
         let marker = root.join("filter-ran");
