@@ -18,7 +18,8 @@ mod memory_directives;
 
 use super::memory_init_summary::memory_init_change_lists;
 use crate::opensymphony_cli::init_repo::{
-    self, InitCommandError, ReviewProviderArg, TargetBranch, WORKFLOW_AUTOMATED_REVIEW_HEADING,
+    self, CLAUDE_REVIEW_WORKFLOW, CLAUDE_REVIEW_WORKFLOW_PATH, InitCommandError, ReviewProviderArg,
+    TargetBranch, WORKFLOW_AUTOMATED_REVIEW_HEADING,
 };
 use crate::opensymphony_memory::{MemoryInitApplyReport, ensure_memory_initialized};
 
@@ -27,7 +28,6 @@ const WORKFLOW_TARGET_BRANCH_HEADING: &str = "## Branch target";
 const WORKFLOW_TARGET_BRANCH_MARKER: &str = "Target branch:";
 const WORKFLOW_REVIEW_PROVIDER_MARKER: &str = "Active review provider:";
 const OPENHANDS_REVIEW_WORKFLOW_PATH: &str = ".github/workflows/ai-pr-review.yml";
-const OPENHANDS_REVIEW_WORKFLOW_FILE: &str = "ai-pr-review.yml";
 const LEGACY_WORKFLOW_TARGET_REMOTE_REF: &str = "origin/main";
 const LEGACY_BRANCH_CONTROL_PHRASES: &[&str] = &[
     "Keep feature branches current with `origin/main`.",
@@ -78,7 +78,7 @@ pub struct UpdateArgs {
         long,
         value_enum,
         value_name = "PROVIDER",
-        help = "Patch the managed WORKFLOW.md review provider marker and toggle any existing OpenHands review workflow: codex, openhands, or none"
+        help = "Patch the managed WORKFLOW.md review provider marker and sync the GitHub Actions review workflows: codex, openhands, claude (installs its workflow when missing), or none"
     )]
     code_review: Option<ReviewProviderArg>,
 }
@@ -300,45 +300,76 @@ fn update_workflow_settings(
     }
 
     if let Some(code_review) = args.code_review {
-        sync_openhands_review_workflow(current_dir, code_review);
+        sync_review_workflows(current_dir, code_review)?;
     }
 
     Ok(())
 }
 
-fn sync_openhands_review_workflow(current_dir: &Path, code_review: ReviewProviderArg) {
-    if !current_dir.join(OPENHANDS_REVIEW_WORKFLOW_PATH).is_file() {
-        if matches!(code_review, ReviewProviderArg::Openhands) {
-            eprintln!(
-                "Warning: `--code-review openhands` updated WORKFLOW.md but {OPENHANDS_REVIEW_WORKFLOW_PATH} is missing; update mode did not install or enable the OpenHands GitHub Actions review workflow."
-            );
-        }
-        return;
+fn sync_review_workflows(
+    current_dir: &Path,
+    code_review: ReviewProviderArg,
+) -> Result<(), UpdateCommandError> {
+    let claude_selected = code_review == ReviewProviderArg::Claude;
+    let openhands_selected = code_review == ReviewProviderArg::Openhands;
+    let claude_path = current_dir.join(CLAUDE_REVIEW_WORKFLOW_PATH);
+    let claude_installed = claude_path.is_file();
+
+    if current_dir.join(OPENHANDS_REVIEW_WORKFLOW_PATH).is_file() {
+        toggle_review_workflow(
+            current_dir,
+            "OpenHands",
+            OPENHANDS_REVIEW_WORKFLOW_PATH,
+            openhands_selected,
+        );
+    } else if openhands_selected {
+        eprintln!(
+            "Warning: `--code-review openhands` updated WORKFLOW.md but {OPENHANDS_REVIEW_WORKFLOW_PATH} is missing; update mode did not install or enable the OpenHands GitHub Actions review workflow."
+        );
     }
 
-    let action = match code_review {
-        ReviewProviderArg::Openhands => "enable",
-        ReviewProviderArg::Codex | ReviewProviderArg::None => "disable",
-    };
-    let command = format!("gh workflow {action} {OPENHANDS_REVIEW_WORKFLOW_FILE}");
+    if claude_installed {
+        toggle_review_workflow(
+            current_dir,
+            "Claude Code",
+            CLAUDE_REVIEW_WORKFLOW_PATH,
+            claude_selected,
+        );
+    } else if claude_selected {
+        write_file(&claude_path, CLAUDE_REVIEW_WORKFLOW)?;
+        println!("Created {CLAUDE_REVIEW_WORKFLOW_PATH}.");
+    }
+
+    if claude_selected {
+        for line in init_repo::claude_review_setup_steps(None, false, false) {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+fn toggle_review_workflow(current_dir: &Path, provider: &str, path: &str, enable: bool) {
+    let action = if enable { "enable" } else { "disable" };
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let command = format!("gh workflow {action} {file}");
     match StdCommand::new("gh")
-        .args(["workflow", action, OPENHANDS_REVIEW_WORKFLOW_FILE])
+        .args(["workflow", action, file])
         .current_dir(current_dir)
         .stdin(Stdio::null())
         .output()
     {
         Ok(output) if output.status.success() => {
-            println!("{action}d existing OpenHands GitHub Actions review workflow.");
+            println!("{action}d existing {provider} GitHub Actions review workflow.");
         }
         Ok(output) => {
             eprintln!(
-                "Warning: `{command}` exited with {}; WORKFLOW.md marker remains updated, but the existing OpenHands GitHub Actions review workflow state was not synchronized.",
+                "Warning: `{command}` exited with {}; WORKFLOW.md marker remains updated, but the existing {provider} GitHub Actions review workflow state was not synchronized.",
                 render_exit_status(output.status)
             );
         }
         Err(source) => {
             eprintln!(
-                "Warning: failed to run `{command}`: {source}; WORKFLOW.md marker remains updated, but the existing OpenHands GitHub Actions review workflow state was not synchronized."
+                "Warning: failed to run `{command}`: {source}; WORKFLOW.md marker remains updated, but the existing {provider} GitHub Actions review workflow state was not synchronized."
             );
         }
     }
@@ -363,6 +394,9 @@ fn patch_workflow_settings(
 
     if let Some(code_review) = code_review {
         patched = patch_review_provider_marker(patched, code_review)?.workflow;
+        if code_review == ReviewProviderArg::Claude {
+            patched = init_repo::ensure_claude_review_guidance(patched);
+        }
     }
 
     if had_crlf {
@@ -533,7 +567,7 @@ fn target_branch_section(target_branch: &TargetBranch) -> String {
 
 fn review_provider_section(code_review: ReviewProviderArg) -> String {
     format!(
-        "{WORKFLOW_AUTOMATED_REVIEW_HEADING}\n\nActive review provider: `{}`\n\n<!-- Set by `opensymphony init` or `opensymphony update --code-review`; valid values: `openhands`, `codex`, `none`. -->\n",
+        "{WORKFLOW_AUTOMATED_REVIEW_HEADING}\n\nActive review provider: `{}`\n\n<!-- Set by `opensymphony init` or `opensymphony update --code-review`; valid values: `openhands`, `codex`, `claude`, `none`. -->\n",
         code_review.as_str()
     )
 }

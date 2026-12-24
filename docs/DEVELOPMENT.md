@@ -328,7 +328,10 @@ opensymphony update --target-branch release/next --code-review openhands
 `.github/workflows/ai-pr-review.yml` through `gh workflow`; update settings
 mode warns instead of installing or repairing that workflow when it is missing.
 `codex` and `none` record the marker and attempt to disable an existing
-OpenHands review workflow. If `gh` is unavailable, unauthorized, or cannot
+OpenHands or Claude review workflow. `claude` installs
+`.github/workflows/claude-code-review.yml` when it is missing. Its source is
+`crates/opensymphony-cli/src/claude_code_review.yml`, with the `WORKFLOW.md`
+guidance in `claude_review.md` beside it. If `gh` is unavailable, unauthorized, or cannot
 access Actions, verify or adjust the workflow state manually.
 
 Use `cargo test-system-duckdb --test init`,

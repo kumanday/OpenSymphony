@@ -382,7 +382,7 @@ async fn marker_only_openhands_enables_existing_review_workflow() {
 
 #[tokio::test]
 async fn marker_only_non_openhands_providers_disable_existing_review_workflow() {
-    for provider in ["codex", "none"] {
+    for provider in ["codex", "claude", "none"] {
         let server = UpdateServer::start("9.9.9").await;
         let repo = TempDir::new().expect("temp repo should exist");
         let cargo_log = repo.path().join("cargo.log");
@@ -411,6 +411,59 @@ async fn marker_only_non_openhands_providers_disable_existing_review_workflow() 
             "update should disable the existing OpenHands workflow for {provider}: {gh_log}",
         );
     }
+}
+
+#[tokio::test]
+async fn claude_code_review_update_installs_then_toggles_its_workflow() {
+    let server = UpdateServer::start("9.9.9").await;
+    let repo = TempDir::new().expect("temp repo should exist");
+    let cargo_log = repo.path().join("cargo.log");
+    let gh_log = repo.path().join("gh.log");
+    let workflow_path = repo.path().join(".github/workflows/claude-code-review.yml");
+    write_fake_gh(repo.path().join(".test-bin/gh"), &gh_log, 0);
+    write_target_repo_files(repo.path(), "codex");
+
+    let args = ["--code-review", "claude"];
+    let output = run_update_with_args(repo.path(), &cargo_log, &server, &args).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "update failed: {stdout}");
+    assert!(stdout.contains("gh secret set CLAUDE_CODE_OAUTH_TOKEN"));
+    assert_eq!(
+        fs::read_to_string(&workflow_path).expect("claude workflow should be installed"),
+        include_str!("../src/claude_code_review.yml"),
+    );
+    assert!(
+        !gh_log.exists(),
+        "a new workflow has no GitHub state to toggle"
+    );
+    let marked = fs::read_to_string(repo.path().join("WORKFLOW.md")).expect("workflow should read");
+    assert!(marked.contains("Active review provider: `claude`"));
+    assert_eq!(marked.matches("### Claude Code review").count(), 1);
+
+    // A second run keeps local workflow edits and enables the existing file.
+    fs::write(&workflow_path, "name: customized\n").expect("workflow should write");
+    let output = run_update_with_args(repo.path(), &cargo_log, &server, &args).await;
+    assert!(output.status.success());
+    assert_eq!(
+        fs::read_to_string(&workflow_path).expect("workflow should read"),
+        "name: customized\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("WORKFLOW.md")).expect("workflow should read"),
+        marked
+    );
+
+    let output = run_update_with_args(
+        repo.path(),
+        &cargo_log,
+        &server,
+        &["--code-review", "codex"],
+    )
+    .await;
+    assert!(output.status.success());
+    let gh_log = fs::read_to_string(gh_log).expect("gh log should exist");
+    assert!(gh_log.contains("ARGS=workflow enable claude-code-review.yml"));
+    assert!(gh_log.contains("ARGS=workflow disable claude-code-review.yml"));
 }
 
 #[tokio::test]

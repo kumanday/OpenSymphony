@@ -408,7 +408,7 @@ It does not:
 - delete repo-local extra skills that are not in the template tree
 
 Optional AI PR review scaffolding, controlled by the review provider choice
-(`--review-provider <openhands|codex|none>` or the interactive prompt):
+(`--review-provider <openhands|codex|claude|none>` or the interactive prompt):
 
 - `openhands`: `.github/workflows/ai-pr-review.yml` and
   `.agents/skills/custom-codereview-guide.md`
@@ -417,24 +417,32 @@ Optional AI PR review scaffolding, controlled by the review provider choice
   Actions workflow, secret, or label is scaffolded. `init` prints the
   one-time browser setup checklist; see
   [codex-code-review-setup.md](codex-code-review-setup.md).
+- `claude`: `.github/workflows/claude-code-review.yml` and
+  `.agents/skills/custom-codereview-guide.md`. Reviews run in GitHub Actions
+  with a Claude subscription token stored as `CLAUDE_CODE_OAUTH_TOKEN`. The
+  workflow comes from the CLI. See
+  [claude-code-review-setup.md](claude-code-review-setup.md).
 
 The chosen provider is recorded in `WORKFLOW.md` as
 `Active review provider:` under `## Automated AI PR review`, which tells
 agents how to re-trigger review after follow-up pushes (`review-this` label
-for openhands, an exact `@codex review` comment for codex).
+for openhands and claude, an exact `@codex review` comment for codex).
 
 For initialized target repos, `opensymphony update --code-review openhands`
 updates the marker and attempts to enable an existing
 `.github/workflows/ai-pr-review.yml` through `gh workflow`. It does not create
 or repair that workflow when the file is missing. Switching with
 `--code-review codex` or `--code-review none` records the marker and attempts
-to disable an existing OpenHands review workflow. If `gh` is unavailable,
+to disable an existing OpenHands or Claude review workflow. `--code-review claude`
+also adds the Claude instructions to `WORKFLOW.md`, installs
+`.github/workflows/claude-code-review.yml` when it is missing and prints the
+remaining setup steps. If `gh` is unavailable,
 unauthorized, or cannot access Actions, `update` warns and leaves the workflow
 state unchanged; verify or adjust it manually.
 
 ## Labels
 
-If you choose the `openhands` review provider and `gh` is available with
+If you choose the `openhands` or `claude` review provider and `gh` is available with
 repository access, `opensymphony init` can create the `review-this` label for
 you. If automation is skipped, create it once per repository:
 

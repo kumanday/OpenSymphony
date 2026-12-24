@@ -779,6 +779,112 @@ async fn init_non_interactive_codex_review_provider_from_flag() {
 }
 
 #[tokio::test]
+async fn init_claude_review_provider_installs_workflow_and_prints_setup() {
+    let server = TemplateServer::start().await;
+    let repo = TempDir::new().expect("temp repo should exist");
+    init_git_repo(repo.path(), "https://github.com/example/demo.git");
+
+    let mut child = spawn_init_child(
+        repo.path(),
+        server.base_url(),
+        &[
+            "--non-interactive",
+            "--review-provider",
+            "claude",
+            "--linear-project-slug",
+            "demo-project",
+        ],
+    );
+    write_stdin(&mut child, "").await;
+
+    let output = child
+        .wait_with_output()
+        .await
+        .expect("init command should finish");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(output.status.success(), "claude init failed: {stdout}");
+    assert_eq!(
+        fs::read_to_string(repo.path().join(".github/workflows/claude-code-review.yml"))
+            .expect("claude workflow should exist"),
+        include_str!("../src/claude_code_review.yml"),
+    );
+    assert!(
+        !repo
+            .path()
+            .join(".github/workflows/ai-pr-review.yml")
+            .exists()
+    );
+    assert!(
+        repo.path()
+            .join(".agents/skills/custom-codereview-guide.md")
+            .is_file()
+    );
+    let workflow =
+        fs::read_to_string(repo.path().join("WORKFLOW.md")).expect("workflow should exist");
+    assert!(workflow.contains("Active review provider: `claude`"));
+    assert_eq!(workflow.matches("### Claude Code review").count(), 1);
+    for snippet in [
+        "claude setup-token",
+        "gh secret set CLAUDE_CODE_OAUTH_TOKEN -R example/demo",
+        "gh label create review-this -R example/demo",
+        "docs/claude-code-review-setup.md",
+    ] {
+        assert!(
+            stdout.contains(snippet),
+            "stdout should include `{snippet}`: {stdout}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn init_claude_configure_github_sets_label_and_secret_without_leaking_the_token() {
+    let server = TemplateServer::start().await;
+    let repo = TempDir::new().expect("temp repo should exist");
+    let gh_log = repo.path().join("gh.log");
+    init_git_repo(repo.path(), "https://github.com/example/demo.git");
+
+    let mut child = spawn_init_child_with_env(
+        repo.path(),
+        server.base_url(),
+        &[
+            "--non-interactive",
+            "--review-provider",
+            "claude",
+            "--configure-github",
+            "--ai-review-secret-env",
+            "TEST_CLAUDE_TOKEN",
+        ],
+        &[
+            ("OPENSYMPHONY_TEST_GH_MODE", "success"),
+            (
+                "OPENSYMPHONY_TEST_GH_LOG",
+                gh_log.to_str().expect("gh log path should be valid"),
+            ),
+            ("TEST_CLAUDE_TOKEN", "fixture-token-value"),
+        ],
+    );
+    write_stdin(&mut child, "").await;
+
+    let output = child
+        .wait_with_output()
+        .await
+        .expect("init command should finish");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let gh_log = fs::read_to_string(&gh_log).expect("gh log should exist");
+
+    assert!(output.status.success(), "claude init failed: {stdout}");
+    assert!(gh_log.contains("gh label create review-this -R example/demo"));
+    assert!(gh_log.contains("gh secret set CLAUDE_CODE_OAUTH_TOKEN -R example/demo"));
+    assert!(!gh_log.contains("gh variable set"));
+    assert!(!stdout.contains("fixture-token-value") && !gh_log.contains("fixture-token-value"));
+    assert!(
+        !stdout.contains("claude setup-token"),
+        "completed steps should not be repeated: {stdout}"
+    );
+}
+
+#[tokio::test]
 async fn init_rejects_openhands_flags_with_codex_provider() {
     let server = TemplateServer::start().await;
     let repo = TempDir::new().expect("temp repo should exist");
