@@ -75,6 +75,29 @@ fn format_metric(num: u64) -> String {
     }
 }
 
+/// Why the issue is parked, and the model and service tier of its last run.
+fn dispatch_lines(issue: &IssueSnapshot) -> Vec<Line> {
+    let mut lines = Vec::new();
+    if let Some(wait) = issue.wait.as_ref() {
+        lines.push(Line::from_spans(vec![
+            Span::styled("parked: ", Style::new().dim()),
+            Span::styled(wait.summary(), Style::new().fg(YELLOW)),
+        ]));
+    }
+    if let Some(profile) = issue.execution_profile.as_ref() {
+        let faster_tier =
+            profile.effective_service_tier > crate::opensymphony_domain::ServiceTier::Standard;
+        lines.push(Line::from_spans(vec![
+            Span::styled("profile: ", Style::new().dim()),
+            Span::styled(
+                profile.summary(),
+                Style::new().fg(if faster_tier { RED } else { GREEN }),
+            ),
+        ]));
+    }
+    lines
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuiState {
     pub focus: FocusPane,
@@ -715,6 +738,8 @@ impl TuiState {
 
         match self.selected_issue() {
             Some(issue) => {
+                lines.extend(dispatch_lines(issue));
+
                 if lines.len() < max_rows {
                     let operator_budget = max_rows.saturating_sub(lines.len()).min(8);
                     lines.extend(self.operator_lines(width, operator_budget));
@@ -1197,6 +1222,8 @@ impl TuiState {
                         Span::raw(containment),
                     ]));
                 }
+
+                lines.extend(dispatch_lines(issue));
 
                 // Token usage for this issue (always show, even when 0)
                 let cache_suffix = if issue.cache_read_tokens > 0 {
@@ -4820,6 +4847,9 @@ mod tests {
                     .map(|index| IssueSnapshot {
                         operator_interactions: Vec::new(),
                         harness_capability: None,
+                        execution_profile: None,
+                        wait: None,
+                        issue_usage: None,
                         identifier: format!("COE-{}", 255 + index),
                         title: format!("Issue {index}"),
                         tracker_state: "In Progress".to_owned(),
@@ -5881,6 +5911,41 @@ mod tests {
         let title = state.metadata_and_files_lines(48, 12)[0].to_plain_text();
 
         assert_eq!(title.trim_end(), "[x] ISSUE + WORKSPACE DETAIL");
+    }
+
+    #[test]
+    fn both_detail_panes_show_the_wait_and_service_tier() {
+        let mut envelope = fixture(8, 1);
+        let issue = &mut envelope.snapshot.issues[0];
+        issue.wait = serde_json::from_value(serde_json::json!({
+            "reason": "checks",
+            "detail": "CI is running",
+            "since": 1,
+            "tracker_state": "in progress",
+        }))
+        .expect("wait");
+        issue.execution_profile = serde_json::from_value(serde_json::json!({
+            "effective_model": "gpt-test",
+            "requested_service_tier": "ultrafast",
+            "effective_service_tier": "ultrafast",
+            "service_tier_source": "workflow routing.service_tier",
+        }))
+        .expect("profile");
+        let mut state = TuiState::default();
+        state.reduce(TuiAction::SnapshotReceived(Box::new(envelope)));
+
+        for lines in [
+            state.metadata_and_files_lines(160, 30),
+            state.detail_lines_styled(160, 30),
+        ] {
+            let text = lines
+                .iter()
+                .map(Line::to_plain_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("CI is running"), "{text}");
+            assert!(text.contains("service tier ultrafast"), "{text}");
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ use crate::opensymphony_gateway_schema::model_settings::{
     ModelSettingsProfile,
 };
 use crate::{
-    opensymphony_domain::HarnessAdapter,
+    opensymphony_domain::{HarnessAdapter, ServiceTier},
     opensymphony_gateway_schema::{
         approval::{
             ApprovalActor, ApprovalKind, ApprovalRequest, ApprovalRiskLevel, ApprovalRiskSummary,
@@ -223,6 +223,13 @@ impl CodexAppServerAdapter {
         }
     }
 
+    /// Start the process with the requested tier so threads Codex creates on
+    /// its own do not fall back to the user's interactive preference.
+    pub fn with_service_tier(mut self, tier: ServiceTier) -> Self {
+        self.launch.service_tier = Some(tier);
+        self
+    }
+
     pub fn launch(&self) -> &CodexAppServerLaunch {
         &self.launch
     }
@@ -236,6 +243,7 @@ impl CodexAppServerAdapter {
         session: &mut CodexJsonRpcSession,
         cwd: impl Into<String>,
         model: Option<String>,
+        service_tier: ServiceTier,
         config: Value,
     ) -> Result<CodexHarnessRequest, serde_json::Error> {
         Ok(CodexHarnessRequest {
@@ -244,6 +252,7 @@ impl CodexAppServerAdapter {
                 approval_policy: Some(CodexApprovalPolicy::Never),
                 cwd: Some(cwd.into()),
                 model,
+                service_tier: Some(codex_service_tier_id(service_tier).into()),
                 model_provider: None,
                 base_instructions: None,
                 developer_instructions: None,
@@ -260,6 +269,7 @@ impl CodexAppServerAdapter {
         thread_id: impl Into<String>,
         cwd: impl Into<String>,
         model: Option<String>,
+        service_tier: ServiceTier,
         workflow_prompt: impl Into<String>,
     ) -> Result<CodexHarnessRequest, serde_json::Error> {
         Ok(CodexHarnessRequest {
@@ -273,6 +283,7 @@ impl CodexAppServerAdapter {
                 approval_policy: Some(CodexApprovalPolicy::Never),
                 cwd: Some(cwd.into()),
                 model,
+                service_tier: Some(codex_service_tier_id(service_tier).into()),
                 sandbox_policy: Some(CodexSandboxPolicy::danger_full_access()),
                 client_user_message_id: None,
             })?,
@@ -285,6 +296,7 @@ impl CodexAppServerAdapter {
         thread_id: impl Into<String>,
         cwd: impl Into<String>,
         model: Option<String>,
+        service_tier: ServiceTier,
     ) -> Result<CodexHarnessRequest, serde_json::Error> {
         Ok(CodexHarnessRequest {
             lifecycle: CodexLifecycleRequest::Resume,
@@ -293,6 +305,7 @@ impl CodexAppServerAdapter {
                 approval_policy: Some(CodexApprovalPolicy::Never),
                 cwd: Some(cwd.into()),
                 model,
+                service_tier: Some(codex_service_tier_id(service_tier).into()),
                 model_provider: None,
                 sandbox: Some(CodexThreadSandboxMode::DangerFullAccess),
                 config: None,
@@ -399,6 +412,69 @@ impl HarnessAdapter for CodexAppServerAdapter {
     }
 }
 
+/// Codex names for each tier. `default` has to be sent explicitly: a resumed
+/// thread keeps its previous tier and some models default to `priority` when
+/// the field is omitted.
+pub const fn codex_service_tier_id(tier: ServiceTier) -> &'static str {
+    match tier {
+        ServiceTier::Standard => "default",
+        ServiceTier::Fast => "priority",
+        ServiceTier::Ultrafast => "ultrafast",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CodexServiceTierError {
+    #[error(
+        "configuration error: Codex reports service tier `{effective}` but this project authorizes `{authorized}`; no turn was started"
+    )]
+    ExceedsAuthorized {
+        effective: ServiceTier,
+        authorized: ServiceTier,
+    },
+    #[error(
+        "configuration error: Codex reports unknown service tier `{reported}` while `{authorized}` is authorized; no turn was started"
+    )]
+    Unknown {
+        reported: String,
+        authorized: ServiceTier,
+    },
+    #[error(
+        "configuration error: Codex did not confirm service tier `{authorized}`; the selected model or Codex version may not support it, and no turn was started"
+    )]
+    Unconfirmed { authorized: ServiceTier },
+}
+
+/// Check the tier in a `thread/start` or `thread/resume` result, or in thread
+/// settings. Anything that cannot be shown to cost at most the authorized tier
+/// is refused.
+pub fn verify_codex_service_tier(
+    settings: &Value,
+    authorized: ServiceTier,
+) -> Result<ServiceTier, CodexServiceTierError> {
+    let Some(reported) = settings.get("serviceTier").and_then(Value::as_str) else {
+        return Err(CodexServiceTierError::Unconfirmed { authorized });
+    };
+    let effective = [
+        ServiceTier::Standard,
+        ServiceTier::Fast,
+        ServiceTier::Ultrafast,
+    ]
+    .into_iter()
+    .find(|tier| codex_service_tier_id(*tier) == reported)
+    .ok_or_else(|| CodexServiceTierError::Unknown {
+        reported: reported.to_owned(),
+        authorized,
+    })?;
+    if effective > authorized {
+        return Err(CodexServiceTierError::ExceedsAuthorized {
+            effective,
+            authorized,
+        });
+    }
+    Ok(effective)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CodexLifecycleRequest {
     Start,
@@ -468,6 +544,7 @@ pub struct CodexAppServerLaunch {
     program: String,
     pub transport: CodexAppServerTransport,
     pub extra_args: Vec<String>,
+    pub service_tier: Option<ServiceTier>,
     pub websocket_auth: Option<CodexWebSocketAuth>,
 }
 
@@ -481,6 +558,7 @@ impl CodexAppServerLaunch {
             program: program.into(),
             transport: CodexAppServerTransport::Stdio,
             extra_args: Vec::new(),
+            service_tier: None,
             websocket_auth: None,
         }
     }
@@ -494,6 +572,7 @@ impl CodexAppServerLaunch {
             program: program.into(),
             transport: CodexAppServerTransport::WebSocketLoopback { port },
             extra_args: Vec::new(),
+            service_tier: None,
             websocket_auth: None,
         }
     }
@@ -517,10 +596,14 @@ impl CodexAppServerLaunch {
     /// prototype runs to local trusted environments and avoid real shared-host
     /// secrets.
     pub fn command_args(&self) -> Vec<String> {
-        let mut args = vec![
-            "--dangerously-bypass-hook-trust".into(),
-            "app-server".into(),
-        ];
+        let mut args = vec!["--dangerously-bypass-hook-trust".into()];
+        if let Some(tier) = self.service_tier {
+            args.extend([
+                "-c".into(),
+                format!("service_tier=\"{}\"", codex_service_tier_id(tier)),
+            ]);
+        }
+        args.push("app-server".into());
         args.extend(self.extra_args.clone());
         match &self.transport {
             CodexAppServerTransport::Stdio => args.push("--stdio".into()),
@@ -722,6 +805,8 @@ pub struct CodexThreadStartParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model_provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_instructions: Option<String>,
@@ -745,6 +830,8 @@ pub struct CodexThreadResumeParams {
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -824,6 +911,8 @@ pub struct CodexTurnStartParams {
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_policy: Option<CodexSandboxPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -24,7 +24,7 @@ use crate::opensymphony_workflow::{
 };
 use crate::opensymphony_workspace::{
     ParentRuntimeEnvelope, RunManifest, RunStatus, TerminalRuntimeEnvelope, WorkspaceError,
-    WorkspaceHandle, WorkspaceManager, compose_terminal_prompt,
+    WorkspaceHandle, WorkspaceManager, compose_terminal_prompt, with_waiting_contract,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -996,6 +996,7 @@ impl IssueConversationManifest {
     fn to_domain_metadata(&self, stream_state: RuntimeStreamState) -> ConversationMetadata {
         ConversationMetadata {
             harness_capability: None,
+            execution_profile: None,
             conversation_id: self.conversation_id.clone(),
             server_base_url: self.server_base_url.clone(),
             transport_target: self.transport_target.clone(),
@@ -2251,6 +2252,7 @@ impl IssueSessionRunner {
             }
         };
         prompt.push_str(&delta);
+        let prompt = with_waiting_contract(prompt);
         // Note: Rehydration context removed - we now reuse conversations as-is
         // without deleting and recreating them
 
@@ -4365,6 +4367,7 @@ fn build_summary_metadata(
 ) -> ConversationMetadata {
     ConversationMetadata {
         harness_capability: None,
+        execution_profile: None,
         conversation_id: ConversationId::new(conversation.conversation_id.to_string())
             .expect("UUID-backed conversation ID should not be empty"),
         server_base_url: Some(server_base_url.to_string()),

@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use super::{
-    ConversationMetadata, HarnessInterruptState, IssueExecution, NormalizedIssue, ReleaseReason,
-    RetryEntry, SchedulerState, SchedulerStatus, TimestampMs, WorkerOutcomeRecord, WorkspaceRecord,
+    ConversationMetadata, HarnessInterruptState, IssueExecution, IssueUsage, IssueWait,
+    NormalizedIssue, ReleaseReason, RetryEntry, SchedulerState, SchedulerStatus, TimestampMs,
+    WorkerOutcomeRecord, WorkspaceRecord,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +205,12 @@ pub struct IssueSnapshot {
     pub retry_count_override: Option<u32>,
     pub last_worker_outcome: Option<WorkerOutcomeRecord>,
     pub recent_worker_outcomes: Vec<WorkerOutcomeRecord>,
+    /// Set while the issue is parked without inference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<IssueWait>,
+    /// Durable totals across attempts, conversations and restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<IssueUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +231,8 @@ impl From<&IssueExecution> for IssueSnapshot {
             retry_count_override: execution.retry_count_override(),
             last_worker_outcome: execution.last_worker_outcome().cloned(),
             recent_worker_outcomes: execution.recent_worker_outcomes().to_vec(),
+            wait: None,
+            usage: None,
         }
     }
 }
@@ -254,7 +263,9 @@ impl OrchestratorSnapshot {
             .count();
         let retry_queue_count = issues
             .iter()
-            .filter(|issue| issue.runtime.state == SchedulerStatus::RetryQueued)
+            .filter(|issue| {
+                issue.runtime.state == SchedulerStatus::RetryQueued && issue.wait.is_none()
+            })
             .count();
 
         Self {

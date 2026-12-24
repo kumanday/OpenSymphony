@@ -31,6 +31,15 @@ pub struct RunDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_capability:
         Option<crate::opensymphony_gateway_schema::capability::HarnessRunCapability>,
+    /// Model, service tier and effort of the latest run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_profile: Option<Box<crate::opensymphony_domain::ExecutionProfile>>,
+    /// Why the issue is parked without model inference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<crate::opensymphony_domain::IssueWait>,
+    /// Durable totals across every run of the issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_usage: Option<crate::opensymphony_domain::IssueUsage>,
     pub schema_version: SchemaVersion,
     pub run_id: String,
     pub issue_id: String,

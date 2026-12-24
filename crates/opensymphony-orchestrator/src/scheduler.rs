@@ -7,15 +7,16 @@ use std::{
 };
 
 use crate::opensymphony_domain::{
-    ComponentHealthSnapshot, ConversationMetadata, DaemonSnapshot, DurationMs,
+    ComponentHealthSnapshot, ConversationMetadata, DaemonSnapshot, DurationMs, ExternalEvent,
     HarnessInterruptCommand, HarnessInterruptExpectedNextState, HarnessInterruptReason,
     HarnessInterruptStatus, HealthStatus, IdentifierError, IssueExecution, IssueId,
-    IssueIdentifier, IssueRef, IssueSnapshot, IssueState, IssueStateCategory, NormalizedIssue,
-    OrchestratorSnapshot, ReleaseReason, RepositoryBindingOutcome, RepositoryRouting, RetryAttempt,
-    RetryCalculationError, RetryEntry, RetryPolicy, RetryReason, RunAttempt, RuntimeUsageTotals,
-    SchedulerStatus, StateTransitionError, TimestampMs, TrackerErrorCategory, TrackerIssue,
-    TrackerIssueBlocker, TrackerIssueRef, TrackerIssueState, TrackerIssueStateKind,
-    TrackerIssueStateSnapshot, TrackerIssueSummary, TrackerStateId, WorkerId, WorkerOutcomeKind,
+    IssueIdentifier, IssueRef, IssueSnapshot, IssueState, IssueStateCategory, IssueWait,
+    NormalizedIssue, OrchestratorSnapshot, ReleaseReason, RepositoryBindingOutcome,
+    RepositoryRouting, RetryAttempt, RetryCalculationError, RetryEntry, RetryPolicy, RetryReason,
+    RunAttempt, RuntimeUsageTotals, SchedulerStatus, ServiceTier, StateTransitionError,
+    TimestampMs, TrackerErrorCategory, TrackerIssue, TrackerIssueBlocker, TrackerIssueRef,
+    TrackerIssueState, TrackerIssueStateKind, TrackerIssueStateSnapshot, TrackerIssueSummary,
+    TrackerStateId, WaitReason, WorkerDisposition, WorkerId, WorkerOutcomeKind,
     WorkerOutcomeRecord, WorkspaceRecord, managed_repository_aliases,
 };
 use crate::opensymphony_gateway_schema::approval::{
@@ -34,9 +35,10 @@ use tokio::{
     select,
     time::{MissedTickBehavior, interval, timeout},
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::filter_issues_for_dispatch;
+use super::{DispatchPolicy, IssueDispatchLedger};
 use super::{
     DurableOrchestratorState, HierarchyBlockedReason, HierarchySnapshot, LeaseRecord,
     LeaseResource, ParentAttemptRoot, ParentAttemptStatus, ParentCleanupReceipt,
@@ -54,6 +56,12 @@ const ROUTING_TASK_ISSUE_EXECUTION: &str = "issue_execution";
 const RUNNING_STATE_REFRESH_INTERVAL_MS: u64 = 30_000;
 const DISPATCH_DISCOVERY_INTERVAL_MS: u64 = 60_000;
 const TERMINAL_REFRESH_INTERVAL_MS: u64 = 300_000;
+/// Parked issues are checked for new comments, reviews and checks at most once
+/// a minute each, a few per pass so that many of them cannot use up provider
+/// rate limits or hold up a tick.
+const WAIT_OBSERVATION_INTERVAL_MS: u64 = 60_000;
+const WAIT_OBSERVATION_PASS_INTERVAL_MS: u64 = 15_000;
+const MAX_WAIT_OBSERVATIONS_PER_PASS: usize = 2;
 const FULL_DETAIL_REFRESH_INTERVAL_MS: u64 = 3_600_000;
 const HUMAN_REVIEW_STATE: &str = "human review";
 const MERGING_STATE: &str = "merging";
@@ -215,6 +223,7 @@ pub struct SchedulerConfig {
     pub tracker_project_id_slug_fallbacks: Vec<bool>,
     pub tracker_project_slugs: Vec<String>,
     pub routing: RoutingConfig,
+    pub dispatch: DispatchPolicy,
     pub repository_routing: Option<RepositoryRouting>,
     /// How often running issues have their tracker state refreshed between
     /// full-detail snapshots. `from_workflow` uses the 30-second default.
@@ -277,6 +286,19 @@ impl SchedulerConfig {
                 .clone(),
             tracker_project_slugs: workflow.config.tracker.project_slugs.clone(),
             routing: workflow.config.routing.clone(),
+            dispatch: DispatchPolicy {
+                waiting_states: workflow
+                    .config
+                    .tracker
+                    .waiting_states
+                    .iter()
+                    .map(|state| normalized_state_name(state))
+                    .collect(),
+                max_no_progress_continuations: workflow.config.agent.max_no_progress_continuations,
+                max_consecutive_failures: workflow.config.agent.max_consecutive_failures,
+                max_runs_per_issue: workflow.config.agent.max_runs_per_issue,
+                max_tokens_per_issue: workflow.config.agent.max_tokens_per_issue,
+            },
             repository_routing: None,
             running_state_refresh_interval_ms: RUNNING_STATE_REFRESH_INTERVAL_MS,
         })
@@ -350,6 +372,10 @@ pub struct HarnessRouteDecision {
     pub harness_profile: Option<String>,
     pub model: Option<String>,
     pub model_profile: Option<String>,
+    #[serde(default)]
+    pub service_tier: ServiceTier,
+    #[serde(default)]
+    pub service_tier_source: String,
     pub reason: String,
     pub dry_run: bool,
     pub user_override: bool,
@@ -369,8 +395,8 @@ impl HarnessRouteDecision {
             .map(|profile| format!(" profile `{profile}`"))
             .unwrap_or_default();
         format!(
-            "{mode}selected harness `{}`{harness_profile} with model `{model}` and profile `{profile}`: {}",
-            self.harness_kind, self.reason
+            "{mode}selected harness `{}`{harness_profile} with model `{model}`, profile `{profile}` and service tier `{}`: {}",
+            self.harness_kind, self.service_tier, self.reason
         )
     }
 }
@@ -500,6 +526,13 @@ pub trait TrackerBackend {
         &mut self,
         issue_ids: &[String],
     ) -> Result<Vec<TrackerIssueStateSnapshot>, Self::Error>;
+    /// Collect external facts that may end a wait, without model inference.
+    async fn observe_issue(
+        &mut self,
+        _issue: &NormalizedIssue,
+    ) -> Result<Vec<ExternalEvent>, Self::Error> {
+        Ok(Vec::new())
+    }
     async fn parent_eligibility(
         &mut self,
         _parent: &TrackerIssue,
@@ -560,6 +593,20 @@ pub trait WorkspaceBackend {
         &mut self,
     ) -> Result<BTreeMap<IssueId, TimestampMs>, Self::Error> {
         Ok(BTreeMap::new())
+    }
+
+    /// Identify the durable work in a workspace. Unchanged means a run
+    /// produced nothing. `None` when the workspace has no comparable content.
+    async fn progress_fingerprint(&mut self, _workspace: &WorkspaceRecord) -> Option<String> {
+        None
+    }
+
+    /// Consume the waiting report the last worker left, if any.
+    async fn take_worker_disposition(
+        &mut self,
+        _workspace: &WorkspaceRecord,
+    ) -> Option<WorkerDisposition> {
+        None
     }
 
     async fn load_orchestrator_state(&mut self) -> Result<Option<serde_json::Value>, Self::Error> {
@@ -920,6 +967,8 @@ pub struct Scheduler<T, W, M> {
     last_poll_at: Option<TimestampMs>,
     last_running_state_refresh_at: Option<TimestampMs>,
     last_dispatch_discovery_at: Option<TimestampMs>,
+    last_wait_observation_at: Option<TimestampMs>,
+    wait_observed_at: BTreeMap<IssueId, TimestampMs>,
     last_terminal_refresh_at: Option<TimestampMs>,
     last_full_detail_refresh_at: Option<TimestampMs>,
     linear_blocked_until: Option<TimestampMs>,
@@ -970,6 +1019,8 @@ where
             last_poll_at: None,
             last_running_state_refresh_at: None,
             last_dispatch_discovery_at: None,
+            last_wait_observation_at: None,
+            wait_observed_at: BTreeMap::new(),
             last_terminal_refresh_at: None,
             last_full_detail_refresh_at: None,
             linear_blocked_until: None,
@@ -2267,6 +2318,15 @@ where
             .values()
             .map(IssueSnapshot::from)
             .collect::<Vec<_>>();
+        for issue in &mut issues {
+            if let Some(ledger) = self.hierarchy_state.dispatch.get(&issue.issue.id) {
+                issue.wait = ledger
+                    .wait
+                    .clone()
+                    .filter(|_| issue.issue.state.category == IssueStateCategory::Active);
+                issue.usage = Some(ledger.usage.clone());
+            }
+        }
         issues.sort_by(|left, right| left.issue.identifier.cmp(&right.issue.identifier));
 
         // Aggregate token usage from all issues
@@ -2382,6 +2442,7 @@ where
                 {
                     "Waiting for child issues".to_owned()
                 }
+                _ if let Some(wait) = item.wait.as_ref() => wait.summary(),
                 _ if let Some(retry) = item.retry.as_ref().filter(|r| r.due_at > generated_at) => {
                     format!(
                         "Retry in {}s ({:?})",
@@ -2686,6 +2747,14 @@ where
                 .unwrap_or_default();
             self.advance_parent_repairs(observed_at, &freshly_inactive_issue_ids)
                 .await?;
+            if due(
+                self.last_wait_observation_at,
+                WAIT_OBSERVATION_PASS_INTERVAL_MS,
+                observed_at,
+            ) {
+                self.last_wait_observation_at = Some(observed_at);
+                self.observe_waiting_issues(observed_at).await;
+            }
         }
 
         let mut dispatch_candidates = None;
@@ -2771,10 +2840,21 @@ where
 
         self.handle_stalls(observed_at).await?;
 
+        if !self.linear_cooldown_active(observed_at)
+            && self.executions.values().any(|execution| {
+                self.retry_is_due(execution, observed_at)
+                    && !self.retry_state_is_confirmed(execution)
+            })
+        {
+            self.refresh_running_issue_states(observed_at).await?;
+        }
         let known_candidates = self.known_dispatch_candidates(observed_at);
         if !known_candidates.is_empty() {
             self.dispatch_ready_issues(&known_candidates, observed_at, None)
                 .await?;
+        }
+        if self.hierarchy_state_dirty {
+            self.persist_orchestrator_state().await?;
         }
 
         self.last_poll_at = Some(observed_at);
@@ -3588,14 +3668,7 @@ where
         let issue_ids = self
             .executions
             .iter()
-            .filter(|(_, execution)| {
-                matches!(
-                    execution.status(),
-                    SchedulerStatus::Claimed
-                        | SchedulerStatus::Running
-                        | SchedulerStatus::RetryQueued
-                )
-            })
+            .filter(|(_, execution)| self.needs_state_refresh(execution))
             .map(|(id, _)| id.as_str().to_string())
             .collect::<Vec<_>>();
         if issue_ids.is_empty() {
@@ -5291,6 +5364,24 @@ where
         Ok(())
     }
 
+    fn retry_is_due(&self, execution: &IssueExecution, observed_at: TimestampMs) -> bool {
+        execution.status() == SchedulerStatus::RetryQueued
+            && execution
+                .retry()
+                .is_some_and(|retry| retry.due_at <= observed_at)
+    }
+
+    /// Whether the tracker was read after the previous run ended. That run may
+    /// have moved the issue, and an unreachable tracker must not cost a run.
+    fn retry_state_is_confirmed(&self, execution: &IssueExecution) -> bool {
+        let confirmed_at = self
+            .last_running_state_refresh_at
+            .max(self.last_full_detail_refresh_at);
+        execution
+            .retry()
+            .is_none_or(|retry| confirmed_at >= Some(retry.scheduled_at))
+    }
+
     fn known_dispatch_candidates(&self, observed_at: TimestampMs) -> Vec<TrackerIssue> {
         self.executions
             .values()
@@ -5305,9 +5396,10 @@ where
                 }
                 match execution.status() {
                     SchedulerStatus::Unclaimed => true,
-                    SchedulerStatus::RetryQueued => execution
-                        .retry()
-                        .is_some_and(|retry| retry.due_at <= observed_at),
+                    SchedulerStatus::RetryQueued => {
+                        self.retry_is_due(execution, observed_at)
+                            && self.retry_state_is_confirmed(execution)
+                    }
                     SchedulerStatus::Released
                     | SchedulerStatus::Claimed
                     | SchedulerStatus::Running => false,
@@ -6166,12 +6258,164 @@ where
     }
 
     fn has_reconcilable_executions(&self) -> bool {
-        self.executions.values().any(|execution| {
-            matches!(
-                execution.status(),
-                SchedulerStatus::Claimed | SchedulerStatus::Running | SchedulerStatus::RetryQueued
+        self.executions
+            .values()
+            .any(|execution| self.needs_state_refresh(execution))
+    }
+
+    fn needs_state_refresh(&self, execution: &IssueExecution) -> bool {
+        match execution.status() {
+            SchedulerStatus::Claimed | SchedulerStatus::Running | SchedulerStatus::RetryQueued => {
+                true
+            }
+            // Issues first seen in a waiting state have never been claimed.
+            SchedulerStatus::Unclaimed => self.issue_wait(&execution.issue().id).is_some(),
+            SchedulerStatus::Released => false,
+        }
+    }
+
+    fn issue_wait(&self, issue_id: &IssueId) -> Option<&IssueWait> {
+        self.hierarchy_state
+            .dispatch
+            .get(issue_id)
+            .and_then(|ledger| ledger.wait.as_ref())
+    }
+
+    /// Whether the issue has work for a model right now. Every launch passes
+    /// through here, including continuations restored after a restart.
+    fn admit_model_run(&mut self, issue: &NormalizedIssue, observed_at: TimestampMs) -> bool {
+        // Parent controllers own repair and harness reconciliation runs, which
+        // provider evidence has already justified.
+        if self
+            .hierarchy_state
+            .parent_integrations
+            .get(&issue.id)
+            .is_some_and(|controller| {
+                matches!(
+                    controller.state,
+                    super::ParentIntegrationState::Fixing { .. }
+                ) || controller.has_unreconciled_harness()
+            })
+        {
+            return true;
+        }
+        let state = normalized_state_name(&issue.state.name);
+        let ledger = self
+            .hierarchy_state
+            .dispatch
+            .entry(issue.id.clone())
+            .or_insert_with(|| {
+                self.hierarchy_state_dirty = true;
+                IssueDispatchLedger::new(observed_at)
+            });
+        let previous_wait = ledger.wait.clone();
+        let admitted = ledger.admit(&state, observed_at, &self.config.dispatch);
+        if ledger.wait != previous_wait {
+            self.hierarchy_state_dirty = true;
+            if let Some(wait) = ledger.wait.as_ref() {
+                info!(
+                    issue = %issue.identifier,
+                    reason = ?wait.reason,
+                    detail = %wait.detail,
+                    "parked issue without model inference"
+                );
+            }
+        }
+        admitted
+    }
+
+    async fn observe_waiting_issues(&mut self, observed_at: TimestampMs) {
+        let mut waiting = self
+            .executions
+            .values()
+            .map(IssueExecution::issue)
+            .filter(|issue| {
+                issue.state.category == IssueStateCategory::Active
+                    && self
+                        .issue_wait(&issue.id)
+                        .is_some_and(|wait| wait.reason != WaitReason::BudgetExhausted)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        self.wait_observed_at
+            .retain(|issue_id, _| waiting.iter().any(|issue| issue.id == *issue_id));
+        waiting.retain(|issue| {
+            due(
+                self.wait_observed_at.get(&issue.id).copied(),
+                WAIT_OBSERVATION_INTERVAL_MS,
+                observed_at,
             )
-        })
+        });
+        waiting.sort_by_key(|issue| self.wait_observed_at.get(&issue.id).copied());
+        for issue in waiting.into_iter().take(MAX_WAIT_OBSERVATIONS_PER_PASS) {
+            self.wait_observed_at.insert(issue.id.clone(), observed_at);
+            let events = match self.tracker.observe_issue(&issue).await {
+                Ok(events) => events,
+                Err(error) => {
+                    // Not knowing is not a reason to spend inference.
+                    warn!(issue = %issue.identifier, %error, "failed to observe parked issue");
+                    if self.set_linear_cooldown_from_tracker_error(&error, observed_at) {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue.id) {
+                let previous = ledger.clone();
+                if ledger.observe(&events) {
+                    info!(issue = %issue.identifier, "external change ended the wait");
+                }
+                self.hierarchy_state_dirty |= *ledger != previous;
+            }
+        }
+    }
+
+    async fn progress_fingerprint(
+        &mut self,
+        issue: &NormalizedIssue,
+        workspace: Option<&WorkspaceRecord>,
+    ) -> String {
+        let content = match workspace {
+            Some(workspace) => self.workspace.progress_fingerprint(workspace).await,
+            None => None,
+        };
+        format!(
+            "{}|{}",
+            normalized_state_name(&issue.state.name),
+            content.as_deref().unwrap_or("unknown")
+        )
+    }
+
+    /// Record what a finished run achieved before its continuation is queued.
+    async fn settle_model_run(
+        &mut self,
+        execution: &IssueExecution,
+        outcome: WorkerOutcomeKind,
+        finished_at: TimestampMs,
+    ) -> Result<(), SchedulerError> {
+        if execution.status() != SchedulerStatus::RetryQueued {
+            return Ok(());
+        }
+        let issue = execution.issue().clone();
+        let workspace = execution.workspace().cloned();
+        let disposition = match workspace.as_ref() {
+            Some(workspace) => self.workspace.take_worker_disposition(workspace).await,
+            None => None,
+        };
+        let fingerprint = self.progress_fingerprint(&issue, workspace.as_ref()).await;
+        self.hierarchy_state
+            .dispatch
+            .entry(issue.id.clone())
+            .or_insert_with(|| IssueDispatchLedger::new(finished_at))
+            .run_finished(
+                outcome,
+                disposition,
+                fingerprint,
+                &normalized_state_name(&issue.state.name),
+                finished_at,
+                &self.config.dispatch,
+            );
+        self.persist_orchestrator_state().await
     }
 
     async fn dispatch_summary_candidates(
@@ -6347,6 +6591,16 @@ where
             {
                 // Keep typed routing failures visible to the control plane but
                 // never materialize a workspace for a blocked candidate.
+                let mut execution = self
+                    .remove_execution(&issue_id)
+                    .unwrap_or_else(|| IssueExecution::new(normalized.clone(), observed_at));
+                execution.refresh_issue(normalized)?;
+                self.insert_execution(issue_id, execution);
+                continue;
+            }
+
+            if !self.admit_model_run(&normalized, observed_at) {
+                // Keep parked issues visible even when they never ran.
                 let mut execution = self
                     .remove_execution(&issue_id)
                     .unwrap_or_else(|| IssueExecution::new(normalized.clone(), observed_at));
@@ -6745,6 +6999,19 @@ where
                 }
             }
 
+            if self
+                .hierarchy_state
+                .dispatch
+                .get(&issue_id)
+                .is_some_and(IssueDispatchLedger::needs_progress_baseline)
+            {
+                let baseline = self
+                    .progress_fingerprint(&normalized, execution.workspace())
+                    .await;
+                if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue_id) {
+                    ledger.set_progress_baseline(baseline);
+                }
+            }
             *planned_running_by_state.entry(state_key).or_default() += 1;
             pending_launches.push((issue_id, execution, claimed_run, start_request));
         }
@@ -6792,6 +7059,12 @@ where
                         Some(launch.conversation),
                     )?;
                     execution.record_turn_started(observed_at)?;
+                    if !start_request.route.dry_run
+                        && let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue_id)
+                    {
+                        ledger.run_started(observed_at);
+                        self.hierarchy_state_dirty = true;
+                    }
                     self.worker_metadata.insert(
                         claimed_run.worker_id.clone(),
                         WorkerMetadata::new(
@@ -7330,6 +7603,14 @@ where
                         }
                         continue;
                     }
+                    if let Err(error) = self
+                        .settle_model_run(&execution, finished_outcome.outcome, finished_at)
+                        .await
+                        && first_error.is_none()
+                    {
+                        self.hierarchy_state_dirty = true;
+                        first_error = Some(error);
+                    }
                     self.insert_execution(issue_id.clone(), execution);
                     if let Err(error) = self.persist_retry_if_queued(&issue_id).await
                         && first_error.is_none()
@@ -7391,6 +7672,22 @@ where
                             cache_read_tokens,
                             total_tokens,
                         );
+                        if let Some(conversation) = execution.conversation() {
+                            self.hierarchy_state
+                                .dispatch
+                                .entry(issue_id)
+                                .or_insert_with(|| {
+                                    IssueDispatchLedger::new(datetime_to_timestamp(Utc::now()))
+                                })
+                                .record_usage(
+                                    &conversation.conversation_id,
+                                    input_tokens,
+                                    cache_read_tokens,
+                                    output_tokens,
+                                    total_tokens,
+                                );
+                            self.hierarchy_state_dirty = true;
+                        }
                     }
                 }
             }
@@ -7601,6 +7898,9 @@ where
         let Some(mut execution) = self.remove_execution(&issue_id) else {
             return Ok(());
         };
+        if issue.state.category == IssueStateCategory::Terminal {
+            self.hierarchy_state_dirty |= self.hierarchy_state.dispatch.remove(&issue_id).is_some();
+        }
 
         if let Err(error) = execution.refresh_issue(issue) {
             self.insert_execution(issue_id, execution);
@@ -8399,6 +8699,14 @@ where
                             first_error = Some(error);
                         }
                         continue;
+                    }
+                    if let Err(error) = self
+                        .settle_model_run(&execution, outcome.outcome, finished_at)
+                        .await
+                        && first_error.is_none()
+                    {
+                        self.hierarchy_state_dirty = true;
+                        first_error = Some(error);
                     }
                     self.insert_execution(issue_id.clone(), execution);
                     if let Err(error) = self.persist_retry_if_queued(&issue_id).await
@@ -9442,6 +9750,8 @@ pub fn decide_issue_route(
         harness_profile: config.routing.harness_profile.clone(),
         model: config.routing.model.clone(),
         model_profile: config.routing.model_profile.clone(),
+        service_tier: config.routing.service_tier,
+        service_tier_source: config.routing.service_tier_source.clone(),
         reason: routing_reason(&config.routing),
         dry_run: config.routing.dry_run,
         user_override: config.routing.harness_from_env
@@ -10853,6 +11163,7 @@ mod tests {
     #[test]
     fn known_projectless_snapshot_does_not_belong_to_configured_project() {
         let config = SchedulerConfig {
+            dispatch: Default::default(),
             poll_interval_ms: 1,
             max_concurrent_agents: 1,
             max_turns: 1,
@@ -10868,8 +11179,6 @@ mod tests {
             tracker_project_id_slug_fallbacks: Vec::new(),
             tracker_project_slugs: Vec::new(),
             routing: RoutingConfig {
-                service_tier: Default::default(),
-                service_tier_source: String::new(),
                 harness_profile: None,
                 harness: "rust_native".to_owned(),
                 model: None,
@@ -10880,6 +11189,8 @@ mod tests {
                 harness_from_env: false,
                 model_from_env: false,
                 model_profile_from_env: false,
+                service_tier: Default::default(),
+                service_tier_source: String::new(),
                 dry_run: false,
             },
             repository_routing: None,

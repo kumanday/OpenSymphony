@@ -8,7 +8,7 @@ use opensymphony::opensymphony_codex::{
     codex_approval_request_from_event, codex_event_summary, normalize_server_notification,
     normalized_event_to_journal_record, websocket_benchmark_requirements,
 };
-use opensymphony::opensymphony_domain::HarnessAdapter;
+use opensymphony::opensymphony_domain::{HarnessAdapter, ServiceTier};
 use opensymphony::opensymphony_gateway_schema::approval::{
     ApprovalKind, ApprovalRiskLevel, ApprovalStatus,
 };
@@ -121,6 +121,7 @@ fn codex_stdio_launch_and_json_rpc_request_shape_are_stable() {
             approval_policy: Some(CodexApprovalPolicy::Never),
             cwd: Some("/tmp/issue-workspace".into()),
             model: Some("gpt-5-codex".into()),
+            service_tier: Some("default".into()),
             model_provider: Some("openai".into()),
             base_instructions: Some("OpenSymphony workflow prompt".into()),
             developer_instructions: None,
@@ -146,6 +147,7 @@ fn codex_stdio_launch_and_json_rpc_request_shape_are_stable() {
             approval_policy: Some(CodexApprovalPolicy::Never),
             cwd: Some("/tmp/issue-workspace".into()),
             model: Some("gpt-5-codex".into()),
+            service_tier: Some("default".into()),
             sandbox_policy: Some(CodexSandboxPolicy::danger_full_access()),
             client_user_message_id: Some("client-msg-1".into()),
         })
@@ -212,6 +214,7 @@ fn codex_schema_validator_rejects_drifted_automation_payloads() {
             approval_policy: Some(CodexApprovalPolicy::Never),
             cwd: Some("/tmp/issue-workspace".into()),
             model: Some("gpt-5-codex".into()),
+            service_tier: Some("default".into()),
             sandbox_policy: Some(CodexSandboxPolicy::danger_full_access()),
             client_user_message_id: None,
         })
@@ -295,6 +298,7 @@ fn codex_installed_schema_accepts_automation_payloads_when_requested() {
             &mut session,
             "/tmp/issue-workspace",
             Some("gpt-5-codex".into()),
+            ServiceTier::Standard,
             json!({ "opensymphonyRoute": { "harness": "codex_app_server" } }),
         )
         .expect("thread/start should serialize");
@@ -311,6 +315,7 @@ fn codex_installed_schema_accepts_automation_payloads_when_requested() {
             "thread-1",
             "/tmp/issue-workspace",
             Some("gpt-5-codex".into()),
+            ServiceTier::Standard,
             "workflow prompt",
         )
         .expect("turn/start should serialize");
@@ -323,6 +328,7 @@ fn codex_installed_schema_accepts_automation_payloads_when_requested() {
             "thread-1",
             "/tmp/issue-workspace",
             Some("gpt-5-codex".into()),
+            ServiceTier::Standard,
         )
         .expect("thread/resume should serialize");
     validator
@@ -356,6 +362,7 @@ fn codex_installed_schema_accepts_automation_payloads_when_requested() {
             &mut session,
             "/tmp/issue-workspace",
             None,
+            ServiceTier::Standard,
             json!({ "opensymphonyRoute": { "harness": "codex_app_server" } }),
         )
         .expect("thread/start without selected model should serialize");
@@ -928,6 +935,7 @@ fn codex_lifecycle_requests_cover_start_resume_cancel_and_approval() {
             &mut session,
             "/tmp/issue-workspace",
             Some("gpt-5-codex".into()),
+            ServiceTier::Standard,
             json!({ "opensymphonyRoute": { "harness": "codex_app_server" } }),
         )
         .expect("thread/start request serializes");
@@ -958,6 +966,7 @@ fn codex_lifecycle_requests_cover_start_resume_cancel_and_approval() {
             "thread-1",
             "/tmp/issue-workspace",
             Some("gpt-5-codex".into()),
+            ServiceTier::Standard,
             "workflow prompt",
         )
         .expect("turn/start request serializes");
@@ -975,7 +984,13 @@ fn codex_lifecycle_requests_cover_start_resume_cancel_and_approval() {
     );
 
     let start_with_codex_default = adapter
-        .start_issue_thread_request(&mut session, "/tmp/issue-workspace", None, json!({}))
+        .start_issue_thread_request(
+            &mut session,
+            "/tmp/issue-workspace",
+            None,
+            ServiceTier::Standard,
+            json!({}),
+        )
         .expect("start request without selected model serializes");
     assert!(
         start_with_codex_default
@@ -1000,6 +1015,7 @@ fn codex_lifecycle_requests_cover_start_resume_cancel_and_approval() {
             "thread-1",
             "/tmp/issue-workspace",
             Some("gpt-5-codex".into()),
+            ServiceTier::Standard,
         )
         .expect("resume request serializes");
     assert_eq!(resume.lifecycle, CodexLifecycleRequest::Resume);

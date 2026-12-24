@@ -62,6 +62,9 @@ fn fixture_snapshot(step: u64) -> DaemonSnapshot {
         issues: vec![IssueSnapshot {
             operator_interactions: Vec::new(),
             harness_capability: None,
+            execution_profile: None,
+            wait: None,
+            issue_usage: None,
             identifier: "COE-271".to_owned(),
             title: "FrankenTUI operator client".to_owned(),
             tracker_state: "In Progress".to_owned(),

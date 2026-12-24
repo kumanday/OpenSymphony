@@ -720,6 +720,9 @@ fn fixture_snapshot(step: u64) -> DaemonSnapshot {
         issues: vec![IssueSnapshot {
             operator_interactions: Vec::new(),
             harness_capability: None,
+            execution_profile: None,
+            wait: None,
+            issue_usage: None,
             identifier: "COE-255".to_owned(),
             title: "Observability and FrankenTUI".to_owned(),
             tracker_state: "In Progress".to_owned(),
@@ -819,6 +822,9 @@ fn fixture_snapshot_rich(step: u64) -> DaemonSnapshot {
             IssueSnapshot {
                 operator_interactions: Vec::new(),
                 harness_capability: None,
+                execution_profile: None,
+                wait: None,
+                issue_usage: None,
                 identifier: "COE-300".to_owned(),
                 title: "Idle task".to_owned(),
                 tracker_state: "Todo".to_owned(),
@@ -871,6 +877,9 @@ fn fixture_snapshot_rich(step: u64) -> DaemonSnapshot {
             IssueSnapshot {
                 operator_interactions: Vec::new(),
                 harness_capability: None,
+                execution_profile: None,
+                wait: None,
+                issue_usage: None,
                 identifier: "COE-301".to_owned(),
                 title: "Completed task".to_owned(),
                 tracker_state: "Done".to_owned(),
@@ -974,6 +983,9 @@ fn fixture_snapshot_rich(step: u64) -> DaemonSnapshot {
             IssueSnapshot {
                 operator_interactions: Vec::new(),
                 harness_capability: None,
+                execution_profile: None,
+                wait: None,
+                issue_usage: None,
                 identifier: "COE-302".to_owned(),
                 title: "Failed task".to_owned(),
                 tracker_state: "In Progress".to_owned(),
@@ -1026,6 +1038,9 @@ fn fixture_snapshot_rich(step: u64) -> DaemonSnapshot {
             IssueSnapshot {
                 operator_interactions: Vec::new(),
                 harness_capability: None,
+                execution_profile: None,
+                wait: None,
+                issue_usage: None,
                 identifier: "COE-303".to_owned(),
                 title: "Retry queued task".to_owned(),
                 tracker_state: "In Progress".to_owned(),
@@ -1078,6 +1093,9 @@ fn fixture_snapshot_rich(step: u64) -> DaemonSnapshot {
             IssueSnapshot {
                 operator_interactions: Vec::new(),
                 harness_capability: None,
+                execution_profile: None,
+                wait: None,
+                issue_usage: None,
                 identifier: "COE-304".to_owned(),
                 title: "Blocked idle task".to_owned(),
                 tracker_state: "Todo".to_owned(),

@@ -259,6 +259,12 @@ fn map_issue(
             .conversation
             .as_ref()
             .and_then(|c| c.harness_capability.as_deref().cloned()),
+        execution_profile: issue
+            .conversation
+            .as_ref()
+            .and_then(|conversation| conversation.execution_profile.clone()),
+        wait: issue.wait.clone(),
+        issue_usage: issue.usage.clone(),
         identifier: issue.issue.identifier.to_string(),
         title: issue.issue.title.clone(),
         tracker_state: issue.issue.state.name.clone(),
@@ -676,6 +682,8 @@ tracker:
                 RuntimeUsageTotals::default(),
             ),
             vec![DomainIssueSnapshot {
+                wait: None,
+                usage: None,
                 issue: NormalizedIssue {
                     id: must(IssueId::new("lin_352")),
                     identifier: must(IssueIdentifier::new("COE-352")),
@@ -729,6 +737,7 @@ tracker:
                 }),
                 conversation: Some(ConversationMetadata {
                     harness_capability: None,
+                    execution_profile: None,
                     conversation_id: must(ConversationId::new("conv_352")),
                     server_base_url: Some("http://127.0.0.1:3000".to_owned()),
                     transport_target: Some("loopback".to_owned()),
@@ -843,6 +852,8 @@ tracker:
         release_reason: crate::opensymphony_domain::ReleaseReason,
     ) -> DomainIssueSnapshot {
         DomainIssueSnapshot {
+            wait: None,
+            usage: None,
             issue: NormalizedIssue {
                 id: must(IssueId::new("lin_532")),
                 identifier: must(IssueIdentifier::new("COE-532")),
@@ -927,6 +938,7 @@ tracker:
     fn codex_conversation(thread_id: &str) -> ConversationMetadata {
         ConversationMetadata {
             harness_capability: None,
+            execution_profile: None,
             conversation_id: must(ConversationId::new(thread_id.to_owned())),
             server_base_url: None,
             transport_target: Some("codex_app_server".to_owned()),

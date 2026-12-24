@@ -714,6 +714,7 @@ async fn try_run(
     if let Some(scope) = memory_prompt {
         prompt.push_str(&scope);
     }
+    prompt = crate::opensymphony_workspace::with_waiting_contract(prompt);
     manifest.status = RunStatus::Running;
     manifest.started_at = Some(chrono::Utc::now());
     if let Some(envelope) = manifest.runtime_envelope.as_mut() {

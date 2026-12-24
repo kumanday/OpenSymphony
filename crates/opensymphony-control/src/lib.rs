@@ -457,6 +457,9 @@ mod tests {
             issues: vec![IssueSnapshot {
                 operator_interactions: Vec::new(),
                 harness_capability: None,
+                execution_profile: None,
+                wait: None,
+                issue_usage: None,
                 identifier: "COE-255".to_owned(),
                 title: "Observability and FrankenTUI".to_owned(),
                 tracker_state: "In Progress".to_owned(),
