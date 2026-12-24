@@ -1,7 +1,7 @@
 ---
 name: land
 description:
-  Land a PR by monitoring conflicts, resolving them, waiting for checks, and
+  Land a PR by resolving conflicts, checking CI results, and
   reconciling manual or automatic merges. Use when asked to shepherd a PR to
   completion.
 ---
@@ -36,10 +36,12 @@ description:
    and resolve conflicts, then use the `push` skill to publish the updated branch.
 6. Address any Linear issue comments and PR review comments before merging
    (see Review Handling below).
-7. Watch checks until complete.
+7. Read the check results once. If checks are still running, report a `checks`
+   wait in `.opensymphony/worker-disposition.json` and end the turn. OpenSymphony
+   starts you again when they finish.
 8. If checks fail, pull logs, fix the issue, commit with the `commit` skill,
    push with the `push` skill, and re-run checks.
-9. After validation and review, check the PR state again. Monitor eligible
+9. After validation and review, check the PR state again. Keep eligible
    PRs in `In Progress`. For manual approval, use `Human Review` or preserve
    an existing `Merging` decision. Reconcile a verified merge under
    `WORKFLOW.md`.
@@ -49,7 +51,7 @@ description:
 11. **Pushback template:** When disagreeing, reply inline with: acknowledge +
     rationale + offer alternative.
 12. **Ambiguity gate:** When ambiguity blocks progress, use the clarification
-    flow (assign PR to current GH user, mention them, wait for response). Do not
+    flow (assign PR to current GH user, mention them, report a `human` wait and end the turn). Do not
     implement until ambiguity is resolved.
     - If you are confident you know better than the reviewer, you may proceed
       without asking the user, but reply inline with your rationale.
@@ -90,34 +92,39 @@ if [ "$unresolved" = "REVIEW_REQUIRED" ]; then
   echo "Review required - address feedback before merging"
 fi
 
-# Watch checks
-if ! gh pr checks --watch; then
-  gh pr checks
+# Read the check results once. Exit code 8 means some are still running.
+checks=0
+gh pr checks || checks=$?
+if [ "$checks" -eq 8 ]; then
+  echo "Checks are running. Report a checks wait and end the turn."
+  exit 0
+elif [ "$checks" -ne 0 ]; then
   # Identify failing run and inspect logs
   # gh run list --branch "$branch"
   # gh run view <run-id> --log
   exit 1
 fi
 
-# Check for a merge while checks were running
+# Check whether the PR has already merged
 gh pr view "$pr_number" --json state,baseRefName,headRefOid,mergeCommit,labels
-echo "Follow WORKFLOW.md for monitoring and merge reconciliation."
+echo "Follow WORKFLOW.md for merge reconciliation."
 ```
 
 ## Failure Handling
 
 - If checks fail, pull details with `gh pr checks` and `gh run view --log`, then
   fix locally, commit with the `commit` skill, push with the `push` skill, and
-  re-run the watch.
+  report a `checks` wait.
 - Investigate flaky checks and confirm a passing rerun for the current head.
 - If CI pushes an auto-fix commit (authored by GitHub Actions), it does not
   trigger a fresh CI run. Detect the updated PR head, pull locally, merge the
   configured target branch if needed, add a real author commit, and force-push
-  to retrigger CI, then restart the checks loop.
+  to retrigger CI, then report a `checks` wait.
 - If all jobs fail with corrupted pnpm lockfile errors on the merge commit, the
   remediation is to fetch latest `origin/<target-branch>`, merge, force-push,
   and rerun CI.
-- If mergeability is `UNKNOWN`, wait and re-check.
+- If mergeability is `UNKNOWN`, re-check once after a few seconds. If it is
+  still unknown, continue with the other steps and check it again last.
 - Do not merge while review comments are outstanding.
 - Keep `human-review` and `do-not-merge` holds in place. Withdraw
   `symphony-ready` on blocking feedback or before any branch update.

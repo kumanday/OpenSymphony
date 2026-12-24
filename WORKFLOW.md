@@ -84,7 +84,7 @@ Continuation context:
 - This is retry attempt #{{ attempt }} because the ticket is still in an active state.
 - Resume from the current workspace state instead of restarting from scratch.
 - Do not repeat already-completed investigation or validation unless needed for new code changes.
-- Do not end the turn while the issue remains in an active state unless you are blocked by missing required permissions/secrets.
+- Keep working while anything is actionable. When only an outside change can move the issue forward, report the wait in `.opensymphony/worker-disposition.json` and end the turn.
   {% endif %}
 
 Issue context:
@@ -335,15 +335,19 @@ instructions only when the trusted default branch enables `review-gated` in
 - Open managed PRs with the `symphony` label. Only add `symphony-ready` after
   validation, green required CI, a successful `code-review-clean` for this
   head, and the full Linear-first feedback sweep. Missing or pending review
-  evidence means wait for the current scan. Never infer readiness from emoji.
+  evidence means the current scan is unfinished. Report a `review` wait and end
+  the turn. Never infer readiness from emoji.
 - Remove your readiness label before any push or immediately on new feedback.
   Preserve `human-review` and `do-not-merge`. Resolve feedback, rerun validation
   and obtain a clean review of the new head within the eight-scan limit. If
   automation cannot qualify, use the normal Human Review path.
 - After signaling readiness, `gh workflow run review-gated-auto-merge.yml` on
   the default branch can accelerate the scheduled check. Use no inputs.
-- While eligible, monitor checks, feedback and the head in In Progress. The
-  trusted workflow alone performs the squash. Never enable native auto-merge.
+- While eligible, keep the issue in In Progress. If nothing is actionable,
+  report a `checks` wait in `.opensymphony/worker-disposition.json` and end the
+  turn. OpenSymphony starts you again when checks, feedback or the merge state
+  change. The trusted workflow alone performs the squash. Never enable native
+  auto-merge.
   On confirmed GitHub MERGED, update the workpad and dashboard and move the
   linked issue to Done. Leave memory capture and workspace cleanup to the
   configured lifecycle.
@@ -391,7 +395,8 @@ When a ticket has an attached PR, run this protocol before moving to `Human Revi
    - The goal is for the reviewer to see your response in context and easily track resolution status.
 5. Update the workpad plan/checklist to include each feedback item and its resolution status.
 6. For the current scan, batch accepted findings into one remediation push,
-   re-run validation, reply in the originating threads, and wait for checks.
+   re-run validation and reply in the originating threads. If checks are still
+   running, report a `checks` wait and end the turn.
    Do not request a review merely because a push occurred.
 7. Record the completed scan and reviewed head SHA in the workpad review ledger.
 8. If the completed scan is clean for the current head and no actionable
@@ -500,7 +505,7 @@ Use this only when completion is blocked by missing required tools or missing au
    - Required validation items from the ticket are incomplete
    Wait for the human to move the issue to `Merging` only when genuinely ready.
 8. If the PR is still open, open and follow `.agents/skills/land/SKILL.md` to perform the repo-specific final merge-readiness checks and handoff. Do not call `gh pr merge` directly.
-9. Continue polling while the issue remains in `Merging`. As soon as the attached PR is observed in `MERGED` state, move the issue to `Done`.
+9. If the PR is still open and nothing is actionable, report a `checks` wait and end the turn. When you are started again and the PR is `MERGED`, move the issue to `Done`.
 
 ## Step 4: Rework handling
 
