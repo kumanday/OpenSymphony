@@ -83,7 +83,7 @@ jobs:
 
             The checkout is at that commit. Read the full change with
             `git diff ${{ env.BASE_SHA }}...${{ env.HEAD_SHA }}` and open surrounding code as needed.
-            Read the stated intent with `gh pr view ${{ github.event.pull_request.number }}`.
+            Read the stated intent with `gh pr view ${{ github.event.pull_request.number }} --json title --json body`.
             Read earlier inline discussion with
             `gh api --paginate repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments`.
             Do not repeat a finding that was fixed or answered with a sound explanation.
@@ -109,7 +109,7 @@ jobs:
             ${{ steps.guide.outputs.text }}
             </repository-guidance>
           claude_args: |
-            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view ${{ github.event.pull_request.number }}),Bash(gh api --paginate repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments),mcp__github_inline_comment__create_inline_comment"
+            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view ${{ github.event.pull_request.number }} --json title --json body),Bash(gh api --paginate repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments),mcp__github_inline_comment__create_inline_comment"
             --json-schema '{"type":"object","properties":{"findings":{"type":"integer","minimum":0},"summary":{"type":"string"}},"required":["findings","summary"],"additionalProperties":false}'
 
       # Post from the workflow so the reviewed commit and result are always recorded.
