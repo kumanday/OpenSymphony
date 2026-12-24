@@ -1210,6 +1210,52 @@ async fn fetch_workpad_comment_returns_latest_active_workpad_comment() {
 }
 
 #[tokio::test]
+async fn issue_activity_skips_the_workpad_and_classifies_authors() {
+    let server = MockGraphqlServer::start(vec![QueuedResponse::json(
+        r###"{"data": {"issue": {
+          "id": "issue-1", "title": "Title", "description": null,
+          "comments": {"nodes": [
+            {"id": "workpad", "body": "## Agent Harness Workpad\n\nProgress",
+             "createdAt": "2026-01-01T00:00:00.000Z", "editedAt": "2026-01-03T00:00:00.000Z",
+             "user": {"isMe": true, "app": false}, "externalUser": null, "botActor": null},
+            {"id": "person", "body": "Please rename it",
+             "createdAt": "2026-01-01T00:00:00.000Z", "editedAt": "2026-01-02T00:00:00.000Z",
+             "user": {"isMe": false, "app": false}, "externalUser": null, "botActor": null},
+            {"id": "bot", "body": "Deployed",
+             "createdAt": "2026-01-01T00:00:00.000Z", "editedAt": null,
+             "user": null, "externalUser": null, "botActor": {"id": "b"}},
+            {"id": "synced", "body": "From chat",
+             "createdAt": "2026-01-01T00:00:00.000Z", "editedAt": null,
+             "user": null, "externalUser": {"id": "e"}, "botActor": {"id": "b"}}
+          ]},
+          "attachments": {"nodes": [
+            {"sourceType": "github", "url": "https://github.com/example/repo/pull/3"}
+          ]}
+        }}}"###,
+    )])
+    .await;
+    let client = LinearClient::new(test_config(server.base_url())).expect("client");
+    let activity = client
+        .fetch_issue_activity("issue-1")
+        .await
+        .expect("activity");
+    let comments = activity
+        .comments
+        .iter()
+        .map(|comment| (comment.id.as_str(), comment.automated))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        comments,
+        [("person", false), ("bot", true), ("synced", false)]
+    );
+    assert_eq!(
+        activity.comments[0].at.to_rfc3339(),
+        "2026-01-02T00:00:00+00:00"
+    );
+    assert_eq!(activity.pr_urls, ["https://github.com/example/repo/pull/3"]);
+}
+
+#[tokio::test]
 async fn fetch_workpad_comment_returns_none_when_no_active_marker_exists() {
     let server = MockGraphqlServer::start(vec![QueuedResponse::json(
         r###"{

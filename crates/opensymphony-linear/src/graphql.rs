@@ -602,6 +602,40 @@ query IssueCommentsPage($issueId: String!, $first: Int!, $after: String) {
 }
 "#;
 
+pub(super) const ISSUE_ACTIVITY_QUERY: &str = r#"
+query IssueActivity($issueId: String!, $first: Int!) {
+  issue(id: $issueId) {
+    id
+    title
+    description
+    comments(first: $first, orderBy: updatedAt) {
+      nodes {
+        id
+        body
+        createdAt
+        editedAt
+        user {
+          isMe
+          app
+        }
+        externalUser {
+          id
+        }
+        botActor {
+          id
+        }
+      }
+    }
+    attachments(first: 32, orderBy: updatedAt, filter: { url: { contains: "/pull/" } }) {
+      nodes {
+        sourceType
+        url
+      }
+    }
+  }
+}
+"#;
+
 pub(super) const ISSUE_ARCHIVE_MUTATION: &str = r#"
 mutation IssueArchive($id: String!, $trash: Boolean) {
   issueArchive(id: $id, trash: $trash) {
@@ -938,6 +972,56 @@ pub(super) struct IssueCommentsVariables {
     pub issue_id: String,
     pub first: usize,
     pub after: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct IssueActivityVariables {
+    pub issue_id: String,
+    pub first: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct IssueActivityData {
+    pub issue: Option<LinearIssueActivityNode>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct LinearIssueActivityNode {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub comments: LinearActivityCommentConnection,
+    pub attachments: LinearAttachmentConnection,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct LinearActivityCommentConnection {
+    pub nodes: Vec<LinearActivityCommentNode>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LinearActivityCommentNode {
+    pub id: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub edited_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub user: Option<LinearActivityUserNode>,
+    #[serde(default)]
+    pub external_user: Option<serde_json::Value>,
+    #[serde(default)]
+    pub bot_actor: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(super) struct LinearActivityUserNode {
+    pub is_me: bool,
+    pub app: bool,
 }
 
 #[derive(Debug, Serialize)]

@@ -67,6 +67,8 @@ fn scheduler_config() -> SchedulerConfig {
         tracker_project_id_slug_fallbacks: Vec::new(),
         tracker_project_slugs: Vec::new(),
         routing: RoutingConfig {
+            service_tier: Default::default(),
+            service_tier_source: String::new(),
             harness_profile: None,
             harness: "openhands_agent_server".into(),
             model: None,

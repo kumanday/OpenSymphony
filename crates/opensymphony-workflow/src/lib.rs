@@ -16,11 +16,12 @@ pub use error::{PromptTemplateError, WorkflowConfigError, WorkflowLoadError};
 pub use model::{
     AgentConfig, AgentFrontMatter, DEFAULT_OPENHANDS_LLM_MODEL, DEFAULT_PROMPT_TEMPLATE,
     DEFAULT_ROUTING_HARNESS_ENV, DEFAULT_ROUTING_MODEL_ENV, DEFAULT_ROUTING_MODEL_PROFILE_ENV,
-    DEFAULT_WORKSPACE_ROOT, Environment, HooksConfig, HooksFrontMatter, IntegerLike,
-    OpenHandsConfig, OpenHandsConfirmationPolicy, OpenHandsConfirmationPolicyFrontMatter,
-    OpenHandsConversationAgentConfig, OpenHandsConversationAgentFrontMatter,
-    OpenHandsConversationCondenserConfig, OpenHandsConversationCondenserFrontMatter,
-    OpenHandsConversationConfig, OpenHandsConversationFrontMatter, OpenHandsConversationToolConfig,
+    DEFAULT_ROUTING_SERVICE_TIER_ENV, DEFAULT_WORKSPACE_ROOT, Environment, HooksConfig,
+    HooksFrontMatter, IntegerLike, OpenHandsConfig, OpenHandsConfirmationPolicy,
+    OpenHandsConfirmationPolicyFrontMatter, OpenHandsConversationAgentConfig,
+    OpenHandsConversationAgentFrontMatter, OpenHandsConversationCondenserConfig,
+    OpenHandsConversationCondenserFrontMatter, OpenHandsConversationConfig,
+    OpenHandsConversationFrontMatter, OpenHandsConversationToolConfig,
     OpenHandsConversationToolFrontMatter, OpenHandsFrontMatter, OpenHandsLlmConfig,
     OpenHandsLlmFrontMatter, OpenHandsLocalServerConfig, OpenHandsLocalServerFrontMatter,
     OpenHandsSubscriptionCredentialConfig, OpenHandsSubscriptionCredentialFrontMatter,
@@ -102,6 +103,8 @@ impl ResolvedWorkflow {
 
 #[cfg(test)]
 mod tests {
+    use super::ResolvedWorkflow;
+    use crate::opensymphony_domain::ServiceTier;
     use std::{
         collections::BTreeMap,
         path::{Path, PathBuf},
@@ -2556,6 +2559,125 @@ openhands:
 
         assert_eq!(resolved.config.routing.harness, "codex_app_server");
         assert!(!resolved.extensions.openhands.local_server.enabled);
+    }
+
+    /// Resolve a workflow with extra lines under `routing`, `agent` and
+    /// `tracker`.
+    fn resolve_dispatch_policy(
+        routing: &str,
+        agent: &str,
+        tracker: &str,
+        variables: &[(&str, &str)],
+    ) -> Result<ResolvedWorkflow, WorkflowConfigError> {
+        let workflow = WorkflowDefinition::parse(&format!(
+            "---\ntracker:\n  kind: linear\n  project_slug: p\n  active_states: [Todo]\n  terminal_states: [Done]\n{tracker}agent:\n  max_turns: 5\n{agent}routing:\n  harness: codex_app_server\n{routing}---\nprompt\n"
+        ))
+        .expect("workflow should parse");
+        let mut env = env([("LINEAR_API_KEY", "linear-token")]);
+        for (name, value) in variables {
+            env.insert((*name).to_owned(), (*value).to_owned());
+        }
+        workflow.resolve(Path::new("/repo"), &env)
+    }
+
+    #[test]
+    fn service_tier_defaults_to_standard_and_needs_authorization() {
+        const TIER_ENV: &str = "OPENSYMPHONY_SERVICE_TIER";
+        let tier = |routing: &str, variables: &[(&str, &str)]| {
+            resolve_dispatch_policy(routing, "", "", variables)
+                .map(|workflow| workflow.config.routing)
+                .map(|routing| (routing.service_tier, routing.service_tier_source))
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            tier("", &[]),
+            Ok((ServiceTier::Standard, "OpenSymphony default".to_owned()))
+        );
+        // A model never selects a tier.
+        assert_eq!(
+            tier("  model: gpt-any-fast\n", &[]).map(|(tier, _)| tier),
+            Ok(ServiceTier::Standard)
+        );
+        for (name, expected) in [
+            ("standard", ServiceTier::Standard),
+            ("fast", ServiceTier::Fast),
+            ("ultrafast", ServiceTier::Ultrafast),
+        ] {
+            assert_eq!(
+                tier(&format!("  service_tier: {name}\n"), &[]),
+                Ok((expected, "workflow routing.service_tier".to_owned()))
+            );
+        }
+
+        for (routing, variables) in [
+            // Unknown values are errors, never silently Standard.
+            ("  service_tier: turbo\n", &[][..]),
+            ("  allowed_service_tiers: [standard, turbo]\n", &[]),
+            ("  allowed_service_tiers: []\n", &[]),
+            ("", &[(TIER_ENV, "turbo")]),
+            // Nothing outside the project configuration can raise the tier.
+            ("", &[(TIER_ENV, "ultrafast")]),
+            ("  service_tier: fast\n", &[(TIER_ENV, "ultrafast")]),
+            (
+                "  service_tier: fast\n  allowed_service_tiers: [standard]\n",
+                &[],
+            ),
+            // The literal cannot be turned into an environment lookup.
+            ("  service_tier: ${TIER}\n", &[("TIER", "ultrafast")]),
+        ] {
+            assert!(tier(routing, variables).is_err(), "{routing} {variables:?}");
+        }
+
+        assert_eq!(
+            tier(
+                "  allowed_service_tiers: [standard, fast]\n",
+                &[(TIER_ENV, "fast")]
+            ),
+            Ok((
+                ServiceTier::Fast,
+                "environment OPENSYMPHONY_SERVICE_TIER".to_owned()
+            ))
+        );
+        // Going back to Standard is always possible.
+        assert_eq!(
+            tier("  service_tier: ultrafast\n", &[(TIER_ENV, "standard")]).map(|(tier, _)| tier),
+            Ok(ServiceTier::Standard)
+        );
+    }
+
+    #[test]
+    fn dispatch_limits_have_safe_defaults_and_reject_zero() {
+        let defaults = resolve_dispatch_policy("", "", "", &[]).expect("defaults");
+        let agent = &defaults.config.agent;
+        assert_eq!(defaults.config.tracker.waiting_states, ["Human Review"]);
+        assert_eq!(agent.max_no_progress_continuations, 3);
+        assert_eq!(agent.max_consecutive_failures, 10);
+        assert_eq!(agent.max_runs_per_issue, None);
+        assert_eq!(agent.max_tokens_per_issue, None);
+
+        let custom = resolve_dispatch_policy(
+            "",
+            "  max_no_progress_continuations: 2\n  max_consecutive_failures: 4\n  max_runs_per_issue: 20\n  max_tokens_per_issue: 5000000\n",
+            "  waiting_states: []\n",
+            &[],
+        )
+        .expect("custom limits");
+        let agent = &custom.config.agent;
+        assert!(custom.config.tracker.waiting_states.is_empty());
+        assert_eq!(agent.max_no_progress_continuations, 2);
+        assert_eq!(agent.max_consecutive_failures, 4);
+        assert_eq!(agent.max_runs_per_issue, Some(20));
+        assert_eq!(agent.max_tokens_per_issue, Some(5_000_000));
+
+        for field in [
+            "max_no_progress_continuations",
+            "max_consecutive_failures",
+            "max_runs_per_issue",
+            "max_tokens_per_issue",
+        ] {
+            let agent = format!("  {field}: 0\n");
+            assert!(resolve_dispatch_policy("", &agent, "", &[]).is_err());
+        }
     }
 
     #[test]

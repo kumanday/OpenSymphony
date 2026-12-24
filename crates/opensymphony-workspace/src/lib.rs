@@ -5,6 +5,7 @@ mod manager;
 mod models;
 mod paths;
 mod sensitive_fields;
+mod worker_disposition;
 
 pub(crate) use sensitive_fields::{normalize_secret_field_name, runtime_field_is_sensitive};
 
@@ -33,6 +34,10 @@ pub use models::{
 pub use paths::{
     checkout_workspace_key, parent_workspace_key, resolve_path_within_root, sanitize_workspace_key,
     workspace_path_for_root,
+};
+pub use worker_disposition::{
+    WORKER_DISPOSITION_PATH, WorkerDispositionError, take_worker_disposition,
+    with_waiting_contract, workspace_progress_fingerprint,
 };
 
 #[cfg(unix)]
