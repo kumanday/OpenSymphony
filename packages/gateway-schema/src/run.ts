@@ -117,9 +117,54 @@ export type RunAction =
   | "open_workspace"
   | "debug";
 
+/** Provider speed tier, ordered by cost. */
+export type ServiceTier = "standard" | "fast" | "ultrafast";
+
+/** What a run asked the provider for and what the harness confirmed. */
+export interface ExecutionProfile {
+  requested_model?: string;
+  effective_model?: string;
+  requested_service_tier: ServiceTier;
+  effective_service_tier: ServiceTier;
+  /** Which setting selected the requested tier. */
+  service_tier_source: string;
+  reasoning_effort?: string;
+}
+
+/** Why an active issue is parked without model inference. */
+export interface IssueWait {
+  reason:
+    | "human"
+    | "checks"
+    | "review"
+    | "external_dependency"
+    | "scheduled_time"
+    | "no_progress"
+    | "repeated_failures"
+    | "budget_exhausted";
+  detail: string;
+  /** Unix time in milliseconds. */
+  since: number;
+  tracker_state: string;
+  /** Unix time in milliseconds. */
+  wake_at?: number;
+}
+
+/** Durable totals across every run of an issue. Input includes cache reads. */
+export interface IssueUsage {
+  model_runs: number;
+  input_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+}
+
 /** Run detail exposed by the gateway. */
 export interface RunDetail {
   harness_capability?: HarnessRunCapability;
+  execution_profile?: ExecutionProfile;
+  wait?: IssueWait;
+  issue_usage?: IssueUsage;
   schema_version: SchemaVersion;
   run_id: string;
   issue_id: string;
