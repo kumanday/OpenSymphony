@@ -363,6 +363,8 @@ When changing the pinned OpenHands assumptions, update `docs/sources.md`.
 - `docs/installer-and-distribution.md`: future signed installer, component
   selection, update, and LadybugDB runtime packaging strategy
 - `docs/configuration.md`: target repo bootstrap and runtime config
+- `docs/waiting-and-service-tiers.md`: when model-backed runs start, Codex service
+  tiers, usage accounting and limits
 - `docs/operations.md`: doctor, rehydration, diagnostics, packaging, and local ops
 - `docs/testing-and-operations.md`: test strategy and validation layers
 - `docs/tasks/`: issue-ready implementation work items

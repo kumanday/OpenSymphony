@@ -1,0 +1,189 @@
+# Waiting, service tiers and usage limits
+
+An active Linear state means OpenSymphony tracks an issue. It does not mean a
+model has work to do. This page covers how the orchestrator decides whether to
+start a model-backed run, which Codex service tier the run may use, and how
+usage is counted and limited.
+
+## When a run may start
+
+Every launch goes through one check in the scheduler, including continuations
+and runs restored after a restart. An issue runs unless one of these holds:
+
+- Its state is listed in `tracker.waiting_states`. The default is
+  `Human Review`.
+- The last worker reported that it is waiting.
+- Three runs in a row changed no commit, file or tracker state.
+- Ten runs in a row failed without changing anything.
+- A configured run or token limit is used up.
+
+The issue is then parked. It stays visible with its reason, keeps its place in
+Linear, and holds no worker slot. The wait is saved in the orchestrator state
+file, so a restart does not end it. Issues being repaired by a parent
+integration run are exempt because provider evidence already justified them.
+
+OpenSymphony checks parked issues itself through the Linear and GitHub APIs. It
+looks at each one at most once a minute, two per 15-second pass, so 20 parked
+issues are each checked about every two and a half minutes. If a provider is
+unreachable, the issue stays parked. A queued run also waits until Linear has
+confirmed the issue's current state.
+
+### What ends a wait
+
+| Waiting for | Ends when |
+| --- | --- |
+| Human feedback | A person comments or reviews, a reviewer bot files findings, checks fail, the issue text changes, or the pull request merges or closes |
+| Checks, or no progress | Any of the above, or all checks pass |
+| Review | Any of the above, or a bot comments |
+| External dependency | Same as checks |
+| Scheduled time | The time arrives, a person comments, or the issue text changes |
+| Repeated failures | A person comments or the issue text changes |
+| Used-up limit | The limit is raised |
+
+Moving the issue to another Linear state ends every wait except a used-up
+limit. Moving it into a waiting state parks it there.
+
+Each change starts one run. OpenSymphony ignores duplicate deliveries,
+workpad edits, a bot rewriting its own comment, and check results that have not
+changed. While any check is still running, it reports nothing.
+
+Comments written during a run under the worker's own Linear or GitHub account
+are treated as the worker's. If you share that account, comment after the run
+ends or move the issue to another state.
+
+OpenSymphony does not watch for merge conflicts. Move the issue or comment on it
+when a parked pull request needs a rebase.
+
+### How a worker reports a wait
+
+The orchestrator adds the waiting instructions to every prompt, after the
+workflow text, and they override older instructions to poll. The worker writes
+`.opensymphony/worker-disposition.json` in its workspace and ends the turn:
+
+```json
+{
+  "schema_version": 1,
+  "status": "waiting",
+  "waiting_for": "until",
+  "reason": "Review quota resets at midnight UTC",
+  "wake_at": "2026-01-02T00:00:00Z"
+}
+```
+
+`waiting_for` is `human`, `checks`, `review`, `external` or `until`. The file is
+read once and deleted. An invalid file is logged and ignored, and the
+no-progress limit still applies.
+
+### Settings
+
+```yaml
+tracker:
+  active_states: [Todo, In Progress, Human Review, Merging, Rework]
+  waiting_states: [Human Review]
+agent:
+  max_no_progress_continuations: 3
+  max_consecutive_failures: 10
+```
+
+In a central configuration, `waiting_states` sits beside `active_states` in the
+tracker profile and the limits go under `scheduler`. Set `waiting_states: []`
+only if workers must run in every active state.
+
+Failures before a turn starts, such as a missing Codex binary, retry with
+backoff and do not count toward `max_consecutive_failures`.
+
+## Service tiers
+
+Codex saves a service tier in each thread. A new thread takes it from
+`~/.codex/config.toml`, and a resumed thread keeps the saved one even after that
+file changes. Some models also default to a faster tier when none is requested.
+
+OpenSymphony therefore requests a tier explicitly on every launch,
+`thread/start`, `thread/resume` and `turn/start`. The default is Standard:
+
+```yaml
+routing:
+  harness: codex_app_server
+  service_tier: standard
+```
+
+`service_tier` accepts `standard`, `fast` or `ultrafast`. Naming a faster tier
+here authorizes it for the project. The value must be literal, and an unknown
+value stops startup with a configuration error.
+
+`OPENSYMPHONY_SERVICE_TIER` can change the tier for one process, but only to a
+tier the project allows. List the choices to permit more than the configured
+one:
+
+```yaml
+routing:
+  service_tier: standard
+  allowed_service_tiers: [standard, fast]
+```
+
+`routing.service_tier_env` renames that variable. Choosing a model or a model
+profile never changes the tier.
+
+Codex reports the thread's tier before any turn starts. OpenSymphony refuses the
+run if that tier is dearer than the authorized one, unknown, or missing. A
+missing tier usually means the model does not support it. If Codex reports a
+dearer tier during a turn, OpenSymphony stops the run. It never writes to
+`~/.codex/config.toml`.
+
+Desktop run details, the terminal UI and `GET /api/v1/runs/{run_id}` show the
+model, reasoning effort, requested and effective tier, and the setting that
+chose it. Faster tiers are highlighted. OpenSymphony shows no price multiplier
+because Codex does not report one.
+
+## Usage
+
+Codex reports running totals for each thread. OpenSymphony saves them in the
+workspace's `conversation.json` when a run completes, fails or is interrupted,
+and adds only the increase to the issue's totals. Cached input is part of input,
+and reasoning is part of output.
+
+Codex leaves the tokens it spends compacting a conversation out of its running
+total. In one long recorded thread the total was 0.34% too low for that reason.
+
+## Limits
+
+```yaml
+agent:
+  max_runs_per_issue: 40
+  max_tokens_per_issue: 50000000
+```
+
+Both are optional and unset by default. OpenSymphony checks them before each
+run, so a run already in progress can pass the token limit. Once a limit is
+reached, comments, state changes and restarts do not resume the issue. Raise the
+limit and restart `opensymphony run`. Totals reset when the issue is completed.
+
+These settings bound tokens, not credits. A credit budget would need the
+following pieces, none of which exist yet:
+
+1. A dated price table supplied by the operator, keyed by model and tier.
+   OpenSymphony would ship no prices.
+2. An estimate per run from the saved token split and effective tier, labelled
+   as an estimate everywhere it appears.
+3. Warning and stop thresholds per issue, project and day, checked at the same
+   point as the token limit.
+4. A stop for runs in progress, using the existing interrupt path.
+5. A recorded operator override with an amount and an expiry.
+
+## Upgrading from 4.2.3 or earlier
+
+1. Stop `opensymphony run`.
+2. If a project should use Fast or Ultrafast, add `routing.service_tier`.
+   Without it, every new and resumed Codex run uses Standard.
+3. Check for active states other than `Human Review` where workers only wait,
+   and add them to `tracker.waiting_states`.
+4. Consider setting `agent.max_tokens_per_issue` before the first run.
+5. Start `opensymphony run`. Issues already in `Human Review` are parked, and
+   their existing comments count as seen. Add a comment or move the issue if
+   earlier feedback still needs work.
+
+OpenSymphony does not edit `WORKFLOW.md`. Old text telling workers to poll can
+stay, because the added instructions override it, but removing it saves tokens.
+
+To return to 4.2.3, stop OpenSymphony and remove the settings on this page
+first. That version rejects them.

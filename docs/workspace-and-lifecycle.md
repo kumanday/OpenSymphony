@@ -844,6 +844,8 @@ OpenSymphony implementation:
 
 - worker may already have run multiple in-process turns on the same conversation
 - when the worker finally exits cleanly, the orchestrator schedules the short retry
+- the retry launches only if the issue has work for a model; otherwise the issue is parked until something relevant changes ([rules](waiting-and-service-tiers.md))
+- the worker reports a wait in `.opensymphony/worker-disposition.json`, which the orchestrator reads once and deletes
 - the next worker reattaches to the same workspace and usually the same conversation
 - because the conversation already contains the original assignment, the next worker sends continuation guidance instead of replaying the full prompt
 

@@ -9,6 +9,9 @@ tracker:
     - Human Review
     - Merging
     - Rework
+  # Tracked by the orchestrator without starting a worker.
+  waiting_states:
+    - Human Review
   terminal_states:
     - Done
     - Closed
@@ -162,7 +165,7 @@ workflow.
    - `Todo` -> immediately move to `In Progress`, then ensure bootstrap workpad comment exists (create if missing), then start execution flow.
      - If PR is already attached, start by reviewing the latest Linear issue comments and all open PR comments, then decide required changes vs explicit pushback responses.
    - `In Progress` -> continue execution flow from current scratchpad comment.
-   - `Human Review` -> wait and poll for decision/review updates.
+   - `Human Review` -> you were started because something changed; follow Step 3.
    - `Merging` -> on entry, open and follow `.agents/skills/land/SKILL.md`; do not call `gh pr merge` directly.
    - `Rework` -> run rework flow.
    - `Done` -> do nothing and shut down.
@@ -451,7 +454,7 @@ Use this only when completion is blocked by missing required tools or missing au
     - Do not include PR URL in the workpad comment; keep PR linkage on the issue via attachment/link fields.
     - Add a short `### Confusions` section at the bottom when any part of task execution was unclear/confusing, with concise bullets.
     - Do not post any additional completion summary comment.
-11. Before moving to `Human Review`, poll PR feedback and checks:
+11. Before moving to `Human Review`, check PR feedback and checks. If checks or a review are still running, report the wait and end the turn:
     - Read the PR `Manual QA Plan` comment (when present) and use it to sharpen UI/runtime test coverage for the current change.
     - Run the full PR feedback sweep protocol.
     - Confirm PR checks are passing (green) after the latest changes.
@@ -470,15 +473,15 @@ Use this only when completion is blocked by missing required tools or missing au
 ## Step 3: Human Review and merge handling
 
 1. When the issue is in `Human Review`, do not code or change ticket content.
-2. On every `Human Review` poll cycle, fetch feedback in this order before doing anything else:
+2. OpenSymphony starts you in `Human Review` only when something changed. Fetch feedback once, in this order:
    - latest Linear issue comments
    - top-level PR comments (`gh pr view --comments`)
    - inline PR review comments (`gh api repos/<owner>/<repo>/pulls/<pr>/comments`)
    - PR review summaries/states (`gh pr view --json reviews,reviewDecision`)
    - PR check state (`gh pr view --json statusCheckRollup`)
-3. Poll silently by default while the issue remains in `Human Review`.
+3. If nothing is actionable, report the wait in `.opensymphony/worker-disposition.json` and end the turn. Never poll or sleep.
    - Do not add a new Linear comment.
-   - Do not rewrite the workpad comment just because a poll happened, the retry counter increased, or the PR is still waiting on the same human decision.
+   - Do not rewrite the workpad comment while the PR is still waiting on the same human decision.
    - Only update the single workpad comment when something materially changes: new actionable feedback arrives, approval/review/check/mergeability state changes, the ticket leaves `Human Review`, or you need a one-time escalation after an unusually long stall.
 4. Treat all human feedback channels as authoritative, not just inline review comments:
    - a new Linear issue comment from the operator is actionable feedback
@@ -590,7 +593,7 @@ For major rework:
 - Never ask a review bot (Codex or OpenHands) to implement, fix, or push changes; implement all fixes in this workspace through the normal flow.
 - Do not move to `Human Review` unless the `Completion bar before Human Review` is satisfied.
 - **Never merge or allow merge of a PR with outstanding critical feedback or failing checks.** This includes not moving to `Merging` if feedback sweep shows unresolved comments.
-- In `Human Review`, do not make changes; wait and poll.
+- In `Human Review`, do not make changes; report the wait and end the turn.
 - If state is terminal (`Done`), do nothing and shut down.
 - Keep issue text concise, specific, and reviewer-oriented.
 - If blocked and no workpad exists yet, add one blocker comment describing blocker, impact, and next unblock action.

@@ -150,6 +150,10 @@ Implementation note:
 - the worker may still perform multiple in-process turns before it exits
 - `attempt` is a worker-lifetime concept, not a per-OpenHands-event concept
 
+OpenSymphony addition:
+
+- a continuation launches only when the issue has work for a model; otherwise the issue is parked without inference
+
 ## 2.9 Reconciliation
 
 Preserved exactly:

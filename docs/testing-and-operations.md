@@ -344,6 +344,8 @@ and login -> Enable device code authorization for Codex before retrying.
 - max concurrency
 - failure retry backoff
 - continuation retry at fixed delay
+- parked issues: waiting states, reported waits, external changes, no-progress and usage limits, restart
+- replay of `tests/fixtures/waiting-incident.json` under unbounded and current dispatch rules
 - stall detection
 - lightweight active-state refresh cadence
 - Linear rate-limit cooldown that does not block worker updates
