@@ -48,6 +48,10 @@ need to install the Claude GitHub App.
 6. Open a small test PR. The `claude-review` job should post a
    `## Claude Code review` comment that names the reviewed commit.
 
+If the repository has a review workflow from another provider, `init` offers to
+disable it through `gh` or prints the command. With `--configure-github` it
+disables the workflow without asking.
+
 `init` can do steps 3 and 4 when `gh` has access to the repository. It offers to
 save the token when `CLAUDE_CODE_OAUTH_TOKEN` is set in your shell. For scripts,
 name the variable that holds the token:
@@ -90,8 +94,11 @@ opensymphony update --code-review codex
   comment gives the commit and either `no issues found` or the finding count.
 - The review reads `.agents/skills/custom-codereview-guide.md` from the PR's base
   commit, so a PR cannot change its own review rules.
-- Claude has read tools and an inline comment tool. The job token cannot push
-  code.
+- The workflow collects the diff, commits, PR description and earlier comments
+  into files. Claude can read those files and the checkout, and post inline
+  comments. It has no shell, and the job token cannot push code.
+- The workflow removes the subscription token, the job token and text that looks
+  like a Claude or GitHub token from the summary before posting it.
 
 To choose a model, add a line such as `--model claude-sonnet-5-6` to
 `claude_args` in the workflow. Without it, Claude Code uses its default for your

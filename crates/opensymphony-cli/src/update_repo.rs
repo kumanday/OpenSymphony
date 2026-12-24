@@ -18,8 +18,9 @@ mod memory_directives;
 
 use super::memory_init_summary::memory_init_change_lists;
 use crate::opensymphony_cli::init_repo::{
-    self, CLAUDE_REVIEW_WORKFLOW, CLAUDE_REVIEW_WORKFLOW_PATH, InitCommandError, ReviewProviderArg,
-    TargetBranch, WORKFLOW_AUTOMATED_REVIEW_HEADING,
+    self, CLAUDE_REVIEW_WORKFLOW, CLAUDE_REVIEW_WORKFLOW_PATH, InitCommandError,
+    OPENHANDS_REVIEW_WORKFLOW_PATH, ReviewProviderArg, TargetBranch,
+    WORKFLOW_AUTOMATED_REVIEW_HEADING,
 };
 use crate::opensymphony_memory::{MemoryInitApplyReport, ensure_memory_initialized};
 
@@ -27,7 +28,6 @@ const DEFAULT_CRATE_METADATA_URL: &str = "https://crates.io/api/v1/crates/opensy
 const WORKFLOW_TARGET_BRANCH_HEADING: &str = "## Branch target";
 const WORKFLOW_TARGET_BRANCH_MARKER: &str = "Target branch:";
 const WORKFLOW_REVIEW_PROVIDER_MARKER: &str = "Active review provider:";
-const OPENHANDS_REVIEW_WORKFLOW_PATH: &str = ".github/workflows/ai-pr-review.yml";
 const LEGACY_WORKFLOW_TARGET_REMOTE_REF: &str = "origin/main";
 const LEGACY_BRANCH_CONTROL_PHRASES: &[&str] = &[
     "Keep feature branches current with `origin/main`.",

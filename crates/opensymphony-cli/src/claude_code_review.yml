@@ -12,8 +12,9 @@ on:
 permissions: {}
 
 concurrency:
-  group: claude-code-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: ${{ github.event.action != 'labeled' || github.event.label.name == 'review-this' }}
+  # Other labels get their own group so they cannot replace a waiting review.
+  group: claude-code-review-${{ github.event.pull_request.number }}-${{ (github.event.action != 'labeled' || github.event.label.name == 'review-this') && 'review' || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   review:
@@ -69,6 +70,22 @@ jobs:
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
 
+      # Claude gets files instead of a shell, so text in the PR cannot make it run commands.
+      - name: Collect the review input
+        if: steps.auth.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/claude-review-input"
+          mkdir -p "$input"
+          git diff "$BASE_SHA...$HEAD_SHA" > "$input/changes.diff"
+          git log --stat "$BASE_SHA..$HEAD_SHA" > "$input/commits.txt"
+          gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json title --json body > "$input/pull-request.json"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/comments" \
+            --jq '.[] | {id, in_reply_to_id, user: .user.login, path, line, commit_id, body}' > "$input/comments.jsonl"
+
       - name: Review with Claude Code
         if: steps.auth.outputs.enabled == 'true'
         id: claude
@@ -81,11 +98,12 @@ jobs:
           prompt: |
             Review the complete pull request ${{ github.repository }}#${{ github.event.pull_request.number }} at commit ${{ env.HEAD_SHA }}.
 
-            The checkout is at that commit. Read the full change with
-            `git diff ${{ env.BASE_SHA }}...${{ env.HEAD_SHA }}` and open surrounding code as needed.
-            Read the stated intent with `gh pr view ${{ github.event.pull_request.number }} --json title --json body`.
-            Read earlier inline discussion with
-            `gh api --paginate repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments`.
+            The checkout is at that commit. These files hold the review input:
+            - `${{ runner.temp }}/claude-review-input/changes.diff`: the full change. Read all of it, in parts if it is long.
+            - `${{ runner.temp }}/claude-review-input/commits.txt`: the commits
+            - `${{ runner.temp }}/claude-review-input/pull-request.json`: the title and stated intent
+            - `${{ runner.temp }}/claude-review-input/comments.jsonl`: earlier inline discussion
+            Open surrounding code in the checkout as needed. You have no shell.
             Do not repeat a finding that was fixed or answered with a sound explanation.
 
             Report correctness bugs, regressions, security risks and missing tests that
@@ -109,7 +127,10 @@ jobs:
             ${{ steps.guide.outputs.text }}
             </repository-guidance>
           claude_args: |
-            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view ${{ github.event.pull_request.number }} --json title --json body),Bash(gh api --paginate repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments),mcp__github_inline_comment__create_inline_comment"
+            --permission-mode dontAsk
+            --add-dir "${{ runner.temp }}/claude-review-input"
+            --allowedTools "mcp__github_inline_comment__create_inline_comment"
+            --disallowedTools "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Read(//proc/**),Read(./.git/**)"
             --json-schema '{"type":"object","properties":{"findings":{"type":"integer","minimum":0},"summary":{"type":"string"}},"required":["findings","summary"],"additionalProperties":false}'
 
       # Post from the workflow so the reviewed commit and result are always recorded.
@@ -119,16 +140,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           RESULT: ${{ steps.claude.outputs.structured_output }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           set -euo pipefail
           if ! jq -e '(.findings | type == "number") and (.summary | type == "string")' <<<"$RESULT" >/dev/null; then
             echo "::error::Claude Code did not return a review result."
             exit 1
           fi
+          # GitHub masks secrets in logs only, so remove them before posting.
           jq -r --arg head "$HEAD_SHA" '
+            def redact:
+              reduce ($ENV.CLAUDE_CODE_OAUTH_TOKEN, $ENV.GH_TOKEN) as $secret
+                (.; split($secret) | join("[redacted]")) |
+              gsub("sk-ant-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_.-]{20,}|github_pat_[A-Za-z0-9_]{20,}"; "[redacted]");
             "## Claude Code review\n\n" +
             "Reviewed commit: `\($head)`\n" +
             "Result: " + (if .findings == 0 then "no issues found" else "\(.findings) unresolved finding(s)" end) +
-            "\n\n\(.summary)"
+            "\n\n\(.summary | redact)"
           ' <<<"$RESULT" > "$RUNNER_TEMP/claude-review.md"
           gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/claude-review.md"

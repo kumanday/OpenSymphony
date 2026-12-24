@@ -843,6 +843,12 @@ async fn init_claude_configure_github_sets_label_and_secret_without_leaking_the_
     let repo = TempDir::new().expect("temp repo should exist");
     let gh_log = repo.path().join("gh.log");
     init_git_repo(repo.path(), "https://github.com/example/demo.git");
+    fs::create_dir_all(repo.path().join(".github/workflows")).expect("workflow dir should exist");
+    fs::write(
+        repo.path().join(".github/workflows/ai-pr-review.yml"),
+        "name: openhands\n",
+    )
+    .expect("openhands workflow should write");
 
     let mut child = spawn_init_child_with_env(
         repo.path(),
@@ -876,12 +882,48 @@ async fn init_claude_configure_github_sets_label_and_secret_without_leaking_the_
     assert!(output.status.success(), "claude init failed: {stdout}");
     assert!(gh_log.contains("gh label create review-this -R example/demo"));
     assert!(gh_log.contains("gh secret set CLAUDE_CODE_OAUTH_TOKEN -R example/demo"));
+    assert!(gh_log.contains("gh workflow disable ai-pr-review.yml -R example/demo"));
+    assert!(!gh_log.contains("workflow disable claude-code-review.yml"));
     assert!(!gh_log.contains("gh variable set"));
     assert!(!stdout.contains("fixture-token-value") && !gh_log.contains("fixture-token-value"));
     assert!(
         !stdout.contains("claude setup-token"),
         "completed steps should not be repeated: {stdout}"
     );
+}
+
+#[tokio::test]
+async fn init_prints_disable_command_for_a_replaced_review_workflow() {
+    let server = TemplateServer::start().await;
+    for (provider, stale) in [
+        ("claude", "ai-pr-review.yml"),
+        ("codex", "claude-code-review.yml"),
+    ] {
+        let repo = TempDir::new().expect("temp repo should exist");
+        init_git_repo(repo.path(), "https://github.com/example/demo.git");
+        let workflows = repo.path().join(".github/workflows");
+        fs::create_dir_all(&workflows).expect("workflow dir should exist");
+        fs::write(workflows.join(stale), "name: stale\n").expect("workflow should write");
+
+        let mut child = spawn_init_child(
+            repo.path(),
+            server.base_url(),
+            &["--non-interactive", "--review-provider", provider],
+        );
+        write_stdin(&mut child, "").await;
+        let output = child
+            .wait_with_output()
+            .await
+            .expect("init command should finish");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        assert!(output.status.success(), "{provider} init failed: {stdout}");
+        assert!(
+            stdout.contains(&format!("gh workflow disable {stale} -R example/demo")),
+            "{provider} should name the stale workflow: {stdout}"
+        );
+        assert_eq!(stdout.matches("gh workflow disable").count(), 1);
+    }
 }
 
 #[tokio::test]

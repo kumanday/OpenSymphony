@@ -51,6 +51,7 @@ const CLAUDE_CODE_REVIEW_SETUP_GUIDE_URL: &str =
 const CLAUDE_CODE_ACTION_DOCS_URL: &str = "https://code.claude.com/docs/en/github-actions";
 const CLAUDE_REVIEW_SECRET_NAME: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 pub(crate) const CLAUDE_REVIEW_WORKFLOW_PATH: &str = ".github/workflows/claude-code-review.yml";
+pub(crate) const OPENHANDS_REVIEW_WORKFLOW_PATH: &str = ".github/workflows/ai-pr-review.yml";
 /// Bundled with the CLI so `init` and `update --code-review claude` install the same file.
 pub(crate) const CLAUDE_REVIEW_WORKFLOW: &str = include_str!("claude_code_review.yml");
 const CLAUDE_REVIEW_GUIDANCE: &str = include_str!("claude_review.md");
@@ -922,6 +923,7 @@ where
     if review_provider == ReviewProviderArg::Claude {
         handle_claude_review_setup(ui, env_lookup, &target_repo, &git_remote, &args)?;
     }
+    disable_replaced_review_workflow(ui, &target_repo, &git_remote, review_provider, &args)?;
 
     prompt_for_missing_llm_env(env_lookup, ui, &args)?;
 
@@ -2223,6 +2225,68 @@ where
 
     for line in claude_review_setup_steps(repo_slug.as_deref(), label_ready, secret_ready) {
         ui.line(line)?;
+    }
+    Ok(())
+}
+
+/// Both review workflows react to new PRs and to the `review-this` label, so only the
+/// selected provider's workflow may stay enabled.
+fn disable_replaced_review_workflow<R, W>(
+    ui: &mut PromptUi<R, W>,
+    target_repo: &Path,
+    git_remote: &GitRemoteDetection,
+    review_provider: ReviewProviderArg,
+    args: &InitArgs,
+) -> Result<(), InitCommandError>
+where
+    R: BufRead,
+    W: Write,
+{
+    if review_provider == ReviewProviderArg::None {
+        return Ok(());
+    }
+    let repo_slug = git_remote_url(git_remote).and_then(github_repo_slug_from_remote);
+    for (provider, path) in [
+        (ReviewProviderArg::Openhands, OPENHANDS_REVIEW_WORKFLOW_PATH),
+        (ReviewProviderArg::Claude, CLAUDE_REVIEW_WORKFLOW_PATH),
+    ] {
+        if provider == review_provider || !target_repo.join(path).is_file() {
+            continue;
+        }
+        let file = path.rsplit('/').next().unwrap_or(path);
+        ui.blank_line()?;
+        ui.line(format!(
+            "`{path}` from the `{}` review provider is still in this repository. While it is enabled on GitHub, PRs also get its reviews.",
+            provider.as_str()
+        ))?;
+        if let Some(slug) = repo_slug.as_deref()
+            && matches!(
+                check_gh_repo_automation(target_repo, slug),
+                GhRepoAutomationStatus::Ready
+            )
+            && (args.configure_github
+                || (!args.non_interactive
+                    && prompt_yes_no(
+                        ui,
+                        &format!("Disable `{file}` for `{slug}` now with `gh`? [Y/n]: "),
+                        true,
+                    )?))
+        {
+            match run_gh_command_checked(target_repo, &["workflow", "disable", file, "-R", slug]) {
+                Ok(()) => {
+                    ui.line(format!("- workflow: `{file}` disabled"))?;
+                    continue;
+                }
+                Err(error) => ui.line(format!("Could not disable the workflow: {error}"))?,
+            }
+        }
+        let repo_flag = repo_slug
+            .as_deref()
+            .map(|slug| format!(" -R {slug}"))
+            .unwrap_or_default();
+        ui.line(format!(
+            "Disable it with:\ngh workflow disable {file}{repo_flag}"
+        ))?;
     }
     Ok(())
 }
