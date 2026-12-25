@@ -664,7 +664,8 @@ struct FakeWorkspace {
     generation_cleanup_steps: Vec<String>,
     lease_resources: HashMap<String, LeaseResource>,
     content: Option<String>,
-    fingerprint_pending: bool,
+    /// The issue whose workspace takes long to read.
+    slow_fingerprint: Option<&'static str>,
     dispositions: VecDeque<WorkerDisposition>,
 }
 
@@ -673,10 +674,13 @@ impl WorkspaceBackend for FakeWorkspace {
 
     fn poll_progress_fingerprint(
         &mut self,
-        _workspace: &WorkspaceRecord,
+        workspace: &WorkspaceRecord,
         _token: TimestampMs,
     ) -> Poll<Option<String>> {
-        if self.fingerprint_pending {
+        if self
+            .slow_fingerprint
+            .is_some_and(|identifier| workspace.path.ends_with(identifier))
+        {
             Poll::Pending
         } else {
             Poll::Ready(self.content.clone())
@@ -5053,6 +5057,18 @@ async fn eligible_parent_dispatches_once_from_durable_claim_after_restart() {
     };
     let worker = FakeWorker::default();
     let mut scheduler = Scheduler::new(tracker, workspace, worker, scheduler_config());
+
+    // A parent waits for its baseline too, and starts as soon as it is read.
+    scheduler.workspace_mut().slow_fingerprint = Some("COE-1");
+    for now in [50, 60] {
+        scheduler.tick(ts(now)).await.expect("parent should wait");
+        assert!(scheduler.worker().launches.is_empty());
+    }
+    scheduler.workspace_mut().slow_fingerprint = None;
+    scheduler
+        .drain_worker_updates(ts(70))
+        .await
+        .expect("baseline should settle");
 
     scheduler
         .tick(ts(100))
@@ -12577,7 +12593,8 @@ async fn a_run_settles_when_its_fingerprint_arrives() {
         let mut sim = WaitSim::new("In Progress");
         sim.work = true;
         sim.then_wait = Some(waiting_for(WaitReason::Human));
-        sim.scheduler.workspace_mut().fingerprint_pending = true;
+        sim.poll().await;
+        sim.scheduler.workspace_mut().slow_fingerprint = Some("COE-30");
         sim.run_minutes(5).await;
         assert_eq!(
             sim.launches(),
@@ -12588,10 +12605,56 @@ async fn a_run_settles_when_its_fingerprint_arrives() {
         if restarted {
             sim.restart(true);
         }
-        sim.scheduler.workspace_mut().fingerprint_pending = false;
+        sim.scheduler.workspace_mut().slow_fingerprint = None;
         sim.run_minutes(30).await;
         assert_eq!(sim.launches(), 1, "restarted: {restarted}");
         assert_eq!(sim.wait_reason(), Some(WaitReason::Human));
+    }
+}
+
+/// Otherwise the baseline could include the first run's own edits, and
+/// productive work would count as no progress.
+#[tokio::test]
+async fn the_first_run_starts_after_its_baseline_was_read() {
+    for content in [Some("0"), None] {
+        let mut sim = WaitSim::with_policy(
+            "In Progress",
+            DispatchPolicy {
+                max_no_progress_continuations: 1,
+                ..DispatchPolicy::default()
+            },
+        );
+        let other = tracker_issue("lin-31", "COE-31", "In Progress", 1);
+        sim.scheduler.tracker_mut().active.push(other);
+        sim.scheduler.workspace_mut().slow_fingerprint = Some("COE-30");
+        sim.now += POLL_MS;
+        sim.scheduler.tick(ts(sim.now)).await.expect("tick");
+        let launched = |sim: &WaitSim| {
+            let launches = sim.scheduler.worker().launches.iter();
+            launches
+                .map(|launch| launch.issue.identifier.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(launched(&sim), ["COE-31"], "only the slow issue waits");
+        for _ in 0..3 {
+            sim.now += POLL_MS;
+            sim.scheduler.tick(ts(sim.now)).await.expect("tick");
+        }
+        assert_eq!(launched(&sim), ["COE-31"]);
+
+        // The first run also starts if the workspace cannot be compared.
+        let workspace = sim.scheduler.workspace_mut();
+        workspace.slow_fingerprint = None;
+        workspace.content = content.map(str::to_owned);
+        sim.now += POLL_MS;
+        sim.scheduler.tick(ts(sim.now)).await.expect("tick");
+        assert_eq!(launched(&sim), ["COE-31", "COE-30"]);
+
+        sim.scheduler.tracker_mut().active.pop();
+        sim.finished = 1;
+        sim.work = true;
+        sim.poll().await;
+        assert_eq!(sim.wait_reason(), None, "the first run made progress");
     }
 }
 

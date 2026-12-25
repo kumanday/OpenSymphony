@@ -6577,7 +6577,43 @@ where
             .executions
             .get(issue_id)
             .and_then(|execution| execution.workspace().cloned());
+        let was_reading_baseline = self.is_reading_baseline(issue_id);
         self.settle_finished_run_in(issue_id, workspace.as_ref());
+        if was_reading_baseline
+            && !self.is_reading_baseline(issue_id)
+            && self.hierarchy_state.hierarchy.contains_key(issue_id)
+        {
+            // Only a full refresh can admit the parent that was held back.
+            self.parent_eligibility_checked_at.remove(issue_id);
+            self.last_full_detail_refresh_at = None;
+        }
+    }
+
+    fn is_reading_baseline(&self, issue_id: &IssueId) -> bool {
+        self.hierarchy_state
+            .dispatch
+            .get(issue_id)
+            .is_some_and(IssueDispatchLedger::is_reading_baseline)
+    }
+
+    /// Start reading the workspace that an issue's first run is compared with.
+    /// Returns whether the launch must wait for the result.
+    fn awaits_progress_baseline(
+        &mut self,
+        issue_id: &IssueId,
+        state: &str,
+        workspace: &WorkspaceRecord,
+        observed_at: TimestampMs,
+    ) -> bool {
+        let Some(ledger) = self.hierarchy_state.dispatch.get_mut(issue_id) else {
+            return false;
+        };
+        if !ledger.needs_progress_baseline() {
+            return false;
+        }
+        ledger.expect_progress_baseline(state.to_owned(), observed_at);
+        self.settle_finished_run_in(issue_id, Some(workspace));
+        self.is_reading_baseline(issue_id)
     }
 
     fn settle_finished_run_in(&mut self, issue_id: &IssueId, workspace: Option<&WorkspaceRecord>) {
@@ -7223,6 +7259,22 @@ where
                 }
             };
 
+            if self.awaits_progress_baseline(&issue_id, &state_key, &workspace, observed_at) {
+                // Later passes find the result through the tracked workspace.
+                let mut execution = self
+                    .remove_execution(&issue_id)
+                    .unwrap_or_else(|| IssueExecution::new(normalized.clone(), observed_at));
+                let attached = execution
+                    .refresh_issue(normalized)
+                    .and_then(|()| execution.attach_workspace(workspace));
+                self.insert_execution(issue_id.clone(), execution);
+                let cleared = self.clear_parent_dispatch_intent(&issue_id).await;
+                if let Err(error) = attached.map_err(SchedulerError::from).and(cleared) {
+                    first_error.get_or_insert(error);
+                }
+                continue;
+            }
+
             if !normalized.sub_issues.is_empty() && !parent_repair_retry {
                 let targets = match self
                     .workspace
@@ -7503,12 +7555,6 @@ where
                 continue;
             }
 
-            if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue_id)
-                && ledger.needs_progress_baseline()
-            {
-                ledger.expect_progress_baseline(state_key.clone(), observed_at);
-                self.settle_finished_run_in(&issue_id, execution.workspace());
-            }
             if !start_request.route.dry_run {
                 // A report left by an interrupted run says nothing about this one.
                 self.workspace
@@ -7743,26 +7789,35 @@ where
         issue_id: &IssueId,
         error: SchedulerError,
     ) -> SchedulerError {
-        let should_clear = self
+        self.clear_parent_dispatch_intent(issue_id)
+            .await
+            .err()
+            .unwrap_or(error)
+    }
+
+    /// Let a later pass dispatch a parent whose launch was not carried out.
+    async fn clear_parent_dispatch_intent(
+        &mut self,
+        issue_id: &IssueId,
+    ) -> Result<(), SchedulerError> {
+        let Some(snapshot) = self
             .hierarchy_state
             .hierarchy
-            .get(issue_id)
-            .is_some_and(HierarchySnapshot::dispatch_intended);
-        if !should_clear {
-            return error;
-        }
-        if let Some(snapshot) = self.hierarchy_state.hierarchy.get_mut(issue_id) {
-            snapshot.clear_dispatch_intent();
-        }
-        if let Err(persist_error) = self.persist_orchestrator_state().await {
+            .get_mut(issue_id)
+            .filter(|snapshot| snapshot.dispatch_intended())
+        else {
+            return Ok(());
+        };
+        snapshot.clear_dispatch_intent();
+        let persisted = self.persist_orchestrator_state().await;
+        if let Err(error) = persisted.as_ref() {
             warn!(
                 issue = %issue_id,
-                error = %persist_error,
-                "failed to clear parent dispatch intent after launch preparation failure"
+                error = %error,
+                "failed to clear parent dispatch intent after an abandoned launch"
             );
-            return persist_error;
         }
-        error
+        persisted
     }
 
     async fn apply_worker_updates(

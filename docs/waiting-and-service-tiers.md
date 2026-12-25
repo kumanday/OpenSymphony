@@ -32,7 +32,9 @@ again. Run and token totals carry over.
 
 After a run ends, OpenSymphony compares the workspace in the background,
 including uncommitted work in initialized Git submodules. The
-issue's next run waits for the result. Other issues are not held up.
+issue's next run waits for the result. An issue's first run waits the same way
+until its starting workspace has been read, usually one polling interval. Other
+issues are not held up.
 
 OpenSymphony checks parked issues itself through the Linear and GitHub APIs. It
 looks at each one at most once a minute, two per 15-second pass, so 20 parked

@@ -99,6 +99,9 @@ pub struct IssueDispatchLedger {
     /// an unfinished one is not restored.
     #[serde(skip)]
     unsettled_baseline: Option<(TimestampMs, String)>,
+    /// The baseline was read, even if the workspace could not be compared.
+    #[serde(skip)]
+    baseline_settled: bool,
     /// Set and saved before a worker is started, and cleared once the result
     /// is known. Still set after a restart, it means that OpenSymphony stopped
     /// in between and a turn may have run.
@@ -198,6 +201,8 @@ impl IssueDispatchLedger {
         self.release();
         self.admitted = false;
         self.unsettled_run = None;
+        self.unsettled_baseline = None;
+        self.baseline_settled = false;
     }
 
     /// Called when a run is launched: everything visible now is its input.
@@ -247,11 +252,14 @@ impl IssueDispatchLedger {
     }
 
     pub fn needs_progress_baseline(&self) -> bool {
-        self.progress_fingerprint.is_none() && self.usage.model_runs == 0
+        self.progress_fingerprint.is_none() && self.usage.model_runs == 0 && !self.baseline_settled
     }
 
-    pub fn expect_progress_baseline(&mut self, state: String, launched_at: TimestampMs) {
-        self.unsettled_baseline = Some((launched_at, state));
+    /// Read the workspace before the first run. That run does not start until
+    /// the fingerprint arrives through [`Self::settle`], or it would include
+    /// the run's own changes.
+    pub fn expect_progress_baseline(&mut self, state: String, requested_at: TimestampMs) {
+        self.unsettled_baseline = Some((requested_at, state));
     }
 
     /// Record a finished run. No further run starts until its fingerprint
@@ -281,15 +289,20 @@ impl IssueDispatchLedger {
         });
     }
 
+    /// Whether the next run must wait for a fingerprint.
     pub fn is_settling(&self) -> bool {
-        self.unsettled_run.is_some()
+        self.awaited_fingerprint().is_some()
+    }
+
+    pub fn is_reading_baseline(&self) -> bool {
+        self.unsettled_baseline.is_some()
     }
 
     /// Identifies the fingerprint needed next, if any.
     pub fn awaited_fingerprint(&self) -> Option<TimestampMs> {
         self.unsettled_baseline
             .as_ref()
-            .map(|(launched_at, _)| *launched_at)
+            .map(|(requested_at, _)| *requested_at)
             .or_else(|| self.unsettled_run.as_ref().map(|run| run.finished_at))
     }
 
@@ -298,6 +311,7 @@ impl IssueDispatchLedger {
         let fingerprint = |state: &str| content.map(|content| format!("{state}|{content}"));
         if let Some((_, state)) = self.unsettled_baseline.take() {
             self.progress_fingerprint = fingerprint(&state);
+            self.baseline_settled = true;
         } else if let Some(run) = self.unsettled_run.take() {
             self.run_finished(
                 run.outcome,
