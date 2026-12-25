@@ -1,15 +1,16 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
+    task::Poll,
     time::Duration,
 };
 
 use crate::opensymphony_domain::{
     CanonicalRepositoryId, DurationMs, ExternalEvent, ExternalEventKind, HarnessInterruptCommand,
-    HarnessInterruptReason, HarnessInterruptStatus, IssueWait, ParentVerificationEvidence,
-    RepositoryBinding, RepositoryBindingOutcome, RepositoryIdentity, RepositoryInventoryEntry,
-    RepositoryRouting, RepositoryRoutingMode, SafeRemoteFingerprint, TrackerErrorCategory,
-    TrackerIssueRef, WaitReason, WorkerDisposition,
+    HarnessInterruptReason, HarnessInterruptStatus, IssueObservation, IssueWait,
+    ParentVerificationEvidence, RepositoryBinding, RepositoryBindingOutcome, RepositoryIdentity,
+    RepositoryInventoryEntry, RepositoryRouting, RepositoryRoutingMode, SafeRemoteFingerprint,
+    TrackerErrorCategory, TrackerIssueRef, WaitReason, Watch, WorkerDisposition,
 };
 use crate::opensymphony_gateway_schema::approval::{
     OperatorAnswer, OperatorInteraction, OperatorInteractionKind,
@@ -451,6 +452,7 @@ struct FakeTracker {
     external_events: Vec<ExternalEvent>,
     observe_errors: VecDeque<FakeError>,
     observe_hangs: bool,
+    watch: Watch,
     observations: usize,
 }
 
@@ -460,14 +462,18 @@ impl TrackerBackend for FakeTracker {
     async fn observe_issue(
         &mut self,
         _issue: &NormalizedIssue,
-    ) -> Result<Vec<ExternalEvent>, Self::Error> {
+    ) -> Result<IssueObservation, Self::Error> {
         self.observations += 1;
         if self.observe_hangs {
             std::future::pending::<()>().await;
         }
         match self.observe_errors.pop_front() {
             Some(error) => Err(error),
-            None => Ok(self.external_events.clone()),
+            None => Ok(IssueObservation {
+                events: self.external_events.clone(),
+                checks: self.watch.clone(),
+                reviews: self.watch.clone(),
+            }),
         }
     }
 
@@ -655,14 +661,23 @@ struct FakeWorkspace {
     generation_cleanup_steps: Vec<String>,
     lease_resources: HashMap<String, LeaseResource>,
     content: Option<String>,
+    fingerprint_pending: bool,
     dispositions: VecDeque<WorkerDisposition>,
 }
 
 impl WorkspaceBackend for FakeWorkspace {
     type Error = FakeError;
 
-    async fn progress_fingerprint(&mut self, _workspace: &WorkspaceRecord) -> Option<String> {
-        self.content.clone()
+    fn poll_progress_fingerprint(
+        &mut self,
+        _workspace: &WorkspaceRecord,
+        _token: TimestampMs,
+    ) -> Poll<Option<String>> {
+        if self.fingerprint_pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(self.content.clone())
+        }
     }
 
     async fn take_worker_disposition(
@@ -2752,6 +2767,90 @@ async fn an_unfinished_repair_run_leaves_no_wait_behind() {
             .expect("durable state");
     assert!(state.dispatch.contains_key(&parent_id));
     assert_eq!(state.dispatch[&parent_id].wait, None);
+}
+
+/// Finish every repair run without completing it, for a simulated day.
+async fn runs_of_an_unfinishable_repair(
+    suffix: &str,
+    dispatch: DispatchPolicy,
+    content: Option<&str>,
+) -> (usize, WaitReason) {
+    let mut config = scheduler_config();
+    config.dispatch = dispatch;
+    config.stall_timeout_ms = None;
+    let (mut scheduler, parent_id) = launched_parent_scheduler_with_config(suffix, config).await;
+    let repository_id = scheduler.workspace().parent_targets[0]
+        .repository_id
+        .clone();
+    scheduler.workspace_mut().repair_instruction_hash = Some(format!("instruction-{suffix}"));
+    scheduler.workspace_mut().content = content.map(str::to_owned);
+    enqueue_failed_parent_repair_request(&mut scheduler, repository_id, 150);
+    scheduler.tick(ts(150)).await.expect("repair request");
+    let mut now = 150;
+    let mut finished = 1;
+    for _ in 0..24 * 60 {
+        now += 60_000;
+        let runs = scheduler.worker().launches[finished..]
+            .iter()
+            .map(|launch| launch.run.clone())
+            .collect::<Vec<_>>();
+        finished += runs.len();
+        for run in runs {
+            // Repeated by every run: a credential is missing.
+            let workspace = scheduler.workspace_mut();
+            workspace.dispositions.clear();
+            workspace
+                .dispositions
+                .push_back(waiting_for(WaitReason::ExternalDependency));
+            let outcome = WorkerOutcomeRecord::from_run(
+                &run,
+                WorkerOutcomeKind::Succeeded,
+                ts(now),
+                None,
+                None,
+            );
+            scheduler
+                .worker_mut()
+                .updates
+                .push_back(WorkerUpdate::Finished {
+                    worker_id: run.worker_id.clone(),
+                    outcome: outcome.with_harness_stopped(),
+                });
+        }
+        scheduler.tick(ts(now)).await.expect("tick");
+    }
+    assert!(scheduler.worker().launches[1].parent_repair.is_some());
+    let snapshot = scheduler.snapshot(ts(now));
+    let parent = snapshot
+        .issues
+        .iter()
+        .find(|issue| issue.issue.id == parent_id)
+        .expect("parent");
+    let wait = parent.wait.as_ref().expect("the repair is parked");
+    (scheduler.worker().launches.len() - 1, wait.reason)
+}
+
+#[tokio::test]
+async fn an_unfinishable_repair_stops_at_the_limits() {
+    let policy = DispatchPolicy::default;
+    // The first run is compared with an unreadable workspace.
+    assert_eq!(
+        runs_of_an_unfinishable_repair("REPAIR-IDLE", policy(), Some("same")).await,
+        (4, WaitReason::NoProgress)
+    );
+    assert_eq!(
+        runs_of_an_unfinishable_repair("REPAIR-UNREADABLE", policy(), None).await,
+        (10, WaitReason::NoProgress)
+    );
+    let budget = DispatchPolicy {
+        max_runs_per_issue: Some(3),
+        ..policy()
+    };
+    // The verification run that asked for the repair counts too.
+    assert_eq!(
+        runs_of_an_unfinishable_repair("REPAIR-BUDGET", budget, None).await,
+        (2, WaitReason::BudgetExhausted)
+    );
 }
 
 #[tokio::test]
@@ -12359,6 +12458,136 @@ async fn scheduled_waits_start_at_their_time_and_survive_restart() {
     sim.then_wait = Some(waiting_for(WaitReason::Human));
     sim.run_minutes(10).await;
     assert_eq!(sim.launches(), 2);
+}
+
+/// Every run reports the same kind of wait again and changes nothing.
+async fn poll_with_repeated_waits(
+    sim: &mut WaitSim,
+    minutes: u64,
+    report: impl Fn(u64) -> WorkerDisposition,
+) {
+    for _ in 0..minutes {
+        sim.now += MINUTE_MS;
+        let runs = sim.scheduler.worker().launches.len();
+        if runs > sim.finished {
+            sim.finish_runs();
+            let workspace = sim.scheduler.workspace_mut();
+            workspace.dispositions.clear();
+            workspace.dispositions.push_back(report(sim.now));
+        }
+        sim.scheduler.tick(ts(sim.now)).await.expect("tick");
+    }
+}
+
+#[tokio::test]
+async fn short_wake_times_cannot_be_used_to_poll() {
+    let mut sim = WaitSim::new("In Progress");
+    poll_with_repeated_waits(&mut sim, 12 * 60, |now| WorkerDisposition {
+        wake_at: Some(ts(now + MINUTE_MS)),
+        ..waiting_for(WaitReason::ScheduledTime)
+    })
+    .await;
+    assert_eq!(sim.launches(), 3);
+    let wait = sim.wait().expect("parked");
+    assert_eq!(wait.reason, WaitReason::NoProgress);
+    assert!(wait.detail.contains("external change required"));
+
+    // A person's answer starts the count again.
+    sim.event("comment:1", ExternalEventKind::HumanFeedback);
+    poll_with_repeated_waits(&mut sim, 60, |_| waiting_for(WaitReason::Human)).await;
+    assert_eq!(sim.launches(), 4);
+    assert_eq!(sim.wait_reason(), Some(WaitReason::Human));
+}
+
+#[tokio::test]
+async fn a_bot_that_answers_every_request_cannot_keep_an_issue_running() {
+    let mut sim = WaitSim::new("In Progress");
+    for minute in 0..12 * 60 {
+        sim.event(&format!("bot:{minute}"), ExternalEventKind::BotComment);
+        poll_with_repeated_waits(&mut sim, 1, |_| waiting_for(WaitReason::Review)).await;
+    }
+    assert_eq!(sim.launches(), 3);
+    assert_eq!(sim.wait_reason(), Some(WaitReason::NoProgress));
+}
+
+#[tokio::test]
+async fn a_wait_nobody_can_watch_is_rechecked_a_few_times() {
+    let unwatchable = || Watch::Unwatchable("no pull request is linked".to_owned());
+    let mut sim = WaitSim::new("In Progress");
+    sim.scheduler.tracker_mut().watch = unwatchable();
+    poll_with_repeated_waits(&mut sim, 25, |_| waiting_for(WaitReason::Checks)).await;
+    assert_eq!(sim.launches(), 1);
+    let wait = sim.wait().expect("parked");
+    assert_eq!(wait.reason, WaitReason::Checks);
+    assert!(wait.wake_at.is_some());
+    assert!(wait.detail.contains("no pull request is linked"));
+
+    // Linking the pull request makes the timer unnecessary.
+    sim.scheduler.tracker_mut().watch = Watch::Watched;
+    sim.run_minutes(3).await;
+    let watched = sim.wait().expect("parked");
+    assert_eq!(watched.wake_at, None);
+    assert_eq!(watched.detail, "external change required");
+    sim.run_minutes(12 * 60).await;
+    assert_eq!(sim.launches(), 1);
+
+    // An unreachable provider changes nothing.
+    sim.scheduler.tracker_mut().watch = Watch::Unknown;
+    sim.run_minutes(60).await;
+    assert_eq!(sim.wait(), Some(watched));
+
+    sim.scheduler.tracker_mut().watch = unwatchable();
+    poll_with_repeated_waits(&mut sim, 24 * 60, |_| waiting_for(WaitReason::Checks)).await;
+    assert_eq!(sim.launches(), 3);
+    assert_eq!(sim.wait_reason(), Some(WaitReason::NoProgress));
+}
+
+#[tokio::test]
+async fn leaving_the_active_states_and_returning_resumes_a_parked_issue() {
+    for restarted in [false, true] {
+        let mut sim = parked_after_one_run(WaitReason::ExternalDependency).await;
+        let snapshot = tracker_state_snapshot("lin-30", "COE-30", "Backlog", "backlog", sim.now);
+        let tracker = sim.scheduler.tracker_mut();
+        tracker.active.clear();
+        tracker.states.insert("lin-30".to_owned(), snapshot);
+        if restarted {
+            sim.restart(false);
+        }
+        sim.run_minutes(10).await;
+        assert_eq!(sim.launches(), 1);
+        sim.set_state("In Progress");
+        sim.work = true;
+        sim.then_wait = Some(waiting_for(WaitReason::Human));
+        sim.run_minutes(30).await;
+        assert_eq!(sim.launches(), 2, "restarted: {restarted}");
+        let usage = sim.scheduler.snapshot(ts(sim.now)).issues[0].usage.clone();
+        assert_eq!(usage.expect("usage").model_runs, 2, "totals are kept");
+    }
+}
+
+/// A slow fingerprint delays its own issue only, also across a restart.
+#[tokio::test]
+async fn a_run_settles_when_its_fingerprint_arrives() {
+    for restarted in [false, true] {
+        let mut sim = WaitSim::new("In Progress");
+        sim.work = true;
+        sim.then_wait = Some(waiting_for(WaitReason::Human));
+        sim.scheduler.workspace_mut().fingerprint_pending = true;
+        sim.run_minutes(5).await;
+        assert_eq!(
+            sim.launches(),
+            1,
+            "no run starts before the last one settles"
+        );
+        assert_eq!(sim.wait_reason(), None);
+        if restarted {
+            sim.restart(true);
+        }
+        sim.scheduler.workspace_mut().fingerprint_pending = false;
+        sim.run_minutes(30).await;
+        assert_eq!(sim.launches(), 1, "restarted: {restarted}");
+        assert_eq!(sim.wait_reason(), Some(WaitReason::Human));
+    }
 }
 
 #[tokio::test]

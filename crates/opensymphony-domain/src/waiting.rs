@@ -64,7 +64,7 @@ impl IssueWait {
 
 /// What a worker reported about why it stopped. Workers write this instead of
 /// polling; the orchestrator owns the wait.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerDisposition {
     pub waiting_for: WaitReason,
     pub detail: String,
@@ -110,4 +110,43 @@ pub struct ExternalEvent {
     pub at: Option<TimestampMs>,
     /// Written with the identity the worker itself uses.
     pub worker_identity: bool,
+}
+
+/// Whether OpenSymphony can see the facts that would end a wait.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Watch {
+    /// The provider could not be asked this time.
+    #[default]
+    Unknown,
+    Watched,
+    /// Asking again will not help until something is reconfigured or linked.
+    Unwatchable(String),
+}
+
+impl Watch {
+    /// Both facts are needed.
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unwatchable(why), _) | (_, Self::Unwatchable(why)) => Self::Unwatchable(why),
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Watched, Self::Watched) => Self::Watched,
+        }
+    }
+
+    /// Either fact is enough.
+    pub fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Watched, _) | (_, Self::Watched) => Self::Watched,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Unwatchable(why), Self::Unwatchable(_)) => Self::Unwatchable(why),
+        }
+    }
+}
+
+/// One look at everything that may end an issue's wait.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IssueObservation {
+    pub events: Vec<ExternalEvent>,
+    pub checks: Watch,
+    pub reviews: Watch,
 }

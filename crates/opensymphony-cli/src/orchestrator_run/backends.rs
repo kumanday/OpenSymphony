@@ -2,7 +2,7 @@
 
 mod acp;
 
-use futures_util::{StreamExt, stream};
+use futures_util::{FutureExt, StreamExt, stream};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,6 +10,7 @@ use std::{
     env, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -25,12 +26,12 @@ use crate::opensymphony_codex::{
     verify_codex_service_tier,
 };
 use crate::opensymphony_domain::{
-    CanonicalRepositoryId, ConversationId, ConversationMetadata, ExecutionProfile, ExternalEvent,
-    ExternalEventKind, HarnessInterruptReason, IssueId, IssueIdentifier, IssueState,
-    IssueStateCategory, NormalizedIssue, ParentVerificationEvidence, RepositoryBindingOutcome,
-    RepositoryRouting, RetryEntry, RetryReason, RuntimeStreamState, ServiceTier, TimestampMs,
-    TrackerErrorCategory, TrackerIssue, TrackerIssueSummary, WorkerDisposition, WorkerOutcomeKind,
-    WorkerOutcomeRecord, WorkspaceKey,
+    CanonicalRepositoryId, ConversationId, ConversationMetadata, DurationMs, ExecutionProfile,
+    ExternalEvent, ExternalEventKind, HarnessInterruptReason, IssueId, IssueIdentifier,
+    IssueObservation, IssueState, IssueStateCategory, NormalizedIssue, ParentVerificationEvidence,
+    RepositoryBindingOutcome, RepositoryRouting, RetryEntry, RetryReason, RuntimeStreamState,
+    ServiceTier, TimestampMs, TrackerErrorCategory, TrackerIssue, TrackerIssueSummary, Watch,
+    WorkerDisposition, WorkerOutcomeKind, WorkerOutcomeRecord, WorkspaceKey,
 };
 use crate::opensymphony_linear::{
     IssueActivity, LinearClient, LinearConfig, LinearError, WorkpadComment,
@@ -511,7 +512,10 @@ pub(super) struct RuntimeWorkspaceBackend {
     acp_host: Option<crate::opensymphony_acp::SessionHost>,
     retain_failed: bool,
     retry_state_root: PathBuf,
+    progress_fingerprints: HashMap<(PathBuf, TimestampMs), PendingFingerprint>,
 }
+
+type PendingFingerprint = (JoinHandle<Option<String>>, tokio::time::Instant);
 
 pub(super) struct RuntimeWorkerBackend {
     client: Option<OpenHandsClient>,
@@ -1336,74 +1340,73 @@ impl TrackerBackend for RuntimeTrackerBackend {
     async fn observe_issue(
         &mut self,
         issue: &NormalizedIssue,
-    ) -> Result<Vec<ExternalEvent>, Self::Error> {
+    ) -> Result<IssueObservation, Self::Error> {
         let activity = self.client.fetch_issue_activity(issue.id.as_str()).await?;
-        let mut events = linear_activity_events(&activity);
-        let Some(repository) = self
-            .checkout_policy(
-                &issue.labels,
-                issue.project_id.as_deref(),
-                issue.project_slug.as_deref(),
-                !issue.sub_issues.is_empty(),
-            )
-            .filter(|repository| repository.provider.eq_ignore_ascii_case("github"))
-        else {
-            return Ok(events);
+        let events = linear_activity_events(&activity);
+        let (repository, api, pull_requests) = match self.observable_pull_requests(issue, &activity)
+        {
+            Ok(observable) => observable,
+            Err(why) => {
+                return Ok(IssueObservation {
+                    events,
+                    checks: Watch::Unwatchable(why.to_owned()),
+                    reviews: Watch::Unwatchable(why.to_owned()),
+                });
+            }
         };
-        let pull_requests = activity
-            .pr_urls
-            .iter()
-            .chain(&issue.pr_urls)
-            .chain(&issue.pr_url)
-            .filter_map(|url| github_pull_number(url, repository))
-            .collect::<BTreeSet<_>>();
+        let mut observation = IssueObservation {
+            events,
+            ..IssueObservation::default()
+        };
         let credential = repository.review_credential_env.clone();
         if self
             .github_blocked_until
             .get(&credential)
             .is_some_and(|until| *until > tokio::time::Instant::now())
         {
-            return Ok(events);
+            return Ok(observation);
         }
         let mut backoff = None;
-        let observation = timeout(GITHUB_OBSERVATION_TIMEOUT, async {
+        let mut watches = Vec::new();
+        let finished = timeout(GITHUB_OBSERVATION_TIMEOUT, async {
             // The newest pull requests are the ones still in play.
             for number in pull_requests
                 .into_iter()
                 .rev()
                 .take(MAX_OBSERVED_PULL_REQUESTS)
             {
-                match self.github_pull_request_events(number, repository).await {
-                    Ok(observed) => events.extend(observed),
-                    // Tracker feedback still counts while GitHub is unreachable.
-                    Err(error) => {
-                        tracing::warn!(
-                            issue = %issue.identifier,
-                            pull_request = number,
-                            %error,
-                            "failed to observe the pull request of a parked issue"
-                        );
-                        if error.is_rate_limited() {
-                            backoff = Some(github_observation_backoff(error.retry_after()));
-                            break;
-                        }
-                    }
+                let observed = self
+                    .github_pull_request_events(&api, number, repository)
+                    .await;
+                observation.events.extend(observed.events);
+                watches.push((observed.checks, observed.reviews));
+                if observed.backoff.is_some() {
+                    backoff = observed.backoff;
+                    break;
                 }
             }
         })
         .await;
-        if observation.is_err() {
+        if finished.is_err() {
             tracing::warn!(
                 issue = %issue.identifier,
                 "timed out observing the pull requests of a parked issue"
             );
             backoff = Some(GITHUB_OBSERVATION_BACKOFF);
+            watches.push((Watch::Unknown, Watch::Unknown));
+        }
+        if let Some((checks, reviews)) = watches
+            .into_iter()
+            .reduce(|left, right| (left.0.or(right.0), left.1.or(right.1)))
+        {
+            observation.checks = checks;
+            observation.reviews = reviews;
         }
         if let Some(backoff) = backoff {
             self.github_blocked_until
                 .insert(credential, tokio::time::Instant::now() + backoff);
         }
-        Ok(events)
+        Ok(observation)
     }
 
     async fn parent_eligibility(
@@ -2042,37 +2045,89 @@ impl RuntimeTrackerBackend {
         )
     }
 
+    /// The pull requests that report on an issue, or why there are none.
+    fn observable_pull_requests(
+        &self,
+        issue: &NormalizedIssue,
+        activity: &IssueActivity,
+    ) -> Result<ObservablePullRequests<'_>, &'static str> {
+        if !issue.sub_issues.is_empty() {
+            return Err("pull requests of parent issues are not watched");
+        }
+        let repository = self
+            .checkout_policy(
+                &issue.labels,
+                issue.project_id.as_deref(),
+                issue.project_slug.as_deref(),
+                false,
+            )
+            .ok_or("no repository checkout is configured for this issue")?;
+        if !repository.provider.eq_ignore_ascii_case("github") {
+            return Err("the repository is not on GitHub");
+        }
+        let api = github_repository_api(repository)
+            .map_err(|_| "the configured remote is not a GitHub repository address")?;
+        let pull_requests = activity
+            .pr_urls
+            .iter()
+            .chain(&issue.pr_urls)
+            .chain(&issue.pr_url)
+            .filter_map(|url| github_pull_number(url, repository))
+            .collect::<BTreeSet<_>>();
+        if pull_requests.is_empty() {
+            return Err("no pull request of this repository is linked in Linear");
+        }
+        Ok((repository, api, pull_requests))
+    }
+
     /// Reviews, comments, checks and the merge state of one pull request.
+    /// Whatever GitHub does return counts, even when other parts are refused.
     async fn github_pull_request_events(
         &self,
+        (api_root, owner, name): &(String, String, String),
         number: u64,
         repository: &CheckoutRepository,
-    ) -> Result<Vec<ExternalEvent>, LinearError> {
-        let (api_root, owner, name) = github_repository_api(repository)?;
-        let pull = self
+    ) -> PullRequestObservation {
+        let mut observed = PullRequestObservation::default();
+        let pull = match self
             .github_get_json::<GitHubPullRequest>(
                 &format!("{api_root}/repos/{owner}/{name}/pulls/{number}"),
                 repository,
             )
-            .await?;
-        let mut events = Vec::new();
-        if let Some(at) = pull.merged_at.as_deref() {
-            events.push(ExternalEvent {
-                id: format!("github:{number}:merged"),
-                kind: ExternalEventKind::PullRequestMerged,
+            .await
+        {
+            Ok(pull) => pull,
+            Err(error) => {
+                let watch = observed.failed(number, "pull request", &error);
+                observed.checks = watch.clone();
+                observed.reviews = watch;
+                return observed;
+            }
+        };
+        let ended = match (pull.merged_at.as_deref(), pull.closed_at.as_deref()) {
+            (Some(at), _) => Some((
+                ExternalEventKind::PullRequestMerged,
+                "merged".to_owned(),
+                at,
+            )),
+            (None, Some(at)) => Some((
+                ExternalEventKind::PullRequestClosed,
+                format!("closed:{at}"),
+                at,
+            )),
+            (None, None) => None,
+        };
+        if let Some((kind, result, at)) = ended {
+            observed.events.push(ExternalEvent {
+                id: format!("github:{number}:{result}"),
+                kind,
                 at: github_event_time(at),
                 worker_identity: false,
             });
-            return Ok(events);
-        }
-        if let Some(at) = pull.closed_at.as_deref() {
-            events.push(ExternalEvent {
-                id: format!("github:{number}:closed:{at}"),
-                kind: ExternalEventKind::PullRequestClosed,
-                at: github_event_time(at),
-                worker_identity: false,
-            });
-            return Ok(events);
+            let watch = Watch::Unwatchable("no open pull request is linked in Linear".to_owned());
+            observed.checks = watch.clone();
+            observed.reviews = watch;
+            return observed;
         }
         let number_text = number.to_string();
         let head = pull.head.sha.as_deref().unwrap_or_default();
@@ -2080,29 +2135,58 @@ impl RuntimeTrackerBackend {
         let reaction_endpoint =
             format!("{api_root}/repos/{owner}/{name}/issues/{number}/reactions");
         let (own_login, reviews, comments, inline, reactions, checks, statuses) = tokio::join!(
-            self.github_own_login(&api_root, repository),
-            self.github_reviews(&api_root, &owner, &name, &number_text, repository),
-            self.github_issue_comments(&api_root, &owner, &name, &number_text, repository),
+            self.github_own_login(api_root, repository),
+            self.github_reviews(api_root, owner, name, &number_text, repository),
+            self.github_issue_comments(api_root, owner, name, &number_text, repository),
             self.github_list::<GitHubIssueComment>(&inline_endpoint, repository),
             self.github_list::<GitHubReaction>(&reaction_endpoint, repository),
-            self.github_check_runs(&api_root, &owner, &name, head, repository),
-            self.github_commit_statuses(&api_root, &owner, &name, head, repository),
+            self.github_check_runs(api_root, owner, name, head, repository),
+            self.github_commit_statuses(api_root, owner, name, head, repository),
         );
         let author = pull.user.and_then(|user| user.login);
-        let worker_logins = [author, own_login?]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        events.extend(github_feedback_events(
+        let mut reviews_watch = Watch::Watched;
+        let own_login = observed.part(number, "own account", own_login, &mut reviews_watch);
+        let reviews = observed.part(number, "reviews", reviews, &mut reviews_watch);
+        let comments = observed.part(number, "comments", comments, &mut reviews_watch);
+        let inline = observed.part(number, "inline comments", inline, &mut reviews_watch);
+        let reactions = observed.part(number, "reactions", reactions, &mut reviews_watch);
+        // Without the login, the worker's own comments would look like feedback.
+        if let Some(own_login) = own_login {
+            let worker_logins = [author, own_login]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            observed.events.extend(github_feedback_events(
+                number,
+                &reviews.unwrap_or_default(),
+                &comments.unwrap_or_default(),
+                &inline.unwrap_or_default(),
+                &worker_logins,
+            ));
+        }
+        observed.events.extend(codex_approval_events(
             number,
-            &reviews?,
-            &comments?,
-            &inline?,
-            &worker_logins,
+            &reactions.unwrap_or_default(),
         ));
-        events.extend(codex_approval_events(number, &reactions?));
-        events.extend(github_check_event(number, head, &checks?.1, &statuses?));
-        Ok(events)
+        observed.reviews = reviews_watch;
+
+        let mut checks_watch = Watch::Watched;
+        let checks = observed.part(number, "check runs", checks, &mut checks_watch);
+        let statuses = observed.part(number, "commit statuses", statuses, &mut checks_watch);
+        let complete = checks.is_some() && statuses.is_some();
+        let (event, watch) = github_check_event(
+            number,
+            head,
+            &checks.unwrap_or_default().1,
+            &statuses.unwrap_or_default(),
+            complete,
+            TimestampMs::new(
+                u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default(),
+            ),
+        );
+        observed.events.extend(event);
+        observed.checks = checks_watch.and(watch);
+        observed
     }
 
     /// `None` when the credential is absent or does not belong to a user.
@@ -3230,7 +3314,65 @@ fn github_remote_repository(locator: &str) -> Option<(String, String)> {
 }
 
 const PROGRESS_FINGERPRINT_TIMEOUT: Duration = Duration::from_secs(20);
+const PROGRESS_FINGERPRINT_RETENTION: Duration = Duration::from_secs(3_600);
 const MAX_OBSERVED_PULL_REQUESTS: usize = 2;
+/// GitHub ends its own jobs after six hours. A check pending for longer has
+/// most likely been abandoned by the service that posted it.
+const CHECK_PENDING_LIMIT: DurationMs = DurationMs::new(6 * 3_600_000);
+
+/// The checkout, its GitHub API root, owner and name, and the pull requests.
+type ObservablePullRequests<'a> = (
+    &'a CheckoutRepository,
+    (String, String, String),
+    BTreeSet<u64>,
+);
+
+/// What one pull request shows, and what could not be read.
+#[derive(Debug, Default)]
+struct PullRequestObservation {
+    events: Vec<ExternalEvent>,
+    checks: Watch,
+    reviews: Watch,
+    /// Set when GitHub asked for a pause.
+    backoff: Option<Duration>,
+}
+
+impl PullRequestObservation {
+    fn part<T>(
+        &mut self,
+        number: u64,
+        part: &str,
+        result: Result<T, LinearError>,
+        watch: &mut Watch,
+    ) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                let failed = self.failed(number, part, &error);
+                *watch = std::mem::take(watch).and(failed);
+                None
+            }
+        }
+    }
+
+    fn failed(&mut self, number: u64, part: &str, error: &LinearError) -> Watch {
+        tracing::warn!(
+            pull_request = number,
+            part,
+            %error,
+            "failed to observe part of a parked issue's pull request"
+        );
+        if error.is_rate_limited() {
+            let backoff = github_observation_backoff(error.retry_after());
+            self.backoff = self.backoff.max(Some(backoff));
+        }
+        if github_identity_refused(error) || matches!(error, LinearError::InvalidConfiguration(_)) {
+            Watch::Unwatchable(format!("GitHub did not allow reading the {part}"))
+        } else {
+            Watch::Unknown
+        }
+    }
+}
 const CODEX_REVIEW_SUMMARY: &str = "<!-- codex-pull-request-review-summary -->";
 
 fn linear_activity_events(activity: &IssueActivity) -> Vec<ExternalEvent> {
@@ -3383,83 +3525,111 @@ fn codex_approval_events(number: u64, reactions: &[GitHubReaction]) -> Vec<Exter
         .collect()
 }
 
-/// One event per settled check result. Nothing is reported while any check is
-/// still running.
+/// The result of the checks on one commit, and whether waiting for one makes
+/// sense. A failure counts at once. A pass counts when nothing is still
+/// running, ignoring checks that have been pending for too long to finish.
+/// `complete` is false when some results could not be read, so that a pass
+/// would be a guess.
 fn github_check_event(
     number: u64,
     head: &str,
     runs: &[GitHubCheckRun],
     statuses: &[GitHubCommitStatus],
-) -> Option<ExternalEvent> {
-    if runs.is_empty() && statuses.is_empty()
-        || runs.iter().any(|run| run.status != "completed")
-        || statuses.iter().any(|status| status.state == "pending")
-    {
-        return None;
-    }
-    let mut failed = runs
-        .iter()
-        .filter(|run| {
-            !matches!(
-                run.conclusion.as_deref(),
-                Some("success" | "neutral" | "skipped")
-            )
-        })
-        .map(|run| run.id)
-        .chain(
-            statuses
-                .iter()
-                .filter(|status| status.state != "success")
-                .map(|status| status.id),
-        )
-        .collect::<Vec<_>>();
-    failed.sort_unstable();
-    let at = runs
-        .iter()
-        .filter_map(|run| run.completed_at.as_deref())
-        .chain(
-            statuses
-                .iter()
-                .filter_map(|status| status.updated_at.as_deref()),
-        )
-        .filter_map(github_event_time)
-        .max();
-    let (kind, result) = if failed.is_empty() {
-        // Checks can be added after the first ones pass, so the result is
-        // identified by what passed and not by the commit alone.
-        let mut passed = runs
-            .iter()
-            .map(|run| run.id)
-            .chain(statuses.iter().map(|status| status.id))
-            .collect::<Vec<_>>();
-        passed.sort_unstable();
-        let mut hasher = Sha256::new();
-        for id in passed {
-            hasher.update(id.to_be_bytes());
+    complete: bool,
+    now: TimestampMs,
+) -> (Option<ExternalEvent>, Watch) {
+    let time = |value: Option<&String>| value.and_then(|value| github_event_time(value));
+    let (mut passed, mut failed) = (Vec::new(), Vec::new());
+    let mut given_up = Vec::new();
+    let mut running = false;
+    let mut pending = |since: Option<TimestampMs>| {
+        let deadline = since.map(|since| since.saturating_add(CHECK_PENDING_LIMIT));
+        match deadline.filter(|deadline| *deadline <= now) {
+            Some(deadline) => given_up.push(deadline),
+            None => running = true,
         }
-        (
-            ExternalEventKind::ChecksPassed,
-            format!("passed:{:x}", hasher.finalize()),
-        )
-    } else {
-        (
-            ExternalEventKind::ChecksFailed,
-            format!(
-                "failed:{}",
-                failed
-                    .iter()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-        )
     };
-    Some(ExternalEvent {
+    for run in runs {
+        if run.status != "completed" {
+            pending(time(run.started_at.as_ref().or(run.created_at.as_ref())));
+            continue;
+        }
+        let result = (run.id, time(run.completed_at.as_ref()));
+        match run.conclusion.as_deref() {
+            Some("success" | "neutral" | "skipped") => passed.push(result),
+            _ => failed.push(result),
+        }
+    }
+    for status in statuses {
+        let at = time(status.updated_at.as_ref().or(status.created_at.as_ref()));
+        match status.state.as_str() {
+            "pending" => pending(at),
+            "success" => passed.push((status.id, at)),
+            _ => failed.push((status.id, at)),
+        }
+    }
+    let event = |kind, result: String, at| ExternalEvent {
         id: format!("github:{number}:checks:{head}:{result}"),
         kind,
         at,
         worker_identity: false,
-    })
+    };
+    let times = |results: &[(u64, Option<TimestampMs>)]| {
+        results.iter().filter_map(|(_, at)| *at).collect::<Vec<_>>()
+    };
+    if !failed.is_empty() {
+        // Jobs of one run fail one after another. Together they earn one event
+        // while the run continues and one more when it ends.
+        let at = times(&failed);
+        let event = if running {
+            let result = "failing".to_owned();
+            event(
+                ExternalEventKind::ChecksFailed,
+                result,
+                at.into_iter().min(),
+            )
+        } else {
+            failed.sort_unstable();
+            let ids = failed
+                .iter()
+                .map(|(id, _)| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            event(
+                ExternalEventKind::ChecksFailed,
+                format!("failed:{ids}"),
+                at.into_iter().max(),
+            )
+        };
+        return (Some(event), Watch::Watched);
+    }
+    if running {
+        return (None, Watch::Watched);
+    }
+    if passed.is_empty() {
+        let why = if given_up.is_empty() {
+            "the latest commit has no checks"
+        } else {
+            "its checks have been pending for over six hours"
+        };
+        return (None, Watch::Unwatchable(why.to_owned()));
+    }
+    if !complete {
+        return (None, Watch::Unknown);
+    }
+    // Checks can be added after the first ones pass, so the result is
+    // identified by what passed and not by the commit alone.
+    passed.sort_unstable();
+    let mut hasher = Sha256::new();
+    for (id, _) in &passed {
+        hasher.update(id.to_be_bytes());
+    }
+    let at = times(&passed).into_iter().chain(given_up).max();
+    let result = format!("passed:{:x}", hasher.finalize());
+    (
+        Some(event(ExternalEventKind::ChecksPassed, result, at)),
+        Watch::Watched,
+    )
 }
 
 fn github_repository_api(
@@ -4603,6 +4773,7 @@ impl RuntimeWorkspaceBackend {
             acp_host: None,
             retain_failed,
             retry_state_root,
+            progress_fingerprints: HashMap::new(),
         }
     }
 
@@ -4906,21 +5077,34 @@ impl RuntimeWorkspaceBackend {
 impl WorkspaceBackend for RuntimeWorkspaceBackend {
     type Error = CliWorkspaceError;
 
-    async fn progress_fingerprint(
+    fn poll_progress_fingerprint(
         &mut self,
         workspace: &crate::opensymphony_domain::WorkspaceRecord,
-    ) -> Option<String> {
-        let path = workspace.path.clone();
-        let fingerprint = tokio::task::spawn_blocking(move || {
-            crate::opensymphony_workspace::workspace_progress_fingerprint(&path)
-        });
-        // A huge checkout must not hold up scheduling. Its progress is then
-        // unknown, which does not count as a run without progress.
-        timeout(PROGRESS_FINGERPRINT_TIMEOUT, fingerprint)
-            .await
-            .ok()?
-            .ok()
-            .flatten()
+        token: TimestampMs,
+    ) -> Poll<Option<String>> {
+        // Forget work for issues that were released before collecting it.
+        self.progress_fingerprints
+            .retain(|_, (_, started)| started.elapsed() < PROGRESS_FINGERPRINT_RETENTION);
+        let key = (workspace.path.clone(), token);
+        let (mut fingerprint, started) =
+            self.progress_fingerprints.remove(&key).unwrap_or_else(|| {
+                let path = workspace.path.clone();
+                let fingerprint = tokio::task::spawn_blocking(move || {
+                    crate::opensymphony_workspace::workspace_progress_fingerprint(&path)
+                });
+                (fingerprint, tokio::time::Instant::now())
+            });
+        if let Some(result) = (&mut fingerprint).now_or_never() {
+            return Poll::Ready(result.ok().flatten());
+        }
+        // The progress of a huge checkout is then unknown, which does not
+        // count as a run without progress.
+        if started.elapsed() >= PROGRESS_FINGERPRINT_TIMEOUT {
+            return Poll::Ready(None);
+        }
+        self.progress_fingerprints
+            .insert(key, (fingerprint, started));
+        Poll::Pending
     }
 
     async fn take_worker_disposition(
@@ -13675,6 +13859,215 @@ mod tests {
         server.abort();
     }
 
+    /// A token without access to checks must not hide a person's review.
+    #[tokio::test]
+    async fn a_refused_endpoint_leaves_the_other_events() {
+        use axum::{Router, http::StatusCode, routing::get};
+        let pull = r#"{"number":7,"html_url":"https://github.com/acme/repo/pull/7","state":"open","created_at":"2026-01-01T00:00:00Z","head":{"sha":"abc","ref":"f"},"base":{"ref":"main","repo":{"id":1,"full_name":"acme/repo"}}}"#;
+        let review = r#"[{"id":1,"state":"CHANGES_REQUESTED","submitted_at":"2026-01-01T00:00:00Z","commit_id":"abc","user":{"login":"reviewer","type":"User"}}]"#;
+        let serve = |checks: StatusCode| {
+            let repo = "/repos/acme/repo";
+            Router::new()
+                .route("/user", get(|| async { r#"{"login":"worker"}"# }))
+                .route(&format!("{repo}/pulls/7"), get(move || async move { pull }))
+                .route(
+                    &format!("{repo}/pulls/7/reviews"),
+                    get(move || async move { review }),
+                )
+                .route(
+                    &format!("{repo}/commits/abc/check-runs"),
+                    get(move || async move { (checks, "refused") }),
+                )
+                .route(
+                    &format!("{repo}/commits/abc/status"),
+                    get(|| async {
+                        r#"{"total_count":1,"statuses":[{"id":3,"context":"lint","state":"success"}]}"#
+                    }),
+                )
+                .fallback(|| async { "[]" })
+        };
+        for (status, checks) in [
+            (
+                StatusCode::FORBIDDEN,
+                Watch::Unwatchable("GitHub did not allow reading the check runs".to_owned()),
+            ),
+            (StatusCode::BAD_GATEWAY, Watch::Unknown),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let root = format!("http://{}", listener.local_addr().expect("address"));
+            let app = serve(status);
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let directory = TempDir::new().expect("tempdir");
+            let workflow = sample_workflow(directory.path(), &directory.path().join("workspaces"));
+            let mut tracker =
+                build_tracker_backend(&workflow, BTreeMap::new(), None).expect("tracker");
+            tracker.github_token = Some("test-token".to_owned());
+            let api = (root, "acme".to_owned(), "repo".to_owned());
+            let observed = tracker
+                .github_pull_request_events(&api, 7, &github_test_repository())
+                .await;
+            // The passing status alone does not prove that all checks passed.
+            let kinds = observed.events.iter().map(|event| event.kind);
+            assert_eq!(
+                kinds.collect::<Vec<_>>(),
+                [ExternalEventKind::HumanFeedback]
+            );
+            assert_eq!(
+                (observed.checks, observed.reviews),
+                (checks, Watch::Watched)
+            );
+            assert_eq!(observed.backoff, None);
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn waits_without_a_watchable_pull_request_say_why() {
+        let directory = TempDir::new().expect("tempdir");
+        let workflow = sample_workflow(directory.path(), &directory.path().join("workspaces"));
+        let tracker = |repository: Option<CheckoutRepository>| {
+            let checkouts = repository
+                .map(|repository| ("repo".to_owned(), repository))
+                .into_iter()
+                .collect();
+            build_tracker_backend(&workflow, checkouts, None).expect("tracker")
+        };
+        let activity = |url: &str| IssueActivity {
+            edits: Vec::new(),
+            comments: Vec::new(),
+            pr_urls: vec![url.to_owned()],
+        };
+        let mut issue = sample_issue();
+        issue.pr_url = None;
+        issue.pr_urls = Vec::new();
+        let linked = activity("https://github.com/acme/repo/pull/7");
+        let legacy = tracker(None);
+        assert_eq!(
+            legacy.observable_pull_requests(&issue, &linked).err(),
+            Some("no repository checkout is configured for this issue")
+        );
+        let github = tracker(Some(github_test_repository()));
+        let (_, _, numbers) = github
+            .observable_pull_requests(&issue, &linked)
+            .expect("observable");
+        assert_eq!(numbers, BTreeSet::from([7]));
+        let elsewhere = activity("https://github.com/acme/other/pull/7");
+        assert_eq!(
+            github.observable_pull_requests(&issue, &elsewhere).err(),
+            Some("no pull request of this repository is linked in Linear")
+        );
+        let gitlab = tracker(Some(CheckoutRepository {
+            provider: "gitlab".to_owned(),
+            ..github_test_repository()
+        }));
+        assert_eq!(
+            gitlab.observable_pull_requests(&issue, &linked).err(),
+            Some("the repository is not on GitHub")
+        );
+    }
+
+    #[test]
+    fn a_check_that_never_finishes_does_not_hide_the_others() {
+        let at = |value: &str| github_event_time(value).expect("time");
+        let run = |id, conclusion: Option<&str>, completed: &str| GitHubCheckRun {
+            id,
+            status: if conclusion.is_some() {
+                "completed"
+            } else {
+                "in_progress"
+            }
+            .to_owned(),
+            conclusion: conclusion.map(str::to_owned),
+            completed_at: conclusion.map(|_| completed.to_owned()),
+            ..Default::default()
+        };
+        let stuck = [GitHubCommitStatus {
+            id: 9,
+            context: "optional".to_owned(),
+            state: "pending".to_owned(),
+            created_at: None,
+            updated_at: Some("2026-01-01T00:00:00Z".to_owned()),
+        }];
+        let (early, late) = (at("2026-01-01T05:59:00Z"), at("2026-01-01T06:00:00Z"));
+        let failed = [
+            run(1, Some("failure"), "2026-01-01T00:10:00Z"),
+            run(2, Some("failure"), "2026-01-01T00:20:00Z"),
+        ];
+        let first = github_check_event(7, "head", &failed[..1], &stuck, true, early).0;
+        let first = first.expect("a failure counts at once");
+        assert_eq!(first.kind, ExternalEventKind::ChecksFailed);
+        let second = github_check_event(7, "head", &failed, &stuck, true, early).0;
+        assert_eq!(second, Some(first), "later failures add no event yet");
+
+        let passed = [run(1, Some("success"), "2026-01-01T00:10:00Z")];
+        assert_eq!(
+            github_check_event(7, "head", &passed, &stuck, true, early),
+            (None, Watch::Watched)
+        );
+        let (event, watch) = github_check_event(7, "head", &passed, &stuck, true, late);
+        let event = event.expect("the stuck check no longer counts");
+        assert_eq!(event.kind, ExternalEventKind::ChecksPassed);
+        assert_eq!((event.at, watch), (Some(late), Watch::Watched));
+
+        assert!(matches!(
+            github_check_event(7, "head", &[], &stuck, true, late),
+            (None, Watch::Unwatchable(_))
+        ));
+        assert!(matches!(
+            github_check_event(7, "head", &[], &[], true, late),
+            (None, Watch::Unwatchable(_))
+        ));
+        assert_eq!(
+            github_check_event(7, "head", &passed, &[], false, late).0,
+            None,
+            "a pass is not guessed from partial results"
+        );
+    }
+
+    /// The scheduler keeps going while a checkout is being read.
+    #[tokio::test]
+    async fn fingerprints_are_collected_without_waiting() {
+        let directory = TempDir::new().expect("tempdir");
+        let workflow = sample_workflow(directory.path(), &directory.path().join("workspaces"));
+        let manager = WorkspaceManager::new(build_workspace_manager_config(&workflow))
+            .expect("workspace manager");
+        let mut backend = RuntimeWorkspaceBackend::new(Arc::new(manager), &workflow);
+        let workspace = crate::opensymphony_domain::WorkspaceRecord {
+            path: directory.path().join("checkout"),
+            workspace_key: WorkspaceKey::new("checkout").expect("key"),
+            created_now: false,
+            created_at: None,
+            updated_at: None,
+            last_seen_tracker_refresh_at: None,
+        };
+        fs::create_dir(&workspace.path).expect("directory");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&workspace.path)
+            .status()
+            .expect("git");
+        assert!(init.success());
+        let token = TimestampMs::new(1);
+        assert_eq!(
+            backend.poll_progress_fingerprint(&workspace, token),
+            Poll::Pending
+        );
+        let collected = timeout(Duration::from_secs(20), async {
+            loop {
+                match backend.poll_progress_fingerprint(&workspace, token) {
+                    Poll::Ready(fingerprint) => return fingerprint,
+                    Poll::Pending => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        })
+        .await
+        .expect("fingerprint");
+        assert!(collected.is_some());
+        assert!(backend.progress_fingerprints.is_empty());
+    }
+
     #[test]
     fn github_observation_backs_off_within_bounds() {
         for (retry_after, expected) in [
@@ -13777,12 +14170,14 @@ mod tests {
             completed_at: Some("2026-01-01T00:00:00Z".to_owned()),
             ..Default::default()
         };
-        let result = |checks: &[GitHubCheckRun]| github_check_event(7, "head", checks, &[]);
+        let now = github_event_time("2026-01-01T01:00:00Z").expect("time");
+        let result =
+            |checks: &[GitHubCheckRun]| github_check_event(7, "head", checks, &[], true, now).0;
         assert_eq!(result(&[]), None);
         assert_eq!(
-            result(&[check(1, "completed", "failure"), check(2, "queued", "")]),
+            result(&[check(1, "completed", "success"), check(2, "queued", "")]),
             None,
-            "a pending check is not a result"
+            "a pass needs every check"
         );
         let passed = result(&[check(1, "completed", "success")]).expect("result");
         assert_eq!(passed.kind, ExternalEventKind::ChecksPassed);

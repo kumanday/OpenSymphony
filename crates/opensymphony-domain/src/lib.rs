@@ -65,7 +65,8 @@ pub use tracker::{
     TrackerIssueStateKind, TrackerIssueStateSnapshot, TrackerIssueSummary, TrackerProjectMilestone,
 };
 pub use waiting::{
-    ExternalEvent, ExternalEventKind, IssueUsage, IssueWait, WaitReason, WorkerDisposition,
+    ExternalEvent, ExternalEventKind, IssueObservation, IssueUsage, IssueWait, WaitReason, Watch,
+    WorkerDisposition,
 };
 
 #[cfg(test)]

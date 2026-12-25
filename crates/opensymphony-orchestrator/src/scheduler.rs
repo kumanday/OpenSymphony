@@ -3,15 +3,16 @@ use std::{
     future::Future,
     path::{Component, Path, PathBuf},
     pin::Pin,
+    task::Poll,
     time::Duration,
 };
 
 use crate::opensymphony_domain::{
-    ComponentHealthSnapshot, ConversationMetadata, DaemonSnapshot, DurationMs, ExternalEvent,
+    ComponentHealthSnapshot, ConversationMetadata, DaemonSnapshot, DurationMs,
     HarnessInterruptCommand, HarnessInterruptExpectedNextState, HarnessInterruptReason,
     HarnessInterruptStatus, HealthStatus, IdentifierError, IssueExecution, IssueId,
-    IssueIdentifier, IssueRef, IssueSnapshot, IssueState, IssueStateCategory, IssueWait,
-    NormalizedIssue, OrchestratorSnapshot, ReleaseReason, RepositoryBindingOutcome,
+    IssueIdentifier, IssueObservation, IssueRef, IssueSnapshot, IssueState, IssueStateCategory,
+    IssueWait, NormalizedIssue, OrchestratorSnapshot, ReleaseReason, RepositoryBindingOutcome,
     RepositoryRouting, RetryAttempt, RetryCalculationError, RetryEntry, RetryPolicy, RetryReason,
     RunAttempt, RuntimeUsageTotals, SchedulerStatus, ServiceTier, StateTransitionError,
     TimestampMs, TrackerErrorCategory, TrackerIssue, TrackerIssueBlocker, TrackerIssueRef,
@@ -533,8 +534,8 @@ pub trait TrackerBackend {
     async fn observe_issue(
         &mut self,
         _issue: &NormalizedIssue,
-    ) -> Result<Vec<ExternalEvent>, Self::Error> {
-        Ok(Vec::new())
+    ) -> Result<IssueObservation, Self::Error> {
+        Ok(IssueObservation::default())
     }
     async fn parent_eligibility(
         &mut self,
@@ -600,8 +601,15 @@ pub trait WorkspaceBackend {
 
     /// Identify the durable work in a workspace. Unchanged means a run
     /// produced nothing. `None` when the workspace has no comparable content.
-    async fn progress_fingerprint(&mut self, _workspace: &WorkspaceRecord) -> Option<String> {
-        None
+    ///
+    /// Never waits: the first call for a workspace and `token` starts the work
+    /// and later calls collect it. Each result is delivered once.
+    fn poll_progress_fingerprint(
+        &mut self,
+        _workspace: &WorkspaceRecord,
+        _token: TimestampMs,
+    ) -> Poll<Option<String>> {
+        Poll::Ready(None)
     }
 
     /// Consume the waiting report the last worker left, if any.
@@ -2663,6 +2671,7 @@ where
                 detail: error.to_string(),
             })?;
         self.apply_worker_updates(updates).await?;
+        self.settle_finished_runs();
         Ok(self.snapshot(observed_at))
     }
 
@@ -5237,6 +5246,20 @@ where
                     .is_none()
         });
         self.hierarchy_state_dirty |= self.hierarchy_state.dispatch.len() != ledgers;
+        // Nor does an issue moved out of the active states in the meantime.
+        let left = self
+            .hierarchy_state
+            .dispatch
+            .keys()
+            .filter(|issue_id| {
+                !self.executions.contains_key(*issue_id)
+                    && !tracker_snapshot.contains_active(issue_id.as_str())
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for issue_id in left {
+            self.end_wait_outside_active_states(&issue_id);
+        }
 
         let existing_ids = self.executions.keys().cloned().collect::<Vec<_>>();
         for issue_id in existing_ids {
@@ -5345,6 +5368,9 @@ where
                 } else {
                     minimal_issue_from_state_snapshot(snapshot, &self.config)?
                 };
+                if category == IssueStateCategory::NonActive {
+                    self.end_wait_outside_active_states(&issue_id);
+                }
 
                 if category == IssueStateCategory::NonActive
                     && self
@@ -6310,37 +6336,57 @@ where
             .and_then(|ledger| ledger.wait.as_ref())
     }
 
-    fn parent_is_repairing(&self, issue_id: &IssueId) -> bool {
-        self.hierarchy_state
-            .parent_integrations
-            .get(issue_id)
-            .is_some_and(|controller| {
-                matches!(
-                    controller.state,
-                    super::ParentIntegrationState::Fixing { .. }
-                )
+    /// Identifies the repair a parent is working on, including the round of
+    /// requested changes.
+    fn parent_repair_cycle(&self, issue_id: &IssueId) -> Option<String> {
+        let controller = self.hierarchy_state.parent_integrations.get(issue_id)?;
+        let super::ParentIntegrationState::Fixing {
+            repository_id,
+            repair_attempt,
+        } = &controller.state
+        else {
+            return None;
+        };
+        let round = controller
+            .repair_attempts
+            .iter()
+            .find(|repair| {
+                repair.repository_id == *repository_id && repair.number == *repair_attempt
             })
+            .map_or(0, |repair| repair.requested_change_count);
+        Some(format!("{repository_id}:{repair_attempt}:{round}"))
+    }
+
+    /// Returning to an active state later starts the issue again. Its usage
+    /// totals stay.
+    fn end_wait_outside_active_states(&mut self, issue_id: &IssueId) {
+        if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(issue_id) {
+            let previous = ledger.clone();
+            ledger.left_active_states();
+            self.hierarchy_state_dirty |= *ledger != previous;
+        }
     }
 
     /// Whether the issue has work for a model right now. Every launch passes
     /// through here, including continuations restored after a restart.
     fn admit_model_run(&mut self, issue: &NormalizedIssue, observed_at: TimestampMs) -> bool {
-        // Parent controllers own repair and harness reconciliation runs, which
-        // provider evidence has already justified.
-        if self.parent_is_repairing(&issue.id) {
-            if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue.id)
-                && ledger.wait.is_some()
-            {
-                ledger.end_wait_for_repair();
-                self.hierarchy_state_dirty = true;
-            }
-            return true;
-        }
+        self.settle_finished_run(&issue.id);
         if self
             .hierarchy_state
-            .parent_integrations
+            .dispatch
             .get(&issue.id)
-            .is_some_and(ParentIntegrationController::has_unreconciled_harness)
+            .is_some_and(IssueDispatchLedger::is_settling)
+        {
+            return false;
+        }
+        let repair_cycle = self.parent_repair_cycle(&issue.id);
+        // Parent controllers own harness reconciliation runs.
+        if repair_cycle.is_none()
+            && self
+                .hierarchy_state
+                .parent_integrations
+                .get(&issue.id)
+                .is_some_and(ParentIntegrationController::has_unreconciled_harness)
         {
             return true;
         }
@@ -6354,7 +6400,11 @@ where
                 IssueDispatchLedger::new(observed_at)
             });
         let previous_wait = ledger.wait.clone();
-        let admitted = ledger.admit(&state, observed_at, &self.config.dispatch);
+        let policy = &self.config.dispatch;
+        let admitted = match repair_cycle {
+            Some(cycle) => ledger.admit_repair(&cycle, &state, observed_at, policy),
+            None => ledger.admit(&state, observed_at, policy),
+        };
         if ledger.wait != previous_wait {
             self.hierarchy_state_dirty = true;
             if let Some(wait) = ledger.wait.as_ref() {
@@ -6396,7 +6446,7 @@ where
             self.wait_observed_at.insert(issue.id.clone(), observed_at);
             let observation =
                 timeout(WAIT_OBSERVATION_TIMEOUT, self.tracker.observe_issue(&issue)).await;
-            let events = match observation {
+            let observation = match observation {
                 Err(_) => {
                     warn!(issue = %issue.identifier, "timed out observing parked issue");
                     self.wait_observation_blocked_until = Some(
@@ -6404,7 +6454,7 @@ where
                     );
                     return;
                 }
-                Ok(Ok(events)) => events,
+                Ok(Ok(observation)) => observation,
                 Ok(Err(error)) => {
                     // Not knowing is not a reason to spend inference.
                     warn!(issue = %issue.identifier, %error, "failed to observe parked issue");
@@ -6416,7 +6466,7 @@ where
             };
             if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue.id) {
                 let previous = ledger.clone();
-                if ledger.observe(&events) {
+                if ledger.observe(&observation, observed_at) {
                     info!(issue = %issue.identifier, "external change ended the wait");
                 }
                 self.hierarchy_state_dirty |= *ledger != previous;
@@ -6424,17 +6474,46 @@ where
         }
     }
 
-    /// `None` when the workspace content cannot be determined.
-    async fn progress_fingerprint(
-        &mut self,
-        issue: &NormalizedIssue,
-        workspace: Option<&WorkspaceRecord>,
-    ) -> Option<String> {
-        let content = self.workspace.progress_fingerprint(workspace?).await?;
-        Some(format!(
-            "{}|{content}",
-            normalized_state_name(&issue.state.name)
-        ))
+    /// Deliver the workspace fingerprints that have arrived. Reading a large
+    /// checkout takes many seconds, so nothing here waits for one.
+    fn settle_finished_runs(&mut self) {
+        let unsettled = self
+            .hierarchy_state
+            .dispatch
+            .iter()
+            .filter(|(issue_id, ledger)| {
+                ledger.awaited_fingerprint().is_some() && self.executions.contains_key(*issue_id)
+            })
+            .map(|(issue_id, _)| issue_id.clone())
+            .collect::<Vec<_>>();
+        for issue_id in unsettled {
+            self.settle_finished_run(&issue_id);
+        }
+    }
+
+    fn settle_finished_run(&mut self, issue_id: &IssueId) {
+        let workspace = self
+            .executions
+            .get(issue_id)
+            .and_then(|execution| execution.workspace().cloned());
+        self.settle_finished_run_in(issue_id, workspace.as_ref());
+    }
+
+    fn settle_finished_run_in(&mut self, issue_id: &IssueId, workspace: Option<&WorkspaceRecord>) {
+        let Some(ledger) = self.hierarchy_state.dispatch.get_mut(issue_id) else {
+            return;
+        };
+        while let Some(token) = ledger.awaited_fingerprint() {
+            let content = match workspace {
+                Some(workspace) => self.workspace.poll_progress_fingerprint(workspace, token),
+                None => Poll::Ready(None),
+            };
+            let Poll::Ready(content) = content else {
+                return;
+            };
+            ledger.settle(content, &self.config.dispatch);
+            self.hierarchy_state_dirty = true;
+        }
     }
 
     /// Record what a finished run achieved before its continuation is queued.
@@ -6454,32 +6533,20 @@ where
             Some(workspace) => self.workspace.take_worker_disposition(workspace).await,
             None => None,
         };
-        let repairing = self.parent_is_repairing(&issue.id);
-        let fingerprint = if repairing {
-            None
-        } else {
-            self.progress_fingerprint(&issue, workspace.as_ref()).await
-        };
-        let ledger = self
-            .hierarchy_state
+        let repairing = self.parent_repair_cycle(&issue.id).is_some();
+        self.hierarchy_state
             .dispatch
             .entry(issue.id.clone())
-            .or_insert_with(|| IssueDispatchLedger::new(finished_at));
-        if repairing {
-            ledger.repair_run_finished(finished_at);
-        } else {
-            ledger.run_finished(
+            .or_insert_with(|| IssueDispatchLedger::new(finished_at))
+            .expect_settlement(
                 outcome,
                 disposition,
-                fingerprint,
-                &normalized_state_name(&issue.state.name),
+                normalized_state_name(&issue.state.name),
+                state_unconfirmed,
+                repairing,
                 finished_at,
-                &self.config.dispatch,
             );
-            if state_unconfirmed {
-                ledger.mark_wait_state_unconfirmed();
-            }
-        }
+        self.settle_finished_run_in(&issue.id, workspace.as_ref());
         self.persist_orchestrator_state().await
     }
 
@@ -7064,18 +7131,11 @@ where
                 }
             }
 
-            if self
-                .hierarchy_state
-                .dispatch
-                .get(&issue_id)
-                .is_some_and(IssueDispatchLedger::needs_progress_baseline)
+            if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue_id)
+                && ledger.needs_progress_baseline()
             {
-                let baseline = self
-                    .progress_fingerprint(&normalized, execution.workspace())
-                    .await;
-                if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue_id) {
-                    ledger.set_progress_baseline(baseline);
-                }
+                ledger.expect_progress_baseline(state_key.clone(), observed_at);
+                self.settle_finished_run_in(&issue_id, execution.workspace());
             }
             if !start_request.route.dry_run {
                 // A report left by an interrupted run says nothing about this one.
@@ -8006,6 +8066,8 @@ where
         };
         if issue.state.category == IssueStateCategory::Terminal {
             self.hierarchy_state_dirty |= self.hierarchy_state.dispatch.remove(&issue_id).is_some();
+        } else if issue.state.category == IssueStateCategory::NonActive {
+            self.end_wait_outside_active_states(&issue_id);
         }
 
         if let Err(error) = execution.refresh_issue(issue) {

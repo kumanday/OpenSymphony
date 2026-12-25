@@ -13,7 +13,9 @@ and runs restored after a restart. An issue runs unless one of these holds:
 - Its state is listed in `tracker.waiting_states`. The default is
   `Human Review`.
 - The last worker reported that it is waiting.
-- Three runs in a row changed no commit, file or tracker state.
+- Three runs in a row changed no commit, file or tracker state. Runs separated
+  by a wake time or a bot comment count as in a row, so a worker cannot poll by
+  scheduling itself again.
 - Ten runs in a row failed or stalled without changing anything.
 - Ten runs in a row ended in a workspace OpenSymphony could not compare, for
   example because it holds no Git checkout or takes over 20 seconds to read.
@@ -21,9 +23,15 @@ and runs restored after a restart. An issue runs unless one of these holds:
 
 The issue is then parked. It stays visible with its reason, keeps its place in
 Linear, and holds no worker slot. The wait is saved in the orchestrator state
-file, so a restart does not end it. Issues being repaired by a parent
-integration run are exempt because provider evidence already justified them.
-Starting a repair ends any earlier wait, and a repair run cannot create one.
+file, so a restart does not end it.
+
+Repairs started by a parent integration run follow the same limits, but not
+waiting states or reported waits. Each repair, and each round of requested
+changes, ends any earlier wait and starts the no-progress and failure counts
+again. Run and token totals carry over.
+
+After a run ends, OpenSymphony compares the workspace in the background. The
+issue's next run waits for the result. Other issues are not held up.
 
 OpenSymphony checks parked issues itself through the Linear and GitHub APIs. It
 looks at each one at most once a minute, two per 15-second pass, so 20 parked
@@ -44,7 +52,7 @@ confirmed the issue's current state.
 | Waiting for | Ends when |
 | --- | --- |
 | Human feedback | A person comments, reviews or replies inline, a reviewer bot files findings, checks fail, the issue text changes, or the pull request merges or closes |
-| Checks, or no progress | Any of the above, or all checks pass |
+| Checks, or no progress | Any of the above, or the checks pass |
 | Review | Any of the above, a bot comments, or Codex reacts with 👍 |
 | External dependency | Same as checks |
 | Scheduled time | The time arrives, a person comments, or the issue text changes |
@@ -52,11 +60,38 @@ confirmed the issue's current state.
 | Used-up limit | The limit is raised |
 
 Moving the issue to another Linear state ends every wait except a used-up
-limit. Moving it into a waiting state parks it there.
+limit, also when it later returns to the same state. Moving it into a waiting
+state parks it there.
 
 Each change starts one run. OpenSymphony ignores duplicate deliveries,
 workpad edits, a bot rewriting its own comment, and check results that have not
-changed. While any check is still running, it reports nothing.
+changed.
+
+A failed check counts at once. Further failures while other checks are still
+running do not count separately, but the final result does. Checks pass when
+none has failed and none is still running. A check pending for over six hours is
+ignored, because GitHub ends its own jobs after six hours.
+
+### Waits OpenSymphony cannot watch
+
+A wait for checks or a review needs an open GitHub pull request that
+OpenSymphony can read. It cannot watch one when:
+
+- the issue is a parent issue
+- the configuration has no checkout settings for the repository, as in legacy
+  configurations
+- the repository is not on GitHub
+- no open pull request of the repository is linked in Linear
+- the token may not read the checks or reviews
+- the latest commit has no checks, or only checks pending for over six hours
+
+The wait then shows the reason and gets a wake time: 30 minutes at first,
+doubling after each recheck that changes nothing, up to four hours. Each recheck
+is a model run and counts toward the no-progress limit. If the pull request
+becomes readable, the timer is removed.
+
+When GitHub refuses only some requests, everything it did return still counts.
+OpenSymphony logs which part was refused.
 
 Comments and issue edits made during a run under the worker's own Linear or
 GitHub account are treated as the worker's. If you share that account, comment after the run
@@ -85,7 +120,8 @@ workflow text, and they override older instructions to poll. The worker writes
 read once and deleted, and any file left by an earlier run is deleted before a
 new one starts. If `wake_at` has already passed when the run ends, the issue
 continues at once. An invalid file is logged and ignored. The no-progress limit
-applies in both cases.
+applies in both cases. Once it is reached, OpenSymphony also replaces a reported
+`checks`, `review` or `until` wait with the no-progress one.
 
 ### Settings
 
