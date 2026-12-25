@@ -17,7 +17,7 @@ pub use crate::opensymphony_domain::{
     TrackerIssueSummary, TrackerStateId, TransitionAction, WorkerAttemptSnapshot, WorkerId,
     WorkerOutcomeKind, WorkerOutcomeRecord, WorkspaceKey, WorkspaceRecord,
 };
-pub use dispatch_ledger::{DispatchPolicy, IssueDispatchLedger};
+pub use dispatch_ledger::{DispatchPolicy, IssueDispatchLedger, TokenCounters};
 pub use hierarchy::{
     ChildEligibilityEvidence, DurableOrchestratorState, HierarchyBlockedReason, HierarchyChildEdge,
     HierarchyReconciliation, HierarchySnapshot, LeaseError, LeaseKind, LeaseOwner, LeaseRecord,

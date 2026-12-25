@@ -1336,6 +1336,56 @@ async fn issue_session_runner_waits_for_an_already_running_turn_before_retrying(
     assert!(messages[1].contains("The original workflow prompt is already present"));
 }
 
+struct LaunchCounter(usize);
+
+impl IssueSessionObserver for LaunchCounter {
+    fn on_launch(&mut self, _conversation: &ConversationMetadata) {
+        self.0 += 1;
+    }
+}
+
+/// Without a clear refusal the turn may have run, so it counts as launched.
+#[tokio::test]
+async fn a_lost_reply_to_the_run_request_reports_a_launch() {
+    for (status, launched) in [(502, true), (422, false)] {
+        let server = FakeOpenHandsServer::start()
+            .await
+            .expect("fake server should start");
+        let temp_dir = TempDir::new().expect("temp dir should exist");
+        let workspace_root = temp_dir.path().join("workspaces");
+        let manager = workspace_manager(&workspace_root, HookConfig::default());
+        let workflow = workflow_for(&workspace_root, server.base_url());
+        let issue = sample_issue("COE-272-lost-reply");
+        let ensured = manager
+            .ensure(&issue_descriptor(&issue))
+            .await
+            .expect("workspace should exist");
+        let client = OpenHandsClient::new(TransportConfig::new(server.base_url()));
+        let runner = IssueSessionRunner::new(client, runner_config(&workflow));
+        let mut manifest = manager
+            .start_run(&ensured.handle, &RunDescriptor::new("run-1", 1))
+            .await
+            .expect("run manifest should prepare");
+        let run = run_attempt(&issue, ensured.handle.workspace_path(), "worker-1", None, 1);
+        server.fail_next_run_reply(status).await;
+        let mut observer = LaunchCounter(0);
+        let result = runner
+            .run_with_observer(
+                &manager,
+                &ensured.handle,
+                &mut manifest,
+                &issue,
+                &run,
+                &workflow,
+                &mut observer,
+            )
+            .await
+            .expect("the failure should be reported as an outcome");
+        assert_eq!(result.worker_outcome.outcome, WorkerOutcomeKind::Failed);
+        assert_eq!(observer.0, usize::from(launched), "{status}");
+    }
+}
+
 #[tokio::test]
 async fn issue_session_runner_reports_launch_before_waiting_after_delayed_run_conflict() {
     let server = FakeOpenHandsServer::start()

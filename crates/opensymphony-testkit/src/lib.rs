@@ -270,6 +270,7 @@ struct Inner {
     interrupt_supported: bool,
     interrupt_execution_status: String,
     interrupt_requests: HashMap<Uuid, usize>,
+    next_run_reply: Option<StatusCode>,
     next_event_index: u64,
 }
 
@@ -310,6 +311,7 @@ impl FakeOpenHandsServer {
                 interrupt_supported: config.interrupt_supported,
                 interrupt_execution_status: config.interrupt_execution_status.to_string(),
                 interrupt_requests: HashMap::new(),
+                next_run_reply: None,
                 next_event_index: 1,
             })),
         };
@@ -456,6 +458,13 @@ impl FakeOpenHandsServer {
             .ok_or(FakeServerError::ConversationNotFound(conversation_id))?;
         let _ = conversation.control_sender.send(SocketControl::Close);
         Ok(())
+    }
+
+    /// Answer the next run request with `status`. Below 500 the server refuses
+    /// the run; from 500 the run happens and only the reply is lost.
+    pub async fn fail_next_run_reply(&self, status: u16) {
+        let status = StatusCode::from_u16(status).expect("valid HTTP status");
+        self.state.inner.lock().await.next_run_reply = Some(status);
     }
 
     pub async fn script_search_responses(
@@ -650,6 +659,10 @@ async fn run_conversation(
     if already_running {
         return Err(StatusCode::CONFLICT);
     }
+    let reply = inner.next_run_reply.take();
+    if let Some(refusal) = reply.filter(|status| !status.is_server_error()) {
+        return Err(refusal);
+    }
     let terminal_status = inner.run_terminal_status.clone();
     let running_event = EventEnvelope::new(
         next_event_id(&mut inner),
@@ -693,7 +706,10 @@ async fn run_conversation(
     apply_event_to_conversation(conversation, running_event);
     apply_event_to_conversation(conversation, completion_event);
     apply_event_to_conversation(conversation, finished_event);
-    Ok(Json(json!({ "success": true })))
+    match reply {
+        Some(lost) => Err(lost),
+        None => Ok(Json(json!({ "success": true }))),
+    }
 }
 
 async fn interrupt_conversation(

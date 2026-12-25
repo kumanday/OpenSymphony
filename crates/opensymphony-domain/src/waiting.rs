@@ -149,4 +149,7 @@ pub struct IssueObservation {
     pub events: Vec<ExternalEvent>,
     pub checks: Watch,
     pub reviews: Watch,
+    /// Something could not be read this time, so an event missing here may
+    /// still exist.
+    pub partial: bool,
 }

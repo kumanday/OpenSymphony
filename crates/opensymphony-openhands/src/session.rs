@@ -1570,12 +1570,18 @@ impl IssueSessionRunner {
                     // same conversation so the recovered prompt is actually
                     // executed.
                     if let Err(error) = recovery_client.run_conversation(conversation_id).await {
+                        if run_may_have_started(&error) {
+                            report_launch(observer, &active_session, run_manifest);
+                        }
                         return Err(IssueSessionError::RehydrationFailed(format!(
                             "failed to retry recovered OpenHands run after conflict: {error}"
                         )));
                     }
                 }
                 Err(error) => {
+                    if run_may_have_started(&error) {
+                        report_launch(observer, &active_session, run_manifest);
+                    }
                     return Err(IssueSessionError::RehydrationFailed(format!(
                         "failed to trigger recovered OpenHands run: {error}"
                     )));
@@ -2446,6 +2452,12 @@ impl IssueSessionRunner {
                     );
                 }
                 Err(error) => {
+                    // Without a clear refusal the turn may be running, so
+                    // this is a failed run rather than a failed launch.
+                    if run_may_have_started(&error) && !prepared_turn.launch_reported {
+                        run_manifest.started_at.get_or_insert_with(Utc::now);
+                        report_launch(observer, &active_session, run_manifest);
+                    }
                     return self
                         .finalize_active_session(
                             workspace_manager,
@@ -4453,6 +4465,32 @@ fn append_attempt_continuation(mut prompt: String, continuation: Option<&str>) -
         prompt.push_str(continuation);
     }
     prompt
+}
+
+/// Whether a failed run request may still have started the turn. Only a 4xx
+/// response is a refusal; a lost or unreadable reply says nothing.
+fn run_may_have_started(error: &OpenHandsError) -> bool {
+    !matches!(
+        error,
+        OpenHandsError::InvalidConfiguration { .. }
+            | OpenHandsError::HttpStatus {
+                status_code: 400..=499,
+                ..
+            }
+    )
+}
+
+fn report_launch<O: IssueSessionObserver>(
+    observer: &mut O,
+    session: &ActiveSession,
+    run_manifest: &RunManifest,
+) {
+    observer.on_launch_with_started_at(
+        &session
+            .manifest
+            .to_domain_metadata(RuntimeStreamState::Ready),
+        run_manifest.started_at.map(timestamp_ms_from_datetime),
+    );
 }
 
 fn failed_outcome(summary: impl Into<String>, error: impl Into<String>) -> NormalizedOutcome {

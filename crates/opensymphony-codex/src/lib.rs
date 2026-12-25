@@ -958,7 +958,10 @@ pub struct NormalizedCodexEvent {
     pub turn_id: Option<String>,
     pub item_id: Option<String>,
     pub message_delta: Option<String>,
+    /// Cumulative for the thread.
     pub token_usage: Option<CodexTokenUsage>,
+    /// Of the most recent model request alone.
+    pub last_token_usage: Option<CodexTokenUsage>,
     pub raw: Value,
 }
 
@@ -1011,6 +1014,9 @@ pub fn normalize_server_notification(raw: Value) -> Option<NormalizedCodexEvent>
             .or_else(|| nested_string_param(&params, &["item", "id"])),
         message_delta: string_param(&params, "delta"),
         token_usage: codex_token_usage(&params),
+        last_token_usage: params
+            .pointer("/tokenUsage/last")
+            .and_then(codex_token_counts),
         raw,
     })
 }
@@ -1021,7 +1027,10 @@ fn string_param(params: &Value, key: &str) -> Option<String> {
 
 fn codex_token_usage(params: &Value) -> Option<CodexTokenUsage> {
     let usage = params.get("tokenUsage")?;
-    let total = usage.get("total").unwrap_or(usage);
+    codex_token_counts(usage.get("total").unwrap_or(usage))
+}
+
+fn codex_token_counts(total: &Value) -> Option<CodexTokenUsage> {
     let input_tokens = u64_param(total, &["inputTokens", "input_tokens", "prompt_tokens"]);
     let output_tokens = u64_param(
         total,

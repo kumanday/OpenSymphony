@@ -50,8 +50,8 @@ use crate::opensymphony_orchestrator::{
     ChildEligibilityEvidence, DurableOrchestratorState, HierarchySnapshot, LeaseResource,
     ParentEligibilityEvidence, ParentRepairPolicy, ParentRepositoryTarget, ParentReviewFeedback,
     ProviderEvidenceBoundary, RecoveredRun, RecoveryRecord, RequiredMergeCommit,
-    RetryExhaustionRecord, RetryPendingRecord, TrackerBackend, WorkerAbortReason, WorkerBackend,
-    WorkerInterruptAcknowledgement, WorkerLaunch, WorkerStartRequest, WorkerUpdate,
+    RetryExhaustionRecord, RetryPendingRecord, TokenCounters, TrackerBackend, WorkerAbortReason,
+    WorkerBackend, WorkerInterruptAcknowledgement, WorkerLaunch, WorkerStartRequest, WorkerUpdate,
     WorkspaceBackend, parent_command_identity,
 };
 use crate::opensymphony_workflow::{Environment, ProcessEnvironment, ResolvedWorkflow};
@@ -453,6 +453,8 @@ pub(super) struct RuntimeTrackerBackend {
     /// Responses by credential and endpoint. GitHub does not count an
     /// authenticated request it answers with "not modified".
     github_responses: Mutex<HashMap<(Option<String>, String), CachedGitHubResponse>>,
+    /// When each unfinished check was first seen, by pull request and check ID.
+    github_pending_checks: Mutex<HashMap<String, HashMap<u64, TimestampMs>>>,
     /// Credentials not used for observation until the given time.
     github_blocked_until: HashMap<Option<String>, tokio::time::Instant>,
 }
@@ -725,6 +727,7 @@ pub(super) fn build_tracker_backend(
             .collect(),
         github_logins: AsyncMutex::new(HashMap::new()),
         github_responses: Mutex::new(HashMap::new()),
+        github_pending_checks: Mutex::new(HashMap::new()),
         github_blocked_until: HashMap::new(),
     })
 }
@@ -1351,11 +1354,13 @@ impl TrackerBackend for RuntimeTrackerBackend {
                     events,
                     checks: Watch::Unwatchable(why.to_owned()),
                     reviews: Watch::Unwatchable(why.to_owned()),
+                    partial: false,
                 });
             }
         };
         let mut observation = IssueObservation {
             events,
+            partial: true,
             ..IssueObservation::default()
         };
         let credential = repository.review_credential_env.clone();
@@ -1368,6 +1373,7 @@ impl TrackerBackend for RuntimeTrackerBackend {
         }
         let mut backoff = None;
         let mut watches = Vec::new();
+        let mut partial = false;
         let finished = timeout(GITHUB_OBSERVATION_TIMEOUT, async {
             // The newest pull requests are the ones still in play.
             for number in pull_requests
@@ -1379,6 +1385,7 @@ impl TrackerBackend for RuntimeTrackerBackend {
                     .github_pull_request_events(&api, number, repository)
                     .await;
                 observation.events.extend(observed.events);
+                partial |= observed.partial;
                 watches.push((observed.checks, observed.reviews));
                 if observed.backoff.is_some() {
                     backoff = observed.backoff;
@@ -1394,7 +1401,9 @@ impl TrackerBackend for RuntimeTrackerBackend {
             );
             backoff = Some(GITHUB_OBSERVATION_BACKOFF);
             watches.push((Watch::Unknown, Watch::Unknown));
+            partial = true;
         }
+        observation.partial = partial;
         if let Some((checks, reviews)) = watches
             .into_iter()
             .reduce(|left, right| (left.0.or(right.0), left.1.or(right.1)))
@@ -2174,15 +2183,25 @@ impl RuntimeTrackerBackend {
         let checks = observed.part(number, "check runs", checks, &mut checks_watch);
         let statuses = observed.part(number, "commit statuses", statuses, &mut checks_watch);
         let complete = checks.is_some() && statuses.is_some();
+        let now = TimestampMs::new(
+            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default(),
+        );
+        let checks = checks.map(|(_, mut runs)| {
+            if let Ok(mut seen) = self.github_pending_checks.lock() {
+                let seen = seen
+                    .entry(format!("{api_root}/{owner}/{name}/{number}"))
+                    .or_default();
+                remember_pending_checks(seen, &mut runs, now);
+            }
+            runs
+        });
         let (event, watch) = github_check_event(
             number,
             head,
-            &checks.unwrap_or_default().1,
+            &checks.unwrap_or_default(),
             &statuses.unwrap_or_default(),
             complete,
-            TimestampMs::new(
-                u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default(),
-            ),
+            now,
         );
         observed.events.extend(event);
         observed.checks = checks_watch.and(watch);
@@ -3333,6 +3352,8 @@ struct PullRequestObservation {
     events: Vec<ExternalEvent>,
     checks: Watch,
     reviews: Watch,
+    /// Something could not be read that may be readable later.
+    partial: bool,
     /// Set when GitHub asked for a pause.
     backoff: Option<Duration>,
 }
@@ -3369,6 +3390,7 @@ impl PullRequestObservation {
         if github_identity_refused(error) || matches!(error, LinearError::InvalidConfiguration(_)) {
             Watch::Unwatchable(format!("GitHub did not allow reading the {part}"))
         } else {
+            self.partial = true;
             Watch::Unknown
         }
     }
@@ -3525,6 +3547,22 @@ fn codex_approval_events(number: u64, reactions: &[GitHubReaction]) -> Vec<Exter
         .collect()
 }
 
+/// Note when each unfinished check was first seen, and forget the others.
+/// GitHub does not say when a check was queued.
+fn remember_pending_checks(
+    seen: &mut HashMap<u64, TimestampMs>,
+    runs: &mut [GitHubCheckRun],
+    now: TimestampMs,
+) {
+    let mut pending = HashMap::new();
+    for run in runs.iter_mut().filter(|run| run.status != "completed") {
+        let first_seen = seen.get(&run.id).copied().unwrap_or(now);
+        run.first_seen = Some(first_seen);
+        pending.insert(run.id, first_seen);
+    }
+    *seen = pending;
+}
+
 /// The result of the checks on one commit, and whether waiting for one makes
 /// sense. A failure counts at once. A pass counts when nothing is still
 /// running, ignoring checks that have been pending for too long to finish.
@@ -3551,7 +3589,7 @@ fn github_check_event(
     };
     for run in runs {
         if run.status != "completed" {
-            pending(time(run.started_at.as_ref().or(run.created_at.as_ref())));
+            pending(time(run.started_at.as_ref()).or(run.first_seen));
             continue;
         }
         let result = (run.id, time(run.completed_at.as_ref()));
@@ -3598,13 +3636,17 @@ fn github_check_event(
             event(
                 ExternalEventKind::ChecksFailed,
                 format!("failed:{ids}"),
-                at.into_iter().max(),
+                // The run ends with its last check, whatever its result.
+                at.into_iter().chain(times(&passed)).chain(given_up).max(),
             )
         };
         return (Some(event), Watch::Watched);
     }
     if running {
         return (None, Watch::Watched);
+    }
+    if !complete {
+        return (None, Watch::Unknown);
     }
     if passed.is_empty() {
         let why = if given_up.is_empty() {
@@ -3613,9 +3655,6 @@ fn github_check_event(
             "its checks have been pending for over six hours"
         };
         return (None, Watch::Unwatchable(why.to_owned()));
-    }
-    if !complete {
-        return (None, Watch::Unknown);
     }
     // Checks can be added after the first ones pass, so the result is
     // identified by what passed and not by the commit alone.
@@ -4451,6 +4490,9 @@ struct GitHubCheckRun {
     started_at: Option<String>,
     #[serde(default)]
     completed_at: Option<String>,
+    /// When OpenSymphony first saw this check unfinished.
+    #[serde(skip)]
+    first_seen: Option<TimestampMs>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -10534,18 +10576,33 @@ fn emit_codex_notification(
         summary: Some(activity.summary(&event)),
         payload: Some(event.raw.clone()),
     });
-    // Counters are cumulative per thread, so another thread's total must not
-    // replace this conversation's.
-    let own_thread =
-        thread_id.is_none() || event.thread_id.is_none() || event.thread_id.as_deref() == thread_id;
-    if own_thread && let Some(usage) = event.token_usage {
-        let _ = updates_tx.send(WorkerUpdate::TokenUsageUpdate {
-            worker_id: worker_id.clone(),
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cache_read_tokens: usage.cache_read_tokens,
-            total_tokens: usage.total_tokens,
-        });
+    // Counters are cumulative per thread. A helper thread that Codex started
+    // is counted under its own ID, so its total does not replace this one.
+    let helper_thread = event
+        .thread_id
+        .as_deref()
+        .filter(|event_thread| thread_id.is_some_and(|own| own != *event_thread));
+    if let Some(usage) = event.token_usage {
+        let update = match helper_thread {
+            None => Some(WorkerUpdate::TokenUsageUpdate {
+                worker_id: worker_id.clone(),
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cache_read_tokens: usage.cache_read_tokens,
+                total_tokens: usage.total_tokens,
+            }),
+            Some(helper) => ConversationId::new(helper).ok().map(|thread_id| {
+                WorkerUpdate::HelperTokenUsageUpdate {
+                    worker_id: worker_id.clone(),
+                    thread_id,
+                    total: codex_token_counters(usage),
+                    last: event.last_token_usage.map(codex_token_counters),
+                }
+            }),
+        };
+        if let Some(update) = update {
+            let _ = updates_tx.send(update);
+        }
     }
     if let Some(approval) = codex_approval_request_from_event(
         run.worker_id.as_str(),
@@ -10575,6 +10632,15 @@ fn emit_codex_notification(
         });
     }
     Some(event)
+}
+
+fn codex_token_counters(usage: CodexTokenUsage) -> TokenCounters {
+    TokenCounters {
+        input: usage.input_tokens,
+        cache_read: usage.cache_read_tokens,
+        output: usage.output_tokens,
+        total: usage.total_tokens,
+    }
 }
 
 fn codex_terminal_outcome(event: &NormalizedCodexEvent) -> Option<CodexTerminalOutcome> {
@@ -13718,7 +13784,7 @@ mod tests {
             )
             .expect("manifest should decode");
             // Cached input is part of input and reasoning is part of output,
-            // and another thread's counters are ignored.
+            // and another thread's counters are kept apart.
             assert_eq!(
                 (
                     manifest.input_tokens,
@@ -14024,6 +14090,115 @@ mod tests {
             None,
             "a pass is not guessed from partial results"
         );
+        assert_eq!(
+            github_check_event(7, "head", &[], &[], false, late),
+            (None, Watch::Unknown),
+            "unread checks are not missing checks"
+        );
+    }
+
+    /// The final result of a failed run is newer than its first failure.
+    #[test]
+    fn a_failed_run_ends_with_its_last_check() {
+        let at = |value: &str| github_event_time(value).expect("time");
+        let run = |id, conclusion: &str, completed: &str| GitHubCheckRun {
+            id,
+            status: "completed".to_owned(),
+            conclusion: Some(conclusion.to_owned()),
+            completed_at: Some(completed.to_owned()),
+            ..Default::default()
+        };
+        let runs = [
+            run(1, "failure", "2026-01-01T10:00:00Z"),
+            run(2, "success", "2026-01-01T10:10:00Z"),
+        ];
+        let now = at("2026-01-01T11:00:00Z");
+        let event = github_check_event(7, "head", &runs, &[], true, now).0;
+        let event = event.expect("event");
+        assert_eq!(event.id, "github:7:checks:head:failed:1");
+        assert_eq!(event.at, Some(at("2026-01-01T10:10:00Z")));
+    }
+
+    #[test]
+    fn a_check_without_a_start_time_expires_after_it_was_first_seen() {
+        let at = |value: &str| github_event_time(value).expect("time");
+        let queued = || GitHubCheckRun {
+            id: 2,
+            status: "queued".to_owned(),
+            ..Default::default()
+        };
+        let passed = GitHubCheckRun {
+            id: 1,
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+            completed_at: Some("2026-01-01T00:00:00Z".to_owned()),
+            ..Default::default()
+        };
+        let mut seen = HashMap::new();
+        let mut runs = [passed, queued()];
+        let mut observe = |now: TimestampMs| {
+            runs[1] = queued();
+            remember_pending_checks(&mut seen, &mut runs, now);
+            github_check_event(7, "head", &runs, &[], true, now).0
+        };
+        assert_eq!(observe(at("2026-01-01T00:00:00Z")), None);
+        assert_eq!(observe(at("2026-01-01T05:59:00Z")), None);
+        let event = observe(at("2026-01-01T06:00:00Z")).expect("the others passed");
+        assert_eq!(event.kind, ExternalEventKind::ChecksPassed);
+
+        runs[1].status = "completed".to_owned();
+        remember_pending_checks(&mut seen, &mut runs, at("2026-01-01T07:00:00Z"));
+        assert!(seen.is_empty(), "finished checks are forgotten");
+    }
+
+    #[test]
+    fn helper_thread_usage_is_reported_under_its_own_thread() {
+        let issue = sample_issue();
+        let run = RunAttempt::new(
+            WorkerId::new("worker").expect("worker id"),
+            issue.id.clone(),
+            issue.identifier.clone(),
+            PathBuf::from("/workspace"),
+            TimestampMs::new(1),
+            None,
+            8,
+        );
+        let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
+        let counts = |input: u64| {
+            serde_json::json!({
+                "inputTokens": input, "cachedInputTokens": 1, "outputTokens": 2,
+                "reasoningOutputTokens": 0, "totalTokens": input + 2
+            })
+        };
+        emit_codex_notification(
+            &updates_tx,
+            "worker",
+            &issue,
+            &run,
+            &mut CodexActivity::default(),
+            Some("own"),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": "helper",
+                    "turnId": "t",
+                    "tokenUsage": { "total": counts(50), "last": counts(10) }
+                }
+            }),
+        );
+        let updates = std::iter::from_fn(|| updates_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            !updates
+                .iter()
+                .any(|update| matches!(update, WorkerUpdate::TokenUsageUpdate { .. })),
+            "the worker's own total must not change"
+        );
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            WorkerUpdate::HelperTokenUsageUpdate { thread_id, total, last: Some(last), .. }
+                if thread_id.as_str() == "helper" && total.total == 52 && last.total == 12
+        )));
     }
 
     /// The scheduler keeps going while a checkout is being read.

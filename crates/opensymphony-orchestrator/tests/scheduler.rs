@@ -22,11 +22,11 @@ use crate::opensymphony_orchestrator::{
     ParentEligibilityEvidence, ParentRepairPolicy, RecoveredRun, RecoveryRecord, ReleaseReason,
     RequiredMergeCommit, RetryAttempt, RetryEntry, RetryExhaustionRecord, RetryPendingRecord,
     RetryReason, RuntimeStreamState, Scheduler, SchedulerConfig, SchedulerStatus, TimestampMs,
-    TrackerBackend, TrackerIssue, TrackerIssueBlocker, TrackerIssueState, TrackerIssueStateKind,
-    TrackerIssueStateSnapshot, TrackerIssueSummary, WorkerAbortReason, WorkerBackend, WorkerId,
-    WorkerInterruptAcknowledgement, WorkerLaunch, WorkerOutcomeKind, WorkerOutcomeRecord,
-    WorkerStartRequest, WorkerUpdate, WorkspaceBackend, WorkspaceKey, WorkspaceRecord,
-    decide_issue_route,
+    TokenCounters, TrackerBackend, TrackerIssue, TrackerIssueBlocker, TrackerIssueState,
+    TrackerIssueStateKind, TrackerIssueStateSnapshot, TrackerIssueSummary, WorkerAbortReason,
+    WorkerBackend, WorkerId, WorkerInterruptAcknowledgement, WorkerLaunch, WorkerOutcomeKind,
+    WorkerOutcomeRecord, WorkerStartRequest, WorkerUpdate, WorkspaceBackend, WorkspaceKey,
+    WorkspaceRecord, decide_issue_route,
 };
 use crate::opensymphony_workflow::RoutingConfig;
 use chrono::{TimeZone, Utc};
@@ -424,6 +424,8 @@ impl std::error::Error for FakeError {}
 
 #[derive(Default)]
 struct FakeTracker {
+    /// Observations miss events, as when GitHub cannot be read.
+    partial_observations: bool,
     active: Vec<TrackerIssue>,
     terminal: Vec<TrackerIssue>,
     states: HashMap<String, TrackerIssueStateSnapshot>,
@@ -473,6 +475,7 @@ impl TrackerBackend for FakeTracker {
                 events: self.external_events.clone(),
                 checks: self.watch.clone(),
                 reviews: self.watch.clone(),
+                partial: self.partial_observations,
             }),
         }
     }
@@ -4857,6 +4860,8 @@ async fn recovered_parent_is_stopped_and_reinserted_when_attachment_persistence_
             persist_durable_state_results: VecDeque::from([
                 Ok(()),
                 Ok(()),
+                Ok(()),
+                // Saving the launch before the worker is reattached.
                 Ok(()),
                 Err(FakeError {
                     message: "recovered attachment persistence failed".to_owned(),
@@ -12738,6 +12743,161 @@ async fn a_wait_adopts_the_first_state_confirmed_after_the_run() {
     sim.set_state("In Progress");
     sim.run_minutes(5).await;
     assert!(sim.launches() > 1, "a later move still ends the wait");
+}
+
+/// A provider outage hides events without undoing them.
+#[tokio::test]
+async fn an_event_that_was_hidden_by_an_outage_is_not_new() {
+    let mut sim = parked_after_one_run(WaitReason::Human).await;
+    // The provider's clock runs ahead, so only the ID shows it was handled.
+    sim.event("comment", ExternalEventKind::HumanFeedback);
+    sim.scheduler.tracker_mut().external_events[0].at = Some(ts(sim.now + 60 * MINUTE_MS));
+    sim.work = true;
+    sim.then_wait = Some(waiting_for(WaitReason::Human));
+    sim.run_minutes(5).await;
+    let launches = sim.launches();
+    assert_eq!(sim.wait_reason(), Some(WaitReason::Human));
+
+    let hidden = std::mem::take(&mut sim.scheduler.tracker_mut().external_events);
+    sim.scheduler.tracker_mut().partial_observations = true;
+    sim.run_minutes(5).await;
+    let tracker = sim.scheduler.tracker_mut();
+    tracker.external_events = hidden;
+    tracker.partial_observations = false;
+    sim.run_minutes(5).await;
+    assert_eq!(
+        sim.launches(),
+        launches,
+        "the comment already earned its run"
+    );
+}
+
+#[tokio::test]
+async fn helper_threads_count_toward_the_token_limit() {
+    let policy = DispatchPolicy {
+        max_tokens_per_issue: Some(1_000),
+        ..DispatchPolicy::default()
+    };
+    let mut sim = WaitSim::with_policy("In Progress", policy);
+    sim.tokens_per_run = 100;
+    sim.now += MINUTE_MS;
+    sim.scheduler.tick(ts(sim.now)).await.expect("launch");
+    let worker_id = sim.scheduler.worker().launches[0].run.worker_id.clone();
+    let counters = |total| TokenCounters {
+        input: total,
+        total,
+        ..TokenCounters::default()
+    };
+    // The first helper was forked from a thread that had used 5,000 tokens.
+    for (thread, total, last) in [
+        ("forked", 5_300, Some(300)),
+        ("forked", 5_500, Some(200)),
+        ("fresh", 450, None),
+    ] {
+        let update = WorkerUpdate::HelperTokenUsageUpdate {
+            worker_id: worker_id.clone(),
+            thread_id: ConversationId::new(thread).expect("thread id"),
+            total: counters(total),
+            last: last.map(counters),
+        };
+        sim.scheduler.worker_mut().updates.push_back(update);
+    }
+    sim.work = true;
+    sim.run_minutes(10).await;
+    let usage = sim.scheduler.snapshot(ts(sim.now)).issues[0].usage.clone();
+    assert_eq!(usage.expect("usage").total_tokens, 1_050);
+    assert_eq!(sim.launches(), 1);
+    assert_eq!(sim.wait_reason(), Some(WaitReason::BudgetExhausted));
+}
+
+/// The process dies after a launch was announced and before its result was
+/// saved, every time.
+#[tokio::test]
+async fn a_crash_during_every_launch_stops_at_the_limits() {
+    for (max_runs, reason) in [
+        (Some(3), WaitReason::BudgetExhausted),
+        (None, WaitReason::RepeatedFailures),
+    ] {
+        let mut sim = WaitSim::with_policy(
+            "In Progress",
+            DispatchPolicy {
+                max_runs_per_issue: max_runs,
+                ..DispatchPolicy::default()
+            },
+        );
+        sim.now += MINUTE_MS;
+        sim.scheduler.tick(ts(sim.now)).await.expect("launch");
+        for _ in 0..30 {
+            // The state saved just before the launch is all that is left.
+            let saved = sim
+                .scheduler
+                .workspace()
+                .persisted_durable_states
+                .iter()
+                .rev()
+                .find(|state| state["dispatch"]["lin-30"]["launching"] == true)
+                .cloned();
+            let Some(saved) = saved else {
+                break;
+            };
+            sim.scheduler.workspace_mut().durable_state = Some(saved);
+            sim.restart(false);
+            let worker_id = WorkerId::new("worker-crashed").expect("worker id");
+            let workspace = workspace_record("COE-30", "/tmp/crashed/COE-30");
+            let backend = sim.scheduler.workspace_mut();
+            backend
+                .records
+                .insert("lin-30".to_owned(), workspace.clone());
+            backend.recoveries.push(RecoveryRecord {
+                issue: normalized_issue("lin-30", "COE-30", "In Progress"),
+                workspace,
+                successful_run: false,
+                cancelled_run: false,
+                completed_run: false,
+                had_in_flight_run: true,
+                pending_retry: false,
+                normal_retry_count: 0,
+                retry_scheduled_at: None,
+                retry_due_at: None,
+                retry_reason: None,
+                retry_error: None,
+                harness_kind: Some("openhands_agent_server".to_owned()),
+                interrupt_reason: None,
+                recovered_run: Some(RecoveredRun {
+                    conversation: conversation(&worker_id),
+                    worker_id,
+                    normal_retry_count: 0,
+                    repository_binding: None,
+                }),
+            });
+            sim.now += MINUTE_MS;
+            sim.scheduler.tick(ts(sim.now)).await.expect("restart");
+        }
+        let limit = max_runs.unwrap_or(sim.config.dispatch.max_consecutive_failures.into());
+        assert_eq!(sim.launches() as u64, limit);
+        assert_eq!(sim.wait_reason(), Some(reason));
+        let usage = sim.scheduler.snapshot(ts(sim.now)).issues[0].usage.clone();
+        assert_eq!(usage.expect("usage").model_runs, limit);
+    }
+}
+
+#[tokio::test]
+async fn a_launch_that_cannot_be_saved_does_not_start() {
+    let mut sim = WaitSim::new("In Progress");
+    sim.scheduler.workspace_mut().persist_durable_state_results =
+        (0..20).map(|_| Err(FakeError::new("disk full"))).collect();
+    sim.now += MINUTE_MS;
+    let _ = sim.scheduler.tick(ts(sim.now)).await;
+    assert_eq!(sim.launches(), 0);
+    sim.scheduler
+        .workspace_mut()
+        .persist_durable_state_results
+        .clear();
+    sim.now += MINUTE_MS;
+    sim.scheduler.tick(ts(sim.now)).await.expect("tick");
+    assert_eq!(sim.launches(), 1);
+    let usage = sim.scheduler.snapshot(ts(sim.now)).issues[0].usage.clone();
+    assert_eq!(usage.expect("usage").model_runs, 1);
 }
 
 #[tokio::test]

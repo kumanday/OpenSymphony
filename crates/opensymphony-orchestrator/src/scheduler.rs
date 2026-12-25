@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::opensymphony_domain::{
-    ComponentHealthSnapshot, ConversationMetadata, DaemonSnapshot, DurationMs,
+    ComponentHealthSnapshot, ConversationId, ConversationMetadata, DaemonSnapshot, DurationMs,
     HarnessInterruptCommand, HarnessInterruptExpectedNextState, HarnessInterruptReason,
     HarnessInterruptStatus, HealthStatus, IdentifierError, IssueExecution, IssueId,
     IssueIdentifier, IssueObservation, IssueRef, IssueSnapshot, IssueState, IssueStateCategory,
@@ -39,7 +39,7 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use super::filter_issues_for_dispatch;
-use super::{DispatchPolicy, IssueDispatchLedger};
+use super::{DispatchPolicy, IssueDispatchLedger, TokenCounters};
 use super::{
     DurableOrchestratorState, HierarchyBlockedReason, HierarchySnapshot, LeaseRecord,
     LeaseResource, ParentAttemptRoot, ParentAttemptStatus, ParentCleanupReceipt,
@@ -446,6 +446,14 @@ pub enum WorkerUpdate {
         output_tokens: u64,
         cache_read_tokens: u64,
         total_tokens: u64,
+    },
+    /// Usage of another thread the harness started during this run.
+    HelperTokenUsageUpdate {
+        worker_id: WorkerId,
+        thread_id: ConversationId,
+        total: TokenCounters,
+        /// The most recent request alone.
+        last: Option<TokenCounters>,
     },
     Finished {
         worker_id: WorkerId,
@@ -5996,6 +6004,22 @@ where
         let Some(workspace) = current_execution.workspace().cloned() else {
             return Ok(());
         };
+        // Reattaching to a run that was cut short during its launch can start
+        // a new turn, so it needs the same permission as any other launch. An
+        // issue that is already parked has no run to reattach to.
+        let (interrupted_launch, parked) = self
+            .hierarchy_state
+            .dispatch
+            .get(issue_id)
+            .map_or((false, false), |ledger| {
+                (ledger.is_launching(), ledger.wait.is_some())
+            });
+        if (interrupted_launch || parked)
+            && !self.admit_model_run(current_execution.issue(), observed_at)
+        {
+            warn!(issue_id = %issue_id, "not reattaching a recovered worker to a parked issue");
+            return Ok(());
+        }
         let recovered_binding = recovered_run
             .repository_binding
             .clone()
@@ -6072,11 +6096,20 @@ where
                         .cloned()
                 }),
         };
+        if !route.dry_run {
+            self.hierarchy_state
+                .dispatch
+                .entry(issue_id.clone())
+                .or_insert_with(|| IssueDispatchLedger::new(observed_at));
+            self.persist_launch_intent(issue_id).await?;
+        }
         self.remove_execution(issue_id);
         let launch = match self.worker.recover_worker(start_request).await {
             Ok(launch) => launch,
             Err(error) => {
                 let detail = error.to_string();
+                let may_have_run = !route.dry_run && M::launch_may_have_run(&error);
+                self.record_failed_launch(issue_id, may_have_run, observed_at);
                 warn!(
                     issue_id = %issue_id,
                     error = %detail,
@@ -6092,12 +6125,31 @@ where
                 let execution = self
                     .resolve_finished_execution(execution, outcome, observed_at)
                     .await?;
+                if may_have_run {
+                    self.settle_model_run(&execution, WorkerOutcomeKind::Failed, observed_at)
+                        .await?;
+                }
                 self.insert_execution(issue_id.clone(), execution);
                 self.persist_retry_if_queued(issue_id).await?;
                 return Ok(());
             }
         };
         self.recovered_memory_issue_ids.remove(issue_id);
+        if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(issue_id) {
+            ledger.launch_ended();
+            if interrupted_launch {
+                let conversation = &launch.conversation;
+                ledger.conversation_attached(
+                    &conversation.conversation_id,
+                    conversation.fresh_conversation,
+                    conversation.input_tokens,
+                    conversation.cache_read_tokens,
+                    conversation.output_tokens,
+                    conversation.total_tokens,
+                );
+            }
+            self.hierarchy_state_dirty = true;
+        }
         execution = execution.start_running(
             observed_at,
             effective_stall_timeout(self.config.stall_timeout_ms),
@@ -6379,6 +6431,16 @@ where
         {
             return false;
         }
+        let state = normalized_state_name(&issue.state.name);
+        if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue.id)
+            && ledger.count_interrupted_launch(&state, observed_at, &self.config.dispatch)
+        {
+            warn!(
+                issue = %issue.identifier,
+                "counting a launch that was interrupted by a restart as a failed run"
+            );
+            self.hierarchy_state_dirty = true;
+        }
         let repair_cycle = self.parent_repair_cycle(&issue.id);
         // Parent controllers own harness reconciliation runs.
         if repair_cycle.is_none()
@@ -6390,7 +6452,6 @@ where
         {
             return true;
         }
-        let state = normalized_state_name(&issue.state.name);
         let ledger = self
             .hierarchy_state
             .dispatch
@@ -6512,6 +6573,38 @@ where
                 return;
             };
             ledger.settle(content, &self.config.dispatch);
+            self.hierarchy_state_dirty = true;
+        }
+    }
+
+    /// Save that a worker is about to start, so that a crash before the result
+    /// is saved still counts the launch.
+    async fn persist_launch_intent(&mut self, issue_id: &IssueId) -> Result<(), SchedulerError> {
+        let Some(ledger) = self.hierarchy_state.dispatch.get_mut(issue_id) else {
+            return Ok(());
+        };
+        ledger.launch_begins();
+        let persisted = self.persist_orchestrator_state().await;
+        if persisted.is_err()
+            && let Some(ledger) = self.hierarchy_state.dispatch.get_mut(issue_id)
+        {
+            ledger.launch_ended();
+        }
+        persisted
+    }
+
+    fn record_failed_launch(
+        &mut self,
+        issue_id: &IssueId,
+        may_have_run: bool,
+        observed_at: TimestampMs,
+    ) {
+        if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(issue_id) {
+            if may_have_run {
+                ledger.run_started(observed_at);
+            } else {
+                ledger.launch_ended();
+            }
             self.hierarchy_state_dirty = true;
         }
     }
@@ -7083,6 +7176,9 @@ where
 
             if !normalized.sub_issues.is_empty() && !start_request.route.dry_run {
                 let previous_state = self.hierarchy_state.clone();
+                if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue_id) {
+                    ledger.launch_begins();
+                }
                 let input_version = self
                     .hierarchy_state
                     .parent_integrations
@@ -7129,6 +7225,14 @@ where
                     }
                     continue;
                 }
+            } else if !start_request.route.dry_run
+                && let Err(error) = self.persist_launch_intent(&issue_id).await
+            {
+                self.insert_execution(issue_id.clone(), unclaimed_execution);
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
             }
 
             if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue_id)
@@ -7284,12 +7388,7 @@ where
                     let may_have_run =
                         !start_request.route.dry_run && M::launch_may_have_run(&error);
                     warn!(issue_id = %issue_id, error = %detail, "failed to launch scheduler worker");
-                    if may_have_run
-                        && let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue_id)
-                    {
-                        ledger.run_started(observed_at);
-                        self.hierarchy_state_dirty = true;
-                    }
+                    self.record_failed_launch(&issue_id, may_have_run, observed_at);
                     if !execution.issue().sub_issues.is_empty()
                         && let Some(snapshot) = self.hierarchy_state.hierarchy.get_mut(&issue_id)
                     {
@@ -7847,6 +7946,28 @@ where
                             self.hierarchy_state_dirty = true;
                         }
                     }
+                }
+                WorkerUpdate::HelperTokenUsageUpdate {
+                    worker_id,
+                    thread_id,
+                    total,
+                    last,
+                } => {
+                    let Some(issue_id) = self
+                        .worker_metadata
+                        .get(&worker_id)
+                        .map(|metadata| metadata.issue_id.clone())
+                    else {
+                        continue;
+                    };
+                    self.hierarchy_state
+                        .dispatch
+                        .entry(issue_id)
+                        .or_insert_with(|| {
+                            IssueDispatchLedger::new(datetime_to_timestamp(Utc::now()))
+                        })
+                        .record_helper_usage(&thread_id, total, last);
+                    self.hierarchy_state_dirty = true;
                 }
             }
         }

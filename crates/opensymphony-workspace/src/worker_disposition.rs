@@ -131,6 +131,11 @@ pub fn workspace_progress_fingerprint(workspace: &Path) -> Option<String> {
     if checkouts.is_empty() {
         return None;
     }
+    let mut index = 0;
+    while let Some(checkout) = checkouts.get(index).cloned() {
+        checkouts.extend(submodules(&checkout)?);
+        index += 1;
+    }
     checkouts.sort();
     let mut hasher = Sha256::new();
     let mut content_budget = MAX_UNTRACKED_CONTENT_BYTES;
@@ -178,6 +183,38 @@ pub fn workspace_progress_fingerprint(workspace: &Path) -> Option<String> {
         }
     }
     Some(format!("{:x}", hasher.finalize()))
+}
+
+/// The initialized submodules of a checkout. The commands above report a
+/// submodule's commit but not the uncommitted work inside it.
+fn submodules(checkout: &Path) -> Option<Vec<PathBuf>> {
+    let entries = git(
+        checkout,
+        &[
+            "ls-files",
+            "--stage",
+            "-z",
+            "--",
+            ".",
+            ":(exclude).opensymphony",
+        ],
+    )?;
+    let root = fs::canonicalize(checkout).ok()?;
+    Some(
+        entries
+            .split(|byte| *byte == 0)
+            .filter(|entry| entry.starts_with(b"160000 "))
+            .filter_map(|entry| {
+                let name = entry.splitn(2, |byte| *byte == b'\t').nth(1)?;
+                let path = checkout.join(std::str::from_utf8(name).ok()?);
+                // The index is agent-controlled: do not follow links out of
+                // the checkout, or back to it.
+                let inside =
+                    fs::canonicalize(&path).ok()? == root.join(path.strip_prefix(checkout).ok()?);
+                (inside && path != checkout && path.join(".git").exists()).then_some(path)
+            })
+            .collect(),
+    )
 }
 
 /// Hash the size, and the content while the budget lasts. Links are not
@@ -336,6 +373,65 @@ mod tests {
             take_worker_disposition(Path::new("/nonexistent/disposition.json")),
             Ok(None)
         ));
+    }
+
+    #[test]
+    fn fingerprint_follows_uncommitted_work_in_submodules() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let run = |root: &Path, arguments: &[&str]| {
+            let settings = [
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "protocol.file.allow=always",
+            ];
+            assert!(git(root, &[&settings[..], arguments].concat()).is_some());
+        };
+        let create = |name: &str| {
+            let root = directory.path().join(name);
+            fs::create_dir(&root).expect("mkdir");
+            run(&root, &["init", "-q"]);
+            fs::write(root.join("a"), "1").expect("write");
+            run(&root, &["add", "a"]);
+            run(&root, &["commit", "-qm", "one"]);
+            root
+        };
+        let add = |root: &Path, source: &Path, name: &str| {
+            let source = source.to_str().expect("path");
+            run(root, &["submodule", "--quiet", "add", source, name]);
+            run(root, &["commit", "-qm", "submodule"]);
+        };
+        let (inner, middle, outer) = (create("inner"), create("middle"), create("outer"));
+        add(&middle, &inner, "inner");
+        add(&outer, &middle, "libs/middle");
+        let update = ["submodule", "--quiet", "update", "--init", "--recursive"];
+        run(&outer, &update);
+
+        let mut last = workspace_progress_fingerprint(&outer);
+        assert!(last.is_some());
+        for (file, content) in [
+            ("libs/middle/a", "2"),
+            ("libs/middle/new", "1"),
+            ("libs/middle/inner/a", "2"),
+            ("libs/middle/inner/new", "1"),
+        ] {
+            fs::write(outer.join(file), content).expect("write");
+            let next = workspace_progress_fingerprint(&outer);
+            assert!(next.is_some());
+            assert_ne!(next, last, "{file}");
+            last = next;
+        }
+        assert_eq!(workspace_progress_fingerprint(&outer), last);
+
+        // A submodule path that links elsewhere is not followed.
+        fs::remove_dir_all(outer.join("libs/middle")).expect("remove");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&inner, outer.join("libs/middle")).expect("link");
+            assert_eq!(submodules(&outer), Some(Vec::new()));
+        }
     }
 
     #[test]

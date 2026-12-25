@@ -30,7 +30,8 @@ waiting states or reported waits. Each repair, and each round of requested
 changes, ends any earlier wait and starts the no-progress and failure counts
 again. Run and token totals carry over.
 
-After a run ends, OpenSymphony compares the workspace in the background. The
+After a run ends, OpenSymphony compares the workspace in the background,
+including uncommitted work in initialized Git submodules. The
 issue's next run waits for the result. Other issues are not held up.
 
 OpenSymphony checks parked issues itself through the Linear and GitHub APIs. It
@@ -70,7 +71,9 @@ changed.
 A failed check counts at once. Further failures while other checks are still
 running do not count separately, but the final result does. Checks pass when
 none has failed and none is still running. A check pending for over six hours is
-ignored, because GitHub ends its own jobs after six hours.
+ignored, because GitHub ends its own jobs after six hours. For a queued check
+without a start time, the six hours begin when OpenSymphony first sees it, and
+begin again after a restart.
 
 ### Waits OpenSymphony cannot watch
 
@@ -141,7 +144,14 @@ only if workers must run in every active state.
 Failures before a turn starts, such as a missing Codex binary, retry with
 backoff and do not count toward `max_consecutive_failures`. A launch that fails
 after the harness accepted the turn, or that times out, counts as a run because
-it may have used tokens.
+it may have used tokens. So does one where the reply to the start request is
+lost.
+
+OpenSymphony saves each launch before starting the worker. If the save fails,
+the worker does not start and OpenSymphony tries again. If the process stops
+before the launch result is saved, the next start counts that launch as a failed
+run and checks the limits before it resumes the work. A process that keeps
+crashing during launch therefore stops at the same limits.
 
 ## Service tiers
 
@@ -194,6 +204,11 @@ and adds only the increase to the issue's totals. Cached input is part of input,
 and reasoning is part of output. Tokens a conversation used before OpenSymphony
 started tracking the issue are not charged to it. If the earlier total is
 unknown, the first report after the upgrade sets the starting point.
+
+Helper threads that Codex starts during a run count toward the issue's totals
+and the token limit when Codex reports their usage. A helper forked from another
+thread starts with that thread's total, so OpenSymphony charges only the usage
+since the fork.
 
 Codex leaves the tokens it spends compacting a conversation out of its running
 total. In one long recorded thread the total was 0.34% too low for that reason.

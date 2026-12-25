@@ -45,11 +45,11 @@ impl Default for DispatchPolicy {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct TokenCounters {
-    input: u64,
-    cache_read: u64,
-    output: u64,
-    total: u64,
+pub struct TokenCounters {
+    pub input: u64,
+    pub cache_read: u64,
+    pub output: u64,
+    pub total: u64,
 }
 
 /// A finished run whose effect on the workspace is still being determined.
@@ -99,6 +99,10 @@ pub struct IssueDispatchLedger {
     /// an unfinished one is not restored.
     #[serde(skip)]
     unsettled_baseline: Option<(TimestampMs, String)>,
+    /// Set and saved before a worker is started, and cleared once the result
+    /// is known. Still set after a restart, it means that OpenSymphony stopped
+    /// in between and a turn may have run.
+    launching: bool,
     pub usage: IssueUsage,
     /// Last cumulative provider counters seen per conversation.
     conversation_counters: BTreeMap<ConversationId, TokenCounters>,
@@ -198,9 +202,40 @@ impl IssueDispatchLedger {
 
     /// Called when a run is launched: everything visible now is its input.
     pub fn run_started(&mut self, now: TimestampMs) {
+        self.launching = false;
         self.baseline_at = now;
         self.last_run_finished_at = None;
         self.usage.model_runs = self.usage.model_runs.saturating_add(1);
+    }
+
+    /// Called, and saved, before a worker is started or reattached.
+    pub fn launch_begins(&mut self) {
+        self.launching = true;
+    }
+
+    /// The launch started no new turn.
+    pub fn launch_ended(&mut self) {
+        self.launching = false;
+    }
+
+    pub fn is_launching(&self) -> bool {
+        self.launching
+    }
+
+    /// Count a launch that a restart cut short as a failed run, because its
+    /// turn may have used tokens. Returns whether there was one.
+    pub fn count_interrupted_launch(
+        &mut self,
+        state: &str,
+        now: TimestampMs,
+        policy: &DispatchPolicy,
+    ) -> bool {
+        if !std::mem::take(&mut self.launching) {
+            return false;
+        }
+        self.usage.model_runs = self.usage.model_runs.saturating_add(1);
+        self.record_failure(state, now, policy);
+        true
     }
 
     pub fn needs_progress_baseline(&self) -> bool {
@@ -287,12 +322,7 @@ impl IssueDispatchLedger {
             self.failed_runs = 0;
         }
         if outcome != WorkerOutcomeKind::Succeeded {
-            self.failed_runs = self.failed_runs.saturating_add(1);
-            if self.failed_runs >= policy.max_consecutive_failures {
-                self.admitted = false;
-                let detail = format!("{} consecutive failed runs", self.failed_runs);
-                self.park(WaitReason::RepeatedFailures, detail, state, now, None);
-            }
+            self.record_failure(state, now, policy);
             return;
         }
         // A wake time that has already passed means the work is due now.
@@ -354,19 +384,32 @@ impl IssueDispatchLedger {
         }
     }
 
+    fn record_failure(&mut self, state: &str, now: TimestampMs, policy: &DispatchPolicy) {
+        self.failed_runs = self.failed_runs.saturating_add(1);
+        if self.failed_runs >= policy.max_consecutive_failures {
+            self.admitted = false;
+            let detail = format!("{} consecutive failed runs", self.failed_runs);
+            self.park(WaitReason::RepeatedFailures, detail, state, now, None);
+        }
+    }
+
     /// Apply an observation to a parked issue. Returns true when it wakes.
     pub fn observe(&mut self, observation: &IssueObservation, now: TimestampMs) -> bool {
         let events = &observation.events;
         let Some(reason) = self.wait.as_ref().map(|wait| wait.reason) else {
             return false;
         };
-        let present = events
-            .iter()
-            .map(|event| event.id.as_str())
-            .collect::<BTreeSet<_>>();
-        self.handled_events
-            .retain(|id| present.contains(id.as_str()));
-        if std::mem::take(&mut self.untimed_baseline_pending) {
+        if !observation.partial {
+            let present = events
+                .iter()
+                .map(|event| event.id.as_str())
+                .collect::<BTreeSet<_>>();
+            self.handled_events
+                .retain(|id| present.contains(id.as_str()));
+        }
+        if self.untimed_baseline_pending {
+            // What a partial observation missed belongs to the baseline too.
+            self.untimed_baseline_pending = observation.partial;
             self.handled_events.extend(
                 events
                     .iter()
@@ -481,6 +524,34 @@ impl IssueDispatchLedger {
         self.conversation_counters
             .entry(conversation.clone())
             .or_insert(baseline);
+    }
+
+    /// Add the usage of a helper thread the harness started itself. A forked
+    /// thread starts with its parent's total, so a thread not seen before is
+    /// charged from its latest request on.
+    pub fn record_helper_usage(
+        &mut self,
+        thread: &ConversationId,
+        total: TokenCounters,
+        last: Option<TokenCounters>,
+    ) {
+        self.conversation_counters
+            .entry(thread.clone())
+            .or_insert_with(|| {
+                last.map_or_else(TokenCounters::default, |last| TokenCounters {
+                    input: total.input.saturating_sub(last.input),
+                    cache_read: total.cache_read.saturating_sub(last.cache_read),
+                    output: total.output.saturating_sub(last.output),
+                    total: total.total.saturating_sub(last.total),
+                })
+            });
+        self.record_usage(
+            thread,
+            total.input,
+            total.cache_read,
+            total.output,
+            total.total,
+        );
     }
 
     /// Fold a cumulative per-conversation counter into the issue totals.
