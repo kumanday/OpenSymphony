@@ -449,9 +449,27 @@ pub(super) struct RuntimeTrackerBackend {
     terminal_states: HashSet<String>,
     /// Login behind each review credential, looked up once.
     github_logins: AsyncMutex<HashMap<Option<String>, Option<String>>>,
+    /// Responses by credential and endpoint. GitHub does not count an
+    /// authenticated request it answers with "not modified".
+    github_responses: Mutex<HashMap<(Option<String>, String), CachedGitHubResponse>>,
+    /// Credentials not used for observation until the given time.
+    github_blocked_until: HashMap<Option<String>, tokio::time::Instant>,
+}
+
+#[derive(Clone)]
+struct CachedGitHubResponse {
+    etag: String,
+    body: Arc<str>,
 }
 
 const GITHUB_ELIGIBILITY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Shorter than the scheduler's own limit, so tracker feedback still counts
+/// when GitHub does not answer.
+const GITHUB_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(6);
+const GITHUB_OBSERVATION_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_GITHUB_OBSERVATION_BACKOFF: Duration = Duration::from_secs(3_600);
+const MAX_CACHED_GITHUB_RESPONSES: usize = 512;
+const MAX_CACHED_GITHUB_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct ActiveConversationStorePreparation {
@@ -702,6 +720,8 @@ pub(super) fn build_tracker_backend(
             .map(|state| normalized_state_name(state))
             .collect(),
         github_logins: AsyncMutex::new(HashMap::new()),
+        github_responses: Mutex::new(HashMap::new()),
+        github_blocked_until: HashMap::new(),
     })
 }
 
@@ -1337,22 +1357,51 @@ impl TrackerBackend for RuntimeTrackerBackend {
             .chain(&issue.pr_url)
             .filter_map(|url| github_pull_number(url, repository))
             .collect::<BTreeSet<_>>();
-        // The newest pull requests are the ones still in play.
-        for number in pull_requests
-            .into_iter()
-            .rev()
-            .take(MAX_OBSERVED_PULL_REQUESTS)
+        let credential = repository.review_credential_env.clone();
+        if self
+            .github_blocked_until
+            .get(&credential)
+            .is_some_and(|until| *until > tokio::time::Instant::now())
         {
-            match self.github_pull_request_events(number, repository).await {
-                Ok(observed) => events.extend(observed),
-                // Tracker feedback still counts while GitHub is unreachable.
-                Err(error) => tracing::warn!(
-                    issue = %issue.identifier,
-                    pull_request = number,
-                    %error,
-                    "failed to observe the pull request of a parked issue"
-                ),
+            return Ok(events);
+        }
+        let mut backoff = None;
+        let observation = timeout(GITHUB_OBSERVATION_TIMEOUT, async {
+            // The newest pull requests are the ones still in play.
+            for number in pull_requests
+                .into_iter()
+                .rev()
+                .take(MAX_OBSERVED_PULL_REQUESTS)
+            {
+                match self.github_pull_request_events(number, repository).await {
+                    Ok(observed) => events.extend(observed),
+                    // Tracker feedback still counts while GitHub is unreachable.
+                    Err(error) => {
+                        tracing::warn!(
+                            issue = %issue.identifier,
+                            pull_request = number,
+                            %error,
+                            "failed to observe the pull request of a parked issue"
+                        );
+                        if error.is_rate_limited() {
+                            backoff = Some(github_observation_backoff(error.retry_after()));
+                            break;
+                        }
+                    }
+                }
             }
+        })
+        .await;
+        if observation.is_err() {
+            tracing::warn!(
+                issue = %issue.identifier,
+                "timed out observing the pull requests of a parked issue"
+            );
+            backoff = Some(GITHUB_OBSERVATION_BACKOFF);
+        }
+        if let Some(backoff) = backoff {
+            self.github_blocked_until
+                .insert(credential, tokio::time::Instant::now() + backoff);
         }
         Ok(events)
     }
@@ -2040,7 +2089,7 @@ impl RuntimeTrackerBackend {
             self.github_commit_statuses(&api_root, &owner, &name, head, repository),
         );
         let author = pull.user.and_then(|user| user.login);
-        let worker_logins = [author, own_login]
+        let worker_logins = [author, own_login?]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
@@ -2056,27 +2105,32 @@ impl RuntimeTrackerBackend {
         Ok(events)
     }
 
-    /// `None` when the credential is absent or cannot be resolved to a user.
+    /// `None` when the credential is absent or does not belong to a user.
+    /// Temporary failures are errors: without the login, the worker's own
+    /// comments would look like feedback.
     async fn github_own_login(
         &self,
         api_root: &str,
         repository: &CheckoutRepository,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, LinearError> {
         if repository.review_credential_env.is_none() && self.github_token.is_none() {
-            return None;
+            return Ok(None);
         }
         let mut logins = self.github_logins.lock().await;
         let key = repository.review_credential_env.clone();
         if let Some(login) = logins.get(&key) {
-            return login.clone();
+            return Ok(login.clone());
         }
-        let login = self
+        let login = match self
             .github_get_json::<GitHubReviewUser>(&format!("{api_root}/user"), repository)
             .await
-            .ok()
-            .and_then(|user| user.login);
+        {
+            Ok(user) => user.login,
+            Err(error) if github_identity_refused(&error) => None,
+            Err(error) => return Err(error),
+        };
         logins.insert(key, login.clone());
-        login
+        Ok(login)
     }
 
     fn checkout_policy(
@@ -2410,6 +2464,18 @@ impl RuntimeTrackerBackend {
         if !configured_token.is_empty() {
             request = request.bearer_auth(configured_token);
         }
+        let cache_key = (
+            repository.review_credential_env.clone(),
+            endpoint.to_owned(),
+        );
+        let cached = self
+            .github_responses
+            .lock()
+            .ok()
+            .and_then(|responses| responses.get(&cache_key).cloned());
+        if let Some(cached) = cached.as_ref() {
+            request = request.header(reqwest::header::IF_NONE_MATCH, &cached.etag);
+        }
         let response = request
             .send()
             .await
@@ -2417,11 +2483,32 @@ impl RuntimeTrackerBackend {
         let status = response.status();
         let retry_after = github_retry_after(response.headers());
         let headers_indicate_rate_limit = github_headers_indicate_rate_limit(response.headers());
-        let response_body = response
-            .text()
-            .await
-            .map_err(|error| LinearError::Request(Box::new(error)))?;
-        if !status.is_success() {
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|etag| etag.to_str().ok())
+            .map(str::to_owned);
+        let response_body: Arc<str> = match cached {
+            Some(cached) if status == reqwest::StatusCode::NOT_MODIFIED => cached.body,
+            _ => response
+                .text()
+                .await
+                .map_err(|error| LinearError::Request(Box::new(error)))?
+                .into(),
+        };
+        if status.is_success()
+            && let Some(etag) = etag
+            && response_body.len() <= MAX_CACHED_GITHUB_RESPONSE_BYTES
+            && let Ok(mut responses) = self.github_responses.lock()
+        {
+            // Entries for finished pull requests are never asked for again.
+            if responses.len() >= MAX_CACHED_GITHUB_RESPONSES {
+                responses.clear();
+            }
+            let body = Arc::clone(&response_body);
+            responses.insert(cache_key, CachedGitHubResponse { etag, body });
+        }
+        if !status.is_success() && status != reqwest::StatusCode::NOT_MODIFIED {
             let rate_limited = headers_indicate_rate_limit
                 || response_body.to_ascii_lowercase().contains("rate limit")
                 || response_body
@@ -3338,7 +3425,22 @@ fn github_check_event(
         .filter_map(github_event_time)
         .max();
     let (kind, result) = if failed.is_empty() {
-        (ExternalEventKind::ChecksPassed, "passed".to_owned())
+        // Checks can be added after the first ones pass, so the result is
+        // identified by what passed and not by the commit alone.
+        let mut passed = runs
+            .iter()
+            .map(|run| run.id)
+            .chain(statuses.iter().map(|status| status.id))
+            .collect::<Vec<_>>();
+        passed.sort_unstable();
+        let mut hasher = Sha256::new();
+        for id in passed {
+            hasher.update(id.to_be_bytes());
+        }
+        (
+            ExternalEventKind::ChecksPassed,
+            format!("passed:{:x}", hasher.finalize()),
+        )
     } else {
         (
             ExternalEventKind::ChecksFailed,
@@ -3455,6 +3557,22 @@ fn github_provider_evidence_timestamp_ms(value: &str) -> Option<TimestampMs> {
     // starting later in the same second is ambiguous and must remain fenced
     // instead of being allowed to reuse a prior merge.
     github_timestamp_ms(value)
+}
+
+fn github_observation_backoff(retry_after: Option<Duration>) -> Duration {
+    retry_after
+        .unwrap_or_default()
+        .clamp(GITHUB_OBSERVATION_BACKOFF, MAX_GITHUB_OBSERVATION_BACKOFF)
+}
+
+/// GitHub answered that this credential has no user, as for app tokens.
+fn github_identity_refused(error: &LinearError) -> bool {
+    !error.is_rate_limited()
+        && matches!(
+            error,
+            LinearError::HttpStatus { status, .. }
+                if matches!(status.as_u16(), 401 | 403 | 404)
+        )
 }
 
 fn github_headers_indicate_rate_limit(headers: &reqwest::header::HeaderMap) -> bool {
@@ -4796,7 +4914,8 @@ impl WorkspaceBackend for RuntimeWorkspaceBackend {
         let fingerprint = tokio::task::spawn_blocking(move || {
             crate::opensymphony_workspace::workspace_progress_fingerprint(&path)
         });
-        // A huge checkout must not hold up scheduling.
+        // A huge checkout must not hold up scheduling. Its progress is then
+        // unknown, which does not count as a run without progress.
         timeout(PROGRESS_FINGERPRINT_TIMEOUT, fingerprint)
             .await
             .ok()?
@@ -4811,7 +4930,7 @@ impl WorkspaceBackend for RuntimeWorkspaceBackend {
         let path = workspace
             .path
             .join(crate::opensymphony_workspace::WORKER_DISPOSITION_PATH);
-        match crate::opensymphony_workspace::take_worker_disposition(&path, chrono::Utc::now()) {
+        match crate::opensymphony_workspace::take_worker_disposition(&path) {
             Ok(disposition) => disposition,
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "ignored an invalid worker disposition");
@@ -8869,6 +8988,7 @@ async fn try_run_codex_stdio_issue(
                     route,
                     &manifest,
                     profile,
+                    fresh_conversation,
                 )),
                 started_at: run_manifest.started_at.map(datetime_to_timestamp_ms),
             });
@@ -8949,40 +9069,12 @@ async fn try_run_codex_stdio_issue(
         &stderr_tail,
     )
     .await?;
-    let turn_start_response = read_response_line(
-        &mut reader,
-        turn_start.request.id,
-        updates_tx,
-        &run.worker_id.to_string(),
-        issue,
-        run,
-        &mut read_state,
-    )
-    .await
-    .map_err(|error| with_codex_stderr(error, &stderr_tail))?;
-    update_codex_conversation_manifest(
-        workspace_manager,
-        workspace,
-        &mut manifest,
-        prompt_kind,
-        fresh_conversation,
-        route,
-    )
-    .await
-    .map_err(|error| {
-        codex_lifecycle_error(
-            issue,
-            Some(&conversation_id),
-            "turn/start manifest update",
-            with_codex_stderr(error, &stderr_tail),
-        )
-    })?;
-    let turn_id = match codex_turn_id_from_start_response(&turn_start_response)
-        .or_else(|| read_state.pending_turn_id.take())
-    {
-        Some(turn_id) => turn_id,
-        None => read_until_codex_turn_id(
+    // Codex may already be working on the turn, so any failure from here on is
+    // a failed run rather than a failed launch, unless Codex refused the turn.
+    let started = async {
+        let turn_start_response = read_response_line(
             &mut reader,
+            turn_start.request.id,
             updates_tx,
             &run.worker_id.to_string(),
             issue,
@@ -8990,36 +9082,92 @@ async fn try_run_codex_stdio_issue(
             &mut read_state,
         )
         .await
-        .map_err(|error| with_codex_stderr(error, &stderr_tail))?,
-    };
-    persist_codex_turn_id(workspace_manager, workspace, &mut manifest, &turn_id)
-        .await
-        .map_err(|error| {
-            codex_lifecycle_error(
-                issue,
-                Some(&conversation_id),
-                "turn/start turn id persistence",
-                with_codex_stderr(error, &stderr_tail),
-            )
-        })?;
-    if !recovered_active_turn {
-        persist_codex_run_started(
+        .map_err(|error| with_codex_stderr(error, &stderr_tail))?;
+        update_codex_conversation_manifest(
             workspace_manager,
             workspace,
-            run_manifest,
-            &conversation_id,
+            &mut manifest,
             prompt_kind,
+            fresh_conversation,
+            route,
         )
         .await
         .map_err(|error| {
             codex_lifecycle_error(
                 issue,
                 Some(&conversation_id),
-                "run status persistence",
+                "turn/start manifest update",
                 with_codex_stderr(error, &stderr_tail),
             )
         })?;
+        let turn_id = match codex_turn_id_from_start_response(&turn_start_response)
+            .or_else(|| read_state.pending_turn_id.take())
+        {
+            Some(turn_id) => turn_id,
+            None => read_until_codex_turn_id(
+                &mut reader,
+                updates_tx,
+                &run.worker_id.to_string(),
+                issue,
+                run,
+                &mut read_state,
+            )
+            .await
+            .map_err(|error| with_codex_stderr(error, &stderr_tail))?,
+        };
+        persist_codex_turn_id(workspace_manager, workspace, &mut manifest, &turn_id)
+            .await
+            .map_err(|error| {
+                codex_lifecycle_error(
+                    issue,
+                    Some(&conversation_id),
+                    "turn/start turn id persistence",
+                    with_codex_stderr(error, &stderr_tail),
+                )
+            })?;
+        if !recovered_active_turn {
+            persist_codex_run_started(
+                workspace_manager,
+                workspace,
+                run_manifest,
+                &conversation_id,
+                prompt_kind,
+            )
+            .await
+            .map_err(|error| {
+                codex_lifecycle_error(
+                    issue,
+                    Some(&conversation_id),
+                    "run status persistence",
+                    with_codex_stderr(error, &stderr_tail),
+                )
+            })?;
+        }
+        Ok::<_, String>(turn_id)
     }
+    .await;
+    let conversation = codex_conversation_metadata(
+        conversation_id.clone(),
+        route,
+        &manifest,
+        profile,
+        fresh_conversation,
+    );
+    let turn_id = match started {
+        Ok(turn_id) => turn_id,
+        Err(error) => {
+            if !read_state.request_rejected {
+                persist_codex_usage(workspace_manager, workspace, &mut manifest, &read_state).await;
+                if let Some(sender) = launch_tx.take() {
+                    let _ = sender.send(LaunchReport::Conversation {
+                        conversation: Box::new(conversation),
+                        started_at: run_manifest.started_at.map(datetime_to_timestamp_ms),
+                    });
+                }
+            }
+            return Err(error);
+        }
+    };
     let _interrupt_registration = register_codex_interrupt_channel(
         codex_interrupts,
         conversation_id.clone(),
@@ -9035,12 +9183,7 @@ async fn try_run_codex_stdio_issue(
     )?;
     if let Some(sender) = launch_tx.take() {
         let _ = sender.send(LaunchReport::Conversation {
-            conversation: Box::new(codex_conversation_metadata(
-                conversation_id.clone(),
-                route,
-                &manifest,
-                profile,
-            )),
+            conversation: Box::new(conversation),
             started_at: run_manifest.started_at.map(datetime_to_timestamp_ms),
         });
         if let Some(grants) = fresh_conversation_grants.as_ref() {
@@ -9957,6 +10100,8 @@ struct CodexReadState {
     authorized_tier: Option<ServiceTier>,
     thread_id: Option<String>,
     usage: Option<CodexTokenUsage>,
+    /// Codex answered the last request with an error.
+    request_rejected: bool,
 }
 
 impl CodexReadState {
@@ -10043,8 +10188,9 @@ async fn read_response_line(
         let value: serde_json::Value = serde_json::from_str(&line)
             .map_err(|source| format!("invalid Codex JSON: {source}"))?;
         if codex_response_id_matches(&value, request_id) {
-            reject_codex_json_rpc_error(request_id, &value)?;
-            return Ok(value);
+            let accepted = reject_codex_json_rpc_error(request_id, &value);
+            read_state.request_rejected = accepted.is_err();
+            return accepted.map(|()| value);
         }
         if let Some(event) = emit_codex_notification(
             updates_tx,
@@ -10623,6 +10769,7 @@ fn codex_conversation_metadata(
     route: &crate::opensymphony_orchestrator::HarnessRouteDecision,
     manifest: &IssueConversationManifest,
     profile: ExecutionProfile,
+    fresh_conversation: bool,
 ) -> ConversationMetadata {
     let summary = format!("{}; {}", route.summary(), profile.summary());
     ConversationMetadata {
@@ -10635,7 +10782,7 @@ fn codex_conversation_metadata(
         http_auth_mode: None,
         websocket_auth_mode: None,
         websocket_query_param_name: None,
-        fresh_conversation: true,
+        fresh_conversation,
         runtime_contract_version: Some("codex-app-server-json-rpc-v2".into()),
         stream_state: RuntimeStreamState::Closed,
         last_event_id: None,
@@ -10743,6 +10890,13 @@ impl WorkerBackend for RuntimeWorkerBackend {
                         !channels.contains_key(run.conversation.conversation_id.as_str())
                     })
             })
+    }
+
+    fn launch_may_have_run(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            CliWorkerError::LaunchTimeout(_) | CliWorkerError::LaunchChannelClosed
+        )
     }
 
     async fn start_worker(
@@ -13392,6 +13546,161 @@ mod tests {
         }
     }
 
+    /// A failure after Codex accepted the turn is a run that spent tokens.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_failures_after_turn_start_are_runs_and_refusals_are_not() {
+        let raised = r#"printf '{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"fake-thread","turnId":"t","tokenUsage":{"total":{"inputTokens":7,"cachedInputTokens":0,"outputTokens":3,"totalTokens":10}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"thread/settings/updated","params":{"threadId":"fake-thread","threadSettings":{"serviceTier":"ultrafast"}}}\n'
+      "#;
+        let refused = r#"printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-1,"message":"busy"}}\n' "$id"
+      "#;
+        for (injected, launched) in [(raised, true), (refused, false)] {
+            let root = TempDir::new().expect("tempdir");
+            let workflow = sample_workflow(root.path(), &root.path().join("workspaces"));
+            let manager = WorkspaceManager::new(build_workspace_manager_config(&workflow))
+                .expect("workspace manager");
+            let issue = sample_issue();
+            let handle = manager
+                .ensure(&issue_descriptor(&issue))
+                .await
+                .expect("workspace")
+                .handle;
+            let fake_codex = root.path().join("fake-codex");
+            write_fake_codex_child(&fake_codex, &root.path().join("log"));
+            let case = r#"*'"method":"turn/start"'*)
+      "#;
+            let script = fs::read_to_string(&fake_codex).expect("script");
+            assert!(script.contains(case), "{script}");
+            write_executable(
+                &fake_codex,
+                &script.replace(case, &format!("{case}{injected}")),
+            );
+            let (outcome, _, launch) = run_fake_codex_attempt(
+                &workflow,
+                &manager,
+                &handle,
+                &issue,
+                &codex_test_route(false),
+                &fake_codex,
+                "attempt-1",
+                1,
+                None,
+            )
+            .await;
+            assert_eq!(outcome.outcome, WorkerOutcomeKind::Failed);
+            assert_eq!(
+                matches!(launch, LaunchReport::Conversation { .. }),
+                launched,
+                "{launch:?}"
+            );
+            let manifest: IssueConversationManifest = serde_json::from_str(
+                &fs::read_to_string(handle.conversation_manifest_path()).expect("manifest"),
+            )
+            .expect("manifest should decode");
+            assert_eq!(manifest.input_tokens, if launched { 7 } else { 0 });
+        }
+    }
+
+    fn github_test_repository() -> CheckoutRepository {
+        serde_json::from_value(serde_json::json!({
+            "provider": "github",
+            "remote_locator": "https://github.com/acme/repo",
+            "remote": "origin",
+            "target_branch": "main",
+            "credential_kind": "none",
+            "instructions_path": "AGENTS.md",
+            "review_profile": "default"
+        }))
+        .expect("repository")
+    }
+
+    #[tokio::test]
+    async fn github_lookups_are_conditional_and_retry_a_failed_login() {
+        use axum::{
+            http::{HeaderMap, StatusCode, header},
+            response::IntoResponse,
+            routing::get,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&requests);
+        let app = axum::Router::new()
+            .route(
+                "/user",
+                get(move || {
+                    let request = served.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if request == 0 {
+                            StatusCode::BAD_GATEWAY.into_response()
+                        } else {
+                            r#"{"login":"worker"}"#.into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/items",
+                get(|headers: HeaderMap| async move {
+                    if headers.contains_key(header::IF_NONE_MATCH) {
+                        StatusCode::NOT_MODIFIED.into_response()
+                    } else {
+                        ([(header::ETAG, "\"v1\"")], "[1,2]").into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let root = format!("http://{}", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let directory = TempDir::new().expect("tempdir");
+        let workflow = sample_workflow(directory.path(), &directory.path().join("workspaces"));
+        let mut tracker = build_tracker_backend(&workflow, BTreeMap::new(), None).expect("tracker");
+        tracker.github_token = Some("test-token".to_owned());
+        let repository = github_test_repository();
+        assert!(tracker.github_own_login(&root, &repository).await.is_err());
+        for _ in 0..2 {
+            let login = tracker.github_own_login(&root, &repository).await;
+            assert_eq!(login.expect("login").as_deref(), Some("worker"));
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "a success is cached");
+        for _ in 0..2 {
+            let items = tracker
+                .github_get_json::<Vec<u64>>(&format!("{root}/items"), &repository)
+                .await;
+            assert_eq!(items.expect("items"), [1, 2]);
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn github_observation_backs_off_within_bounds() {
+        for (retry_after, expected) in [
+            (None, 60),
+            (Some(5), 60),
+            (Some(900), 900),
+            (Some(9_999), 3_600),
+        ] {
+            assert_eq!(
+                github_observation_backoff(retry_after.map(Duration::from_secs)),
+                Duration::from_secs(expected)
+            );
+        }
+        let status = |code: u16, body: &str| LinearError::HttpStatus {
+            status: reqwest::StatusCode::from_u16(code).expect("status"),
+            body: body.to_owned(),
+            retry_after: None,
+        };
+        assert!(github_identity_refused(&status(403, "not accessible")));
+        assert!(!github_identity_refused(&status(
+            403,
+            "rate limit exceeded"
+        )));
+        assert!(!github_identity_refused(&status(502, "")));
+    }
+
     #[test]
     fn pull_request_activity_becomes_stable_events() {
         let user = |login: &str, kind: &str| {
@@ -13477,6 +13786,14 @@ mod tests {
         );
         let passed = result(&[check(1, "completed", "success")]).expect("result");
         assert_eq!(passed.kind, ExternalEventKind::ChecksPassed);
+        let unchanged = result(&[check(1, "completed", "success")]).expect("result");
+        assert_eq!(passed.id, unchanged.id);
+        let later_job = result(&[
+            check(1, "completed", "success"),
+            check(2, "completed", "success"),
+        ])
+        .expect("result");
+        assert_ne!(passed.id, later_job.id, "a job added later passed too");
         let failed = result(&[check(1, "completed", "failure")]).expect("result");
         assert_eq!(failed.kind, ExternalEventKind::ChecksFailed);
         let rerun = result(&[check(9, "completed", "failure")]).expect("result");

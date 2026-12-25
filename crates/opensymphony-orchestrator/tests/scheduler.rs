@@ -388,6 +388,14 @@ struct FakeError {
 }
 
 impl FakeError {
+    fn new(message: &str) -> Self {
+        Self {
+            message: message.to_owned(),
+            category: None,
+            retry_after: None,
+        }
+    }
+
     fn rate_limited(retry_after: Duration) -> Self {
         Self {
             message: "rate limited".to_string(),
@@ -442,6 +450,7 @@ struct FakeTracker {
     repair_merge_requests: usize,
     external_events: Vec<ExternalEvent>,
     observe_errors: VecDeque<FakeError>,
+    observe_hangs: bool,
     observations: usize,
 }
 
@@ -453,6 +462,9 @@ impl TrackerBackend for FakeTracker {
         _issue: &NormalizedIssue,
     ) -> Result<Vec<ExternalEvent>, Self::Error> {
         self.observations += 1;
+        if self.observe_hangs {
+            std::future::pending::<()>().await;
+        }
         match self.observe_errors.pop_front() {
             Some(error) => Err(error),
             None => Ok(self.external_events.clone()),
@@ -978,6 +990,10 @@ impl WorkerBackend for FakeWorker {
 
     fn detached_local_run(&self, record: &RecoveryRecord) -> bool {
         record.harness_kind.as_deref() == Some("codex_app_server")
+    }
+
+    fn launch_may_have_run(error: &Self::Error) -> bool {
+        error.to_string().contains("may have run")
     }
 
     async fn start_worker(
@@ -2687,6 +2703,55 @@ async fn parent_repair_implementation_honors_the_scheduler_retry_limit() {
         .await
         .expect("an exhausted repair must remain parked");
     assert_eq!(scheduler.worker().launches.len(), 1);
+}
+
+#[tokio::test]
+async fn an_unfinished_repair_run_leaves_no_wait_behind() {
+    let suffix = "REPAIR-WAIT";
+    let (mut scheduler, parent_id) = launched_parent_scheduler(suffix).await;
+    let repository_id = scheduler.workspace().parent_targets[0]
+        .repository_id
+        .clone();
+    scheduler.workspace_mut().repair_instruction_hash = Some(format!("instruction-{suffix}"));
+    enqueue_failed_parent_repair_request(&mut scheduler, repository_id, 150);
+    // Consumed when the verification run that asked for the repair settles.
+    for _ in 0..4 {
+        scheduler
+            .workspace_mut()
+            .dispositions
+            .push_back(waiting_for(WaitReason::Checks));
+    }
+    scheduler.tick(ts(150)).await.expect("repair request");
+    let mut now = 150;
+    while scheduler.worker().launches.len() < 2 && now < 10_000_000 {
+        now += 60_000;
+        scheduler.tick(ts(now)).await.expect("repair launch");
+    }
+    let run = scheduler.worker().launches[1].run.clone();
+    assert!(scheduler.worker().launches[1].parent_repair.is_some());
+    scheduler
+        .worker_mut()
+        .updates
+        .push_back(WorkerUpdate::Finished {
+            worker_id: run.worker_id.clone(),
+            outcome: WorkerOutcomeRecord::from_run(
+                &run,
+                WorkerOutcomeKind::Succeeded,
+                ts(now + 1),
+                None,
+                None,
+            )
+            .with_harness_stopped(),
+        });
+    scheduler
+        .drain_worker_updates(ts(now + 1))
+        .await
+        .expect("unfinished repair");
+    let state: crate::opensymphony_orchestrator::DurableOrchestratorState =
+        serde_json::from_value(scheduler.workspace().durable_state.clone().expect("state"))
+            .expect("durable state");
+    assert!(state.dispatch.contains_key(&parent_id));
+    assert_eq!(state.dispatch[&parent_id].wait, None);
 }
 
 #[tokio::test]
@@ -11951,6 +12016,7 @@ struct WaitSim {
     revision: u64,
     work: bool,
     then_wait: Option<WorkerDisposition>,
+    outcome: WorkerOutcomeKind,
     tokens_per_run: u64,
     /// Providers report cumulative totals per conversation.
     conversation_tokens: BTreeMap<WorkerId, u64>,
@@ -11986,6 +12052,7 @@ impl WaitSim {
             revision: 0,
             work: false,
             then_wait: None,
+            outcome: WorkerOutcomeKind::Succeeded,
             tokens_per_run: 0,
             conversation_tokens: BTreeMap::new(),
         };
@@ -12057,7 +12124,7 @@ impl WaitSim {
                 worker_id: run.worker_id.clone(),
                 outcome: WorkerOutcomeRecord::from_run(
                     &run,
-                    WorkerOutcomeKind::Succeeded,
+                    self.outcome,
                     ts(self.now),
                     None,
                     None,
@@ -12319,6 +12386,185 @@ async fn runs_without_progress_stop_at_the_limit() {
     sim.run_minutes(12 * 60).await;
     assert_eq!(sim.launches(), 3);
     assert_eq!(sim.wait_reason(), Some(WaitReason::NoProgress));
+}
+
+/// An unreadable workspace proves neither progress nor its absence.
+#[tokio::test]
+async fn runs_that_cannot_be_checked_get_a_longer_limit() {
+    let mut sim = WaitSim::new("In Progress");
+    sim.scheduler.workspace_mut().content = None;
+    sim.run_minutes(12 * 60).await;
+    let limit = sim.config.dispatch.max_consecutive_failures as usize;
+    assert_eq!(sim.launches(), limit);
+    assert_eq!(sim.wait_reason(), Some(WaitReason::NoProgress));
+}
+
+#[tokio::test]
+async fn stalled_runs_stop_at_the_failure_limit() {
+    let mut sim = WaitSim::new("In Progress");
+    sim.config.stall_timeout_ms = Some(MINUTE_MS);
+    sim.restart(false);
+    // The workers never report anything.
+    for _ in 0..24 * 60 {
+        sim.now += MINUTE_MS;
+        sim.scheduler.tick(ts(sim.now)).await.expect("tick");
+    }
+    let limit = sim.config.dispatch.max_consecutive_failures as usize;
+    assert_eq!(sim.launches(), limit);
+    assert_eq!(sim.scheduler.worker().aborted.len(), limit);
+    assert_eq!(sim.wait_reason(), Some(WaitReason::RepeatedFailures));
+}
+
+/// Only launches that may have reached the model count as runs.
+#[tokio::test]
+async fn launches_that_may_have_run_count_toward_the_failure_limit() {
+    for (message, limited) in [("may have run", true), ("no binary", false)] {
+        let mut sim = WaitSim::new("In Progress");
+        for _ in 0..40 {
+            sim.scheduler
+                .worker_mut()
+                .launch_results
+                .push_back(Err(FakeError::new(message)));
+        }
+        for _ in 0..24 * 60 {
+            sim.now += MINUTE_MS;
+            sim.scheduler.tick(ts(sim.now)).await.expect("tick");
+        }
+        let limit = sim.config.dispatch.max_consecutive_failures as usize;
+        let usage = sim.scheduler.snapshot(ts(sim.now)).issues[0].usage.clone();
+        let runs = usage.map_or(0, |usage| usage.model_runs);
+        if limited {
+            assert_eq!((sim.launches(), runs), (limit, limit as u64));
+            assert_eq!(sim.wait_reason(), Some(WaitReason::RepeatedFailures));
+        } else {
+            assert_eq!(sim.launches(), 41);
+            assert_eq!(runs, 1, "only the launch that worked");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_elapsed_wake_time_is_due_but_still_needs_progress() {
+    let elapsed = || WorkerDisposition {
+        wake_at: Some(ts(1)),
+        ..waiting_for(WaitReason::ScheduledTime)
+    };
+    let mut sim = WaitSim::new("In Progress");
+    sim.work = true;
+    sim.then_wait = Some(elapsed());
+    sim.run_minutes(1).await;
+    assert!(sim.launches() > 1);
+
+    let mut sim = WaitSim::new("In Progress");
+    for _ in 0..12 * 60 {
+        // Reported by every run, none of which changes anything.
+        let dispositions = &mut sim.scheduler.workspace_mut().dispositions;
+        dispositions.clear();
+        sim.now += MINUTE_MS;
+        sim.finish_runs();
+        sim.scheduler
+            .workspace_mut()
+            .dispositions
+            .push_back(elapsed());
+        sim.scheduler.tick(ts(sim.now)).await.expect("tick");
+    }
+    assert_eq!(sim.launches(), 3);
+    assert_eq!(sim.wait_reason(), Some(WaitReason::NoProgress));
+}
+
+#[tokio::test]
+async fn a_report_left_by_an_earlier_run_is_discarded_at_launch() {
+    let mut sim = WaitSim::new("In Progress");
+    sim.scheduler
+        .workspace_mut()
+        .dispositions
+        .push_back(waiting_for(WaitReason::Human));
+    for _ in 0..20 {
+        sim.work = true;
+        sim.poll().await;
+    }
+    assert!(sim.launches() > 5);
+    assert_eq!(sim.wait(), None);
+}
+
+/// The worker moved the issue, but Linear could not be read at run end.
+#[tokio::test]
+async fn a_wait_adopts_the_first_state_confirmed_after_the_run() {
+    let mut sim = WaitSim::new("In Progress");
+    sim.config.active_states.push("Merging".to_owned());
+    sim.restart(false);
+    sim.poll().await;
+    assert_eq!(sim.launches(), 1);
+    sim.set_state("Merging");
+    sim.scheduler
+        .tracker_mut()
+        .state_errors
+        .push_back(FakeError::new("offline"));
+    sim.work = true;
+    sim.then_wait = Some(waiting_for(WaitReason::ExternalDependency));
+    sim.run_minutes(60).await;
+    assert_eq!(sim.launches(), 1);
+    assert_eq!(sim.wait().expect("wait").tracker_state, "merging");
+
+    sim.set_state("In Progress");
+    sim.run_minutes(5).await;
+    assert!(sim.launches() > 1, "a later move still ends the wait");
+}
+
+#[tokio::test]
+async fn usage_from_before_tracking_is_not_charged() {
+    // Totals known at launch, and unknown until the first report.
+    for (known, runs, charged) in [(10_000, 1, 400), (0, 1, 0), (0, 2, 400)] {
+        let mut sim = WaitSim::new("In Progress");
+        sim.tokens_per_run = 400;
+        let worker_id = WorkerId::new("resumed").expect("worker id");
+        for _ in 0..runs {
+            let mut resumed = conversation(&worker_id);
+            resumed.fresh_conversation = false;
+            resumed.input_tokens = known;
+            resumed.total_tokens = known;
+            sim.scheduler
+                .worker_mut()
+                .launch_results
+                .push_back(Ok(WorkerLaunch {
+                    conversation: resumed,
+                    started_at: None,
+                }));
+        }
+        let mut total = 10_000;
+        for run in 0..runs {
+            sim.now += MINUTE_MS;
+            sim.scheduler.tick(ts(sim.now)).await.expect("launch");
+            assert_eq!(sim.launches(), run + 1);
+            total += 400;
+            let launched = sim.scheduler.worker().launches[run].run.clone();
+            sim.conversation_tokens
+                .insert(launched.worker_id.clone(), total - 400);
+            sim.work = true;
+            if run + 1 == runs {
+                sim.then_wait = Some(waiting_for(WaitReason::Human));
+            }
+            sim.finish_runs();
+            sim.scheduler
+                .drain_worker_updates(ts(sim.now))
+                .await
+                .expect("finish");
+        }
+        let usage = sim.scheduler.snapshot(ts(sim.now)).issues[0].usage.clone();
+        assert_eq!(usage.expect("usage").total_tokens, charged);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unresponsive_provider_holds_up_one_tick_a_minute() {
+    let mut sim = WaitSim::new("Human Review");
+    sim.poll().await;
+    sim.scheduler.tracker_mut().observe_hangs = true;
+    let started = tokio::time::Instant::now();
+    sim.run_minutes(10).await;
+    let observations = sim.scheduler.tracker().observations as u64;
+    assert!((5..=11).contains(&observations), "{observations}");
+    assert!(started.elapsed() <= Duration::from_secs(10 * observations + 1));
 }
 
 #[tokio::test]

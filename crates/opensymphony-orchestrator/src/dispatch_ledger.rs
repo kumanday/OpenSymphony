@@ -65,7 +65,12 @@ pub struct IssueDispatchLedger {
     untimed_baseline_pending: bool,
     progress_fingerprint: Option<String>,
     unproductive_runs: u32,
+    /// Runs whose effect on the workspace could not be determined.
+    unverified_runs: u32,
     failed_runs: u32,
+    /// The tracker could not be read when the wait was recorded, so the
+    /// worker may have moved the issue during its run.
+    wait_state_unconfirmed: bool,
     pub usage: IssueUsage,
     /// Last cumulative provider counters seen per conversation.
     conversation_counters: BTreeMap<ConversationId, TokenCounters>,
@@ -83,6 +88,11 @@ impl IssueDispatchLedger {
     /// Whether a run may start now. Records the wait when it may not.
     pub fn admit(&mut self, state: &str, now: TimestampMs, policy: &DispatchPolicy) -> bool {
         let waiting_state = policy.waiting_states.contains(state);
+        if std::mem::take(&mut self.wait_state_unconfirmed)
+            && let Some(wait) = self.wait.as_mut()
+        {
+            wait.tracker_state = state.to_owned();
+        }
         if let Some(wait) = self.wait.as_ref() {
             if wait.tracker_state != state {
                 // A tracker transition is a decision made outside the worker.
@@ -118,27 +128,45 @@ impl IssueDispatchLedger {
     }
 
     pub fn needs_progress_baseline(&self) -> bool {
-        self.progress_fingerprint.is_none()
+        self.progress_fingerprint.is_none() && self.usage.model_runs == 0
     }
 
-    pub fn set_progress_baseline(&mut self, fingerprint: String) {
-        self.progress_fingerprint = Some(fingerprint);
+    pub fn set_progress_baseline(&mut self, fingerprint: Option<String>) {
+        self.progress_fingerprint = fingerprint;
+    }
+
+    /// Repair runs are scheduled by the parent controller, so neither an
+    /// earlier wait nor one they report may hold back what it queues next.
+    pub fn repair_run_finished(&mut self, now: TimestampMs) {
+        self.end_wait_for_repair();
+        self.last_run_finished_at = Some(now);
+        self.untimed_baseline_pending = true;
+    }
+
+    pub fn end_wait_for_repair(&mut self) {
+        self.release();
+    }
+
+    /// The first state the tracker confirms becomes the state of this wait.
+    pub fn mark_wait_state_unconfirmed(&mut self) {
+        self.wait_state_unconfirmed = self.wait.is_some();
     }
 
     pub fn run_finished(
         &mut self,
         outcome: WorkerOutcomeKind,
         disposition: Option<WorkerDisposition>,
-        progress_fingerprint: String,
+        progress_fingerprint: Option<String>,
         state: &str,
         now: TimestampMs,
         policy: &DispatchPolicy,
     ) {
         self.last_run_finished_at = Some(now);
         self.untimed_baseline_pending = true;
-        let progressed = self.progress_fingerprint.as_ref() != Some(&progress_fingerprint);
+        let verified = progress_fingerprint.is_some();
+        let progressed = verified && self.progress_fingerprint != progress_fingerprint;
         if progressed {
-            self.progress_fingerprint = Some(progress_fingerprint);
+            self.progress_fingerprint = progress_fingerprint;
             self.unproductive_runs = 0;
             self.failed_runs = 0;
         }
@@ -151,15 +179,24 @@ impl IssueDispatchLedger {
             }
             return;
         }
-        self.admitted = false;
+        // A wake time that has already passed means the work is due now.
+        let (disposition, due) = match disposition {
+            Some(disposition) if disposition.wake_at.is_some_and(|wake_at| wake_at <= now) => {
+                (None, true)
+            }
+            disposition => (disposition, false),
+        };
+        self.admitted = due;
         self.failed_runs = 0;
-        if !progressed {
-            self.unproductive_runs = self.unproductive_runs.saturating_add(1);
+        if !verified {
+            self.unverified_runs = self.unverified_runs.saturating_add(1);
+        } else {
+            self.unverified_runs = 0;
+            if !progressed {
+                self.unproductive_runs = self.unproductive_runs.saturating_add(1);
+            }
         }
         if let Some(disposition) = disposition {
-            if disposition.wake_at.is_some_and(|wake_at| wake_at <= now) {
-                return;
-            }
             self.park(
                 disposition.waiting_for,
                 disposition.detail,
@@ -172,6 +209,15 @@ impl IssueDispatchLedger {
                 "{} consecutive runs without a changed commit, file or tracker state",
                 self.unproductive_runs
             );
+            self.admitted = false;
+            self.park(WaitReason::NoProgress, detail, state, now, None);
+        } else if self.unverified_runs >= policy.max_consecutive_failures {
+            // Inconclusive runs get a longer leash, but not an endless one.
+            let detail = format!(
+                "{} consecutive runs whose changes could not be checked",
+                self.unverified_runs
+            );
+            self.admitted = false;
             self.park(WaitReason::NoProgress, detail, state, now, None);
         }
     }
@@ -227,6 +273,36 @@ impl IssueDispatchLedger {
         !written_by_worker
     }
 
+    /// Called at launch with the conversation's counters. Usage from before
+    /// this ledger existed is not charged to the issue.
+    pub fn conversation_attached(
+        &mut self,
+        conversation: &ConversationId,
+        fresh: bool,
+        input: u64,
+        cache_read: u64,
+        output: u64,
+        total: u64,
+    ) {
+        let baseline = if fresh {
+            TokenCounters::default()
+        } else if total > 0 {
+            TokenCounters {
+                input,
+                cache_read,
+                output,
+                total,
+            }
+        } else {
+            // A resumed conversation without counters: its first report
+            // becomes the starting point.
+            return;
+        };
+        self.conversation_counters
+            .entry(conversation.clone())
+            .or_insert(baseline);
+    }
+
     /// Fold a cumulative per-conversation counter into the issue totals.
     pub fn record_usage(
         &mut self,
@@ -242,12 +318,18 @@ impl IssueDispatchLedger {
             output,
             total,
         };
-        let previous = self
+        let Some(previous) = self
             .conversation_counters
             .insert(conversation.clone(), current)
-            // A lower total means the provider restarted its counter.
-            .filter(|previous| previous.total <= total)
-            .unwrap_or_default();
+        else {
+            return;
+        };
+        // A lower total means the provider restarted its counter.
+        let previous = if previous.total <= total {
+            previous
+        } else {
+            TokenCounters::default()
+        };
         let add = |sum: &mut u64, now: u64, before: u64| {
             *sum = sum.saturating_add(now.saturating_sub(before));
         };
@@ -275,7 +357,9 @@ impl IssueDispatchLedger {
 
     fn release(&mut self) {
         self.wait = None;
+        self.wait_state_unconfirmed = false;
         self.unproductive_runs = 0;
+        self.unverified_runs = 0;
         self.failed_runs = 0;
     }
 

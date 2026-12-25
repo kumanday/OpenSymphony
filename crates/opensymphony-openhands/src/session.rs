@@ -2461,6 +2461,19 @@ impl IssueSessionRunner {
                 }
             }
         }
+        // The turn is running and spending tokens. Report it before the local
+        // writes below can fail, so that it counts as a run.
+        run_manifest.started_at.get_or_insert_with(Utc::now);
+        active_session.accumulate_tokens();
+        if !prepared_turn.launch_reported {
+            observer.on_launch_with_started_at(
+                &active_session
+                    .manifest
+                    .to_domain_metadata(RuntimeStreamState::Ready),
+                run_manifest.started_at.map(timestamp_ms_from_datetime),
+            );
+            prepared_turn.launch_reported = true;
+        }
         active_session.manifest.trigger_pending_run_id = None;
         active_session.manifest.updated_at = Utc::now();
         workspace_manager
@@ -2504,19 +2517,6 @@ impl IssueSessionRunner {
                 ),
             )
             .await?;
-
-        // Accumulate tokens from LLM completion events before creating metadata
-        active_session.accumulate_tokens();
-
-        if !prepared_turn.launch_reported {
-            observer.on_launch_with_started_at(
-                &active_session
-                    .manifest
-                    .to_domain_metadata(RuntimeStreamState::Ready),
-                run_manifest.started_at.map(timestamp_ms_from_datetime),
-            );
-            prepared_turn.launch_reported = true;
-        }
 
         Ok(Step::Continue(active_session))
     }

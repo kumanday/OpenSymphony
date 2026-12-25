@@ -85,7 +85,6 @@ enum WaitingFor {
 /// Read and remove the report so it applies to one run only.
 pub fn take_worker_disposition(
     path: &Path,
-    now: DateTime<Utc>,
 ) -> Result<Option<WorkerDisposition>, WorkerDispositionError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -107,16 +106,15 @@ pub fn take_worker_disposition(
     }
     let wake_at = file
         .wake_at
-        .filter(|wake_at| file.waiting_for == WaitingFor::Until && *wake_at > now)
-        .and_then(|wake_at| u64::try_from(wake_at.timestamp_millis()).ok())
-        .map(TimestampMs::new);
+        .filter(|_| file.waiting_for == WaitingFor::Until)
+        .map(|wake_at| TimestampMs::new(wake_at.timestamp_millis().max(0).unsigned_abs()));
     Ok(Some(WorkerDisposition {
         waiting_for: match file.waiting_for {
             WaitingFor::Human => WaitReason::Human,
             WaitingFor::Checks => WaitReason::Checks,
             WaitingFor::Review => WaitReason::Review,
             WaitingFor::Until if wake_at.is_some() => WaitReason::ScheduledTime,
-            // Without a usable time only an outside change can end the wait.
+            // Without a time only an outside change can end the wait.
             WaitingFor::External | WaitingFor::Until => WaitReason::ExternalDependency,
         },
         detail: file.reason.trim().chars().take(MAX_REASON_CHARS).collect(),
@@ -288,7 +286,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory.path().join("disposition.json");
         fs::write(&path, content).expect("write");
-        let taken = take_worker_disposition(&path, "2026-01-01T00:00:00Z".parse().expect("time"));
+        let taken = take_worker_disposition(&path);
         assert!(!path.exists(), "a report applies to one run");
         taken
     }
@@ -314,22 +312,19 @@ mod tests {
     }
 
     #[test]
-    fn schedules_only_future_times() {
-        let at = |time: &str| {
-            take(&format!(
-                r#"{{"schema_version":1,"status":"waiting","waiting_for":"until","wake_at":"{time}"}}"#
+    fn keeps_the_wake_time_even_when_it_has_passed() {
+        for (waiting_for, reason, wake_at) in [
+            ("until", WaitReason::ScheduledTime, Some(1_000)),
+            ("checks", WaitReason::Checks, None),
+        ] {
+            let disposition = take(&format!(
+                r#"{{"schema_version":1,"status":"waiting","waiting_for":"{waiting_for}","wake_at":"1970-01-01T00:00:01Z"}}"#
             ))
             .expect("valid")
-            .expect("present")
-        };
-        assert_eq!(
-            at("2026-01-02T00:00:00Z").waiting_for,
-            WaitReason::ScheduledTime
-        );
-        assert_eq!(
-            at("2025-01-02T00:00:00Z").waiting_for,
-            WaitReason::ExternalDependency
-        );
+            .expect("present");
+            assert_eq!(disposition.waiting_for, reason);
+            assert_eq!(disposition.wake_at, wake_at.map(TimestampMs::new));
+        }
     }
 
     #[test]
@@ -338,7 +333,7 @@ mod tests {
         assert!(take(r#"{"schema_version":1,"status":"done","waiting_for":"human"}"#).is_err());
         assert!(take(r#"{"schema_version":2,"status":"waiting","waiting_for":"human"}"#).is_err());
         assert!(matches!(
-            take_worker_disposition(Path::new("/nonexistent/disposition.json"), Utc::now()),
+            take_worker_disposition(Path::new("/nonexistent/disposition.json")),
             Ok(None)
         ));
     }

@@ -658,7 +658,8 @@ opensymphony doctor --config ./config.yaml --rehydrate
 
 ## 8. Local safety
 
-- set `agent.max_tokens_per_issue` before unattended runs; see
+- set `agent.max_tokens_per_issue` before unattended runs, and
+  `agent.max_runs_per_issue` when ACP agents run issues; see
   [Waiting, service tiers and usage limits](waiting-and-service-tiers.md)
 - prefer loopback-only OpenHands targets for local development
 - treat target repos and prompts as trusted local input

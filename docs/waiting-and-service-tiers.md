@@ -14,18 +14,29 @@ and runs restored after a restart. An issue runs unless one of these holds:
   `Human Review`.
 - The last worker reported that it is waiting.
 - Three runs in a row changed no commit, file or tracker state.
-- Ten runs in a row failed without changing anything.
+- Ten runs in a row failed or stalled without changing anything.
+- Ten runs in a row ended in a workspace OpenSymphony could not compare, for
+  example because it holds no Git checkout or takes over 20 seconds to read.
 - A configured run or token limit is used up.
 
 The issue is then parked. It stays visible with its reason, keeps its place in
 Linear, and holds no worker slot. The wait is saved in the orchestrator state
 file, so a restart does not end it. Issues being repaired by a parent
 integration run are exempt because provider evidence already justified them.
+Starting a repair ends any earlier wait, and a repair run cannot create one.
 
 OpenSymphony checks parked issues itself through the Linear and GitHub APIs. It
 looks at each one at most once a minute, two per 15-second pass, so 20 parked
 issues are each checked about every two and a half minutes. If a provider is
-unreachable, the issue stays parked. A queued run also waits until Linear has
+unreachable, the issue stays parked. When GitHub reports a rate limit,
+OpenSymphony stops observing pull requests with that credential until the limit
+resets, for at least a minute and at most an hour. It sends conditional
+requests, which GitHub does not count against the limit when nothing has
+changed and the request is authenticated. Set `GITHUB_TOKEN` or a review
+credential: without one, GitHub allows 60 requests an hour.
+
+Checks run between scheduling steps and are cut off after 10 seconds. After a
+timeout, OpenSymphony waits a minute before trying that provider again. A queued run also waits until Linear has
 confirmed the issue's current state.
 
 ### What ends a wait
@@ -71,8 +82,10 @@ workflow text, and they override older instructions to poll. The worker writes
 ```
 
 `waiting_for` is `human`, `checks`, `review`, `external` or `until`. The file is
-read once and deleted. An invalid file is logged and ignored, and the
-no-progress limit still applies.
+read once and deleted, and any file left by an earlier run is deleted before a
+new one starts. If `wake_at` has already passed when the run ends, the issue
+continues at once. An invalid file is logged and ignored. The no-progress limit
+applies in both cases.
 
 ### Settings
 
@@ -90,7 +103,9 @@ tracker profile and the limits go under `scheduler`. Set `waiting_states: []`
 only if workers must run in every active state.
 
 Failures before a turn starts, such as a missing Codex binary, retry with
-backoff and do not count toward `max_consecutive_failures`.
+backoff and do not count toward `max_consecutive_failures`. A launch that fails
+after the harness accepted the turn, or that times out, counts as a run because
+it may have used tokens.
 
 ## Service tiers
 
@@ -140,7 +155,9 @@ because Codex does not report one.
 Codex reports running totals for each thread. OpenSymphony saves them in the
 workspace's `conversation.json` when a run completes, fails or is interrupted,
 and adds only the increase to the issue's totals. Cached input is part of input,
-and reasoning is part of output.
+and reasoning is part of output. Tokens a conversation used before OpenSymphony
+started tracking the issue are not charged to it. If the earlier total is
+unknown, the first report after the upgrade sets the starting point.
 
 Codex leaves the tokens it spends compacting a conversation out of its running
 total. In one long recorded thread the total was 0.34% too low for that reason.
@@ -157,6 +174,12 @@ Both are optional and unset by default. OpenSymphony checks them before each
 run, so a run already in progress can pass the token limit. Once a limit is
 reached, comments, state changes and restarts do not resume the issue. Raise the
 limit and restart `opensymphony run`. Totals reset when the issue is completed.
+
+ACP agents report usage only at the end of a turn, and only if they support it.
+OpenSymphony reads those counters as totals for the session, as the ACP schema
+defines them. An agent that reports per-turn counters instead is undercounted.
+When an agent reports nothing, OpenSymphony logs a warning and the token limit
+has no effect. Set `max_runs_per_issue` for ACP profiles.
 
 These settings bound tokens, not credits. A credit budget would need the
 following pieces, none of which exist yet:

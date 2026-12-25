@@ -62,6 +62,9 @@ const TERMINAL_REFRESH_INTERVAL_MS: u64 = 300_000;
 const WAIT_OBSERVATION_INTERVAL_MS: u64 = 60_000;
 const WAIT_OBSERVATION_PASS_INTERVAL_MS: u64 = 15_000;
 const MAX_WAIT_OBSERVATIONS_PER_PASS: usize = 2;
+/// Observations run inside the tick, so an unresponsive provider is given up
+/// on quickly and left alone for a full observation interval.
+const WAIT_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(10);
 const FULL_DETAIL_REFRESH_INTERVAL_MS: u64 = 3_600_000;
 const HUMAN_REVIEW_STATE: &str = "human review";
 const MERGING_STATE: &str = "merging";
@@ -804,6 +807,12 @@ pub trait WorkerBackend {
         false
     }
 
+    /// Whether a failed launch may still have started a model turn. Such a
+    /// launch counts as a run.
+    fn launch_may_have_run(_error: &Self::Error) -> bool {
+        false
+    }
+
     async fn start_worker(
         &mut self,
         request: WorkerStartRequest,
@@ -968,6 +977,9 @@ pub struct Scheduler<T, W, M> {
     last_running_state_refresh_at: Option<TimestampMs>,
     last_dispatch_discovery_at: Option<TimestampMs>,
     last_wait_observation_at: Option<TimestampMs>,
+    wait_observation_blocked_until: Option<TimestampMs>,
+    /// Finished issues whose tracker state could not be read at run end.
+    unconfirmed_finish_states: HashSet<IssueId>,
     wait_observed_at: BTreeMap<IssueId, TimestampMs>,
     last_terminal_refresh_at: Option<TimestampMs>,
     last_full_detail_refresh_at: Option<TimestampMs>,
@@ -1021,6 +1033,8 @@ where
             last_dispatch_discovery_at: None,
             last_wait_observation_at: None,
             wait_observed_at: BTreeMap::new(),
+            wait_observation_blocked_until: None,
+            unconfirmed_finish_states: HashSet::new(),
             last_terminal_refresh_at: None,
             last_full_detail_refresh_at: None,
             linear_blocked_until: None,
@@ -2751,7 +2765,10 @@ where
                 self.last_wait_observation_at,
                 WAIT_OBSERVATION_PASS_INTERVAL_MS,
                 observed_at,
-            ) {
+            ) && self
+                .wait_observation_blocked_until
+                .is_none_or(|blocked_until| blocked_until <= observed_at)
+            {
                 self.last_wait_observation_at = Some(observed_at);
                 self.observe_waiting_issues(observed_at).await;
             }
@@ -6293,21 +6310,37 @@ where
             .and_then(|ledger| ledger.wait.as_ref())
     }
 
+    fn parent_is_repairing(&self, issue_id: &IssueId) -> bool {
+        self.hierarchy_state
+            .parent_integrations
+            .get(issue_id)
+            .is_some_and(|controller| {
+                matches!(
+                    controller.state,
+                    super::ParentIntegrationState::Fixing { .. }
+                )
+            })
+    }
+
     /// Whether the issue has work for a model right now. Every launch passes
     /// through here, including continuations restored after a restart.
     fn admit_model_run(&mut self, issue: &NormalizedIssue, observed_at: TimestampMs) -> bool {
         // Parent controllers own repair and harness reconciliation runs, which
         // provider evidence has already justified.
+        if self.parent_is_repairing(&issue.id) {
+            if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue.id)
+                && ledger.wait.is_some()
+            {
+                ledger.end_wait_for_repair();
+                self.hierarchy_state_dirty = true;
+            }
+            return true;
+        }
         if self
             .hierarchy_state
             .parent_integrations
             .get(&issue.id)
-            .is_some_and(|controller| {
-                matches!(
-                    controller.state,
-                    super::ParentIntegrationState::Fixing { .. }
-                ) || controller.has_unreconciled_harness()
-            })
+            .is_some_and(ParentIntegrationController::has_unreconciled_harness)
         {
             return true;
         }
@@ -6361,9 +6394,18 @@ where
         waiting.sort_by_key(|issue| self.wait_observed_at.get(&issue.id).copied());
         for issue in waiting.into_iter().take(MAX_WAIT_OBSERVATIONS_PER_PASS) {
             self.wait_observed_at.insert(issue.id.clone(), observed_at);
-            let events = match self.tracker.observe_issue(&issue).await {
-                Ok(events) => events,
-                Err(error) => {
+            let observation =
+                timeout(WAIT_OBSERVATION_TIMEOUT, self.tracker.observe_issue(&issue)).await;
+            let events = match observation {
+                Err(_) => {
+                    warn!(issue = %issue.identifier, "timed out observing parked issue");
+                    self.wait_observation_blocked_until = Some(
+                        observed_at.saturating_add(DurationMs::new(WAIT_OBSERVATION_INTERVAL_MS)),
+                    );
+                    return;
+                }
+                Ok(Ok(events)) => events,
+                Ok(Err(error)) => {
                     // Not knowing is not a reason to spend inference.
                     warn!(issue = %issue.identifier, %error, "failed to observe parked issue");
                     if self.set_linear_cooldown_from_tracker_error(&error, observed_at) {
@@ -6382,20 +6424,17 @@ where
         }
     }
 
+    /// `None` when the workspace content cannot be determined.
     async fn progress_fingerprint(
         &mut self,
         issue: &NormalizedIssue,
         workspace: Option<&WorkspaceRecord>,
-    ) -> String {
-        let content = match workspace {
-            Some(workspace) => self.workspace.progress_fingerprint(workspace).await,
-            None => None,
-        };
-        format!(
-            "{}|{}",
-            normalized_state_name(&issue.state.name),
-            content.as_deref().unwrap_or("unknown")
-        )
+    ) -> Option<String> {
+        let content = self.workspace.progress_fingerprint(workspace?).await?;
+        Some(format!(
+            "{}|{content}",
+            normalized_state_name(&issue.state.name)
+        ))
     }
 
     /// Record what a finished run achieved before its continuation is queued.
@@ -6405,6 +6444,7 @@ where
         outcome: WorkerOutcomeKind,
         finished_at: TimestampMs,
     ) -> Result<(), SchedulerError> {
+        let state_unconfirmed = self.unconfirmed_finish_states.remove(&execution.issue().id);
         if execution.status() != SchedulerStatus::RetryQueued {
             return Ok(());
         }
@@ -6414,12 +6454,21 @@ where
             Some(workspace) => self.workspace.take_worker_disposition(workspace).await,
             None => None,
         };
-        let fingerprint = self.progress_fingerprint(&issue, workspace.as_ref()).await;
-        self.hierarchy_state
+        let repairing = self.parent_is_repairing(&issue.id);
+        let fingerprint = if repairing {
+            None
+        } else {
+            self.progress_fingerprint(&issue, workspace.as_ref()).await
+        };
+        let ledger = self
+            .hierarchy_state
             .dispatch
             .entry(issue.id.clone())
-            .or_insert_with(|| IssueDispatchLedger::new(finished_at))
-            .run_finished(
+            .or_insert_with(|| IssueDispatchLedger::new(finished_at));
+        if repairing {
+            ledger.repair_run_finished(finished_at);
+        } else {
+            ledger.run_finished(
                 outcome,
                 disposition,
                 fingerprint,
@@ -6427,6 +6476,10 @@ where
                 finished_at,
                 &self.config.dispatch,
             );
+            if state_unconfirmed {
+                ledger.mark_wait_state_unconfirmed();
+            }
+        }
         self.persist_orchestrator_state().await
     }
 
@@ -7024,6 +7077,12 @@ where
                     ledger.set_progress_baseline(baseline);
                 }
             }
+            if !start_request.route.dry_run {
+                // A report left by an interrupted run says nothing about this one.
+                self.workspace
+                    .take_worker_disposition(&start_request.workspace)
+                    .await;
+            }
             *planned_running_by_state.entry(state_key).or_default() += 1;
             pending_launches.push((issue_id, execution, claimed_run, start_request));
         }
@@ -7075,6 +7134,16 @@ where
                         && let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue_id)
                     {
                         ledger.run_started(observed_at);
+                        if let Some(conversation) = execution.conversation() {
+                            ledger.conversation_attached(
+                                &conversation.conversation_id,
+                                conversation.fresh_conversation,
+                                conversation.input_tokens,
+                                conversation.cache_read_tokens,
+                                conversation.output_tokens,
+                                conversation.total_tokens,
+                            );
+                        }
                         self.hierarchy_state_dirty = true;
                     }
                     self.worker_metadata.insert(
@@ -7152,7 +7221,15 @@ where
                 }
                 Err(error) => {
                     let detail = error.to_string();
+                    let may_have_run =
+                        !start_request.route.dry_run && M::launch_may_have_run(&error);
                     warn!(issue_id = %issue_id, error = %detail, "failed to launch scheduler worker");
+                    if may_have_run
+                        && let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue_id)
+                    {
+                        ledger.run_started(observed_at);
+                        self.hierarchy_state_dirty = true;
+                    }
                     if !execution.issue().sub_issues.is_empty()
                         && let Some(snapshot) = self.hierarchy_state.hierarchy.get_mut(&issue_id)
                     {
@@ -7173,6 +7250,15 @@ where
                     execution = self
                         .resolve_finished_execution(execution, outcome, observed_at)
                         .await?;
+                    if may_have_run
+                        && let Err(error) = self
+                            .settle_model_run(&execution, WorkerOutcomeKind::Failed, observed_at)
+                            .await
+                        && first_error.is_none()
+                    {
+                        self.hierarchy_state_dirty = true;
+                        first_error = Some(error);
+                    }
                 }
             }
 
@@ -7833,10 +7919,18 @@ where
                     "scheduler stall timeout reached".to_owned()
                 }),
             );
+            let outcome_kind = outcome.outcome;
             execution = self
                 .resolve_finished_execution(execution, outcome, observed_at)
                 .await?;
+            let settled = self
+                .settle_model_run(&execution, outcome_kind, observed_at)
+                .await;
             self.insert_execution(issue_id.clone(), execution);
+            if let Err(error) = settled {
+                self.hierarchy_state_dirty = true;
+                return Err(error);
+            }
             self.persist_retry_if_queued(&issue_id).await?;
         }
 
@@ -8428,14 +8522,21 @@ where
                     %error,
                     "failed to refresh tracker state after worker finished; falling back to retry policy"
                 );
+                self.unconfirmed_finish_states.insert(issue_id.clone());
                 return None;
             }
         };
 
-        snapshots
+        let state = snapshots
             .into_iter()
             .next()
-            .map(|snapshot| issue_state_from_name(&snapshot.state.name, &self.config))
+            .map(|snapshot| issue_state_from_name(&snapshot.state.name, &self.config));
+        if state.is_some() {
+            self.unconfirmed_finish_states.remove(issue_id);
+        } else {
+            self.unconfirmed_finish_states.insert(issue_id.clone());
+        }
+        state
     }
 
     async fn release_finished_execution(
