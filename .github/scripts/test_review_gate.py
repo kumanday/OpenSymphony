@@ -15,6 +15,8 @@ HEAD = "a" * 40
 CHECKS = ["rust", "acp-windows", "typescript"]
 WHEN = "2026-01-01T00:00:00Z"
 AFTER = "2026-01-02T00:00:00Z"
+START = "2025-12-31T23:51:00Z"
+DURING = "2025-12-31T23:55:00Z"
 
 
 def nodes(*items):
@@ -97,12 +99,14 @@ class GateTest(unittest.TestCase):
             run_started_at="2025-12-31T23:50:00Z",
             status="completed",
             conclusion="success",
+            pull_requests=[dict(number=1, base=dict(ref="develop"))],
         )
         self.scans = [self.scan]
         self.job = dict(
             name=gate.CLAUDE_JOB,
             head_sha=HEAD,
             conclusion="success",
+            started_at=START,
             completed_at=WHEN,
             steps=[
                 dict(name=gate.CLAUDE_POSTED, conclusion="success"),
@@ -349,7 +353,17 @@ class GateTest(unittest.TestCase):
         self.assert_held()
 
     def test_scoped_guidance_added_or_renamed(self):
-        for path in ["examples/target-repo/AGENTS.md", "packages/ui-core/AGENTS.md"]:
+        for path in [
+            "examples/target-repo/AGENTS.md",
+            "packages/ui-core/AGENTS.md",
+            "CLAUDE.md",
+            "packages/ui-core/CLAUDE.md",
+            "CLAUDE.local.md",
+            ".claude/settings.json",
+            ".claude",
+            "packages/ui-core/.claude/settings.json",
+            ".mcp.json",
+        ]:
             for field in ["filename", "previous_filename"]:
                 with self.subTest(path=path, field=field):
                     self.setUp()
@@ -453,6 +467,36 @@ class ClaudeGateTest(GateTest):
         self.assertEqual(self.review(), gate.PENDING)
         # Other labels start runs that skip the review job.
         self.scans[1].update(status="completed", conclusion="skipped")
+        self.assertEqual(self.review(), "clean")
+
+    def test_feedback_and_requests_during_the_scan_hold(self):
+        self.comments.append(dict(id=2, user={"id": 2, "type": "User"}, body="hold", updated_at=DURING))
+        self.pr["comments"]["nodes"].append(dict(fullDatabaseId="2", updatedAt=DURING))
+        self.assertEqual(self.run_gate(), "new feedback")
+        self.comments[1]["updated_at"] = self.pr["comments"]["nodes"][1]["updatedAt"] = "2025-12-01T00:00:00Z"
+        self.assertEqual(self.run_gate(), "merged")
+        self.setUp()
+        self.pr["timelineItems"] = nodes({"label": {"name": "review-this"}, "createdAt": DURING})
+        self.assertEqual(self.review(), gate.PENDING)
+
+    def test_readiness_must_follow_the_result(self):
+        self.pr["labels"] = nodes({"name": "symphony"}, {"name": "symphony-ready"})
+        self.pr["timelineItems"] = nodes({"label": {"name": "symphony-ready"}, "createdAt": DURING})
+        self.assertEqual(self.run_gate(), "awaiting worker sweep")
+
+    def test_run_must_belong_to_this_pull_request(self):
+        ours = self.scan["pull_requests"]
+        for owners in [
+            [],
+            [dict(number=2, base=dict(ref="develop"))],
+            [dict(number=1, base=dict(ref="other"))],
+            [*ours, dict(number=2, base=dict(ref="other"))],
+        ]:
+            self.scan["pull_requests"] = owners
+            self.assertEqual(self.review(), "ambiguous review run")
+        # GitHub drops the list once a PR closes. Inspection still works.
+        self.scan["pull_requests"] = []
+        self.pr["state"] = "MERGED"
         self.assertEqual(self.review(), "clean")
 
     def test_new_request_and_scan_limit(self):

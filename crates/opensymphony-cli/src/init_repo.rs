@@ -1977,7 +1977,21 @@ fn ensure_target_branch_marker(mut workflow: String, target_branch: &TargetBranc
 
 /// Add the Claude re-review instructions to the managed review section once.
 /// Expects LF line endings.
-pub(crate) fn ensure_claude_review_guidance(mut workflow: String) -> String {
+/// Gate instructions written for Codex alone, reworded for either provider.
+pub(crate) fn provider_neutral_guidance(workflow: String) -> String {
+    workflow
+        .replace(
+            "`develop` with Codex review. Keep",
+            "`develop` with a review from the active provider. Keep",
+        )
+        .replace(
+            "and use Codex review. If the policy",
+            "and use the active review provider. If the policy",
+        )
+}
+
+pub(crate) fn ensure_claude_review_guidance(workflow: String) -> String {
+    let mut workflow = provider_neutral_guidance(workflow);
     if workflow
         .lines()
         .any(|line| line.trim() == CLAUDE_REVIEW_GUIDANCE_HEADING)
@@ -3550,6 +3564,13 @@ Pull skill: merged origin/main clean, HEAD now <short-sha>.
         assert!(updated[..guidance].contains("Active review provider: `claude`"));
         assert!(updated[guidance..].ends_with("\n\n## Next\n\nBody\n"));
         assert_eq!(ensure_claude_review_guidance(updated.clone()), updated);
+
+        // The template's gate section names Codex. `init` must not keep that for Claude.
+        let gate = "target `develop`\nand use Codex review. If the policy is unavailable\n";
+        assert!(
+            ensure_claude_review_guidance(gate.to_string())
+                .contains("and use the active review provider. If the policy")
+        );
 
         let bare = ensure_claude_review_guidance("# Workflow".to_string());
         assert!(bare.starts_with("# Workflow\n\n### Claude Code review\n"));

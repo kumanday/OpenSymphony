@@ -465,7 +465,6 @@ fn patch_workflow_settings(
         patched = patch_review_provider_marker(patched, code_review)?.workflow;
         if code_review == ReviewProviderArg::Claude {
             patched = init_repo::ensure_claude_review_guidance(patched);
-            patched = auto_merge::provider_neutral_guidance(patched);
         }
     }
 

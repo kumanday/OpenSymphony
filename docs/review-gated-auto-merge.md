@@ -212,7 +212,8 @@ It never checks out a proposed branch or runs its code or artifacts.
   A missing or running scan stays pending. Reactions, arbitrary comments
   and a successful job that skipped its review step give no clearance.
 - With `claude`, the gate reads the latest `claude-code-review` run for the full
-  head SHA and requires the run title to name this PR and target branch. The
+  head SHA. The run title must name this PR and target branch, and GitHub must
+  list no other PR for that run, so one head cannot serve two open PRs. The
   `claude-review` job must succeed, including its `Post the review summary` and
   `Confirm a clean review` steps. The second step runs only when Claude returned
   zero findings. Comments give no clearance, because any workflow can post as
@@ -222,10 +223,11 @@ It never checks out a proposed branch or runs its code or artifacts.
 - The gate requires successful completed checks for the head, an active
   ruleset and a clean GitHub merge state. It checks both paths of renames.
   Changes under `.github/`, shared skills, workflow and agent instructions
-  (including nested `AGENTS.md` files),
+  (including nested `AGENTS.md` and `CLAUDE.md` files), `.claude/`, `.mcp.json`,
   project config and the gate installer stay manual. Dependabot follows the
   same rules. A human comment or nonempty review summary submitted or edited at
-  or after the review result pauses automation. Resume after a fresh review
+  or after the review result pauses automation. With `claude`, that applies from
+  the start of the scan, because Claude reads its input then. Resume after a fresh review
   of a remediated commit or hand off to a maintainer.
   Use a hold label for durable intervention. A human may merge manually
   under normal protections or use an authorized exception when a fork,

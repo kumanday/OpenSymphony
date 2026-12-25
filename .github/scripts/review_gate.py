@@ -29,7 +29,10 @@ PROTECTED = (
     "crates/opensymphony-cli/src/update_repo.rs",
     "WORKFLOW.md",
     "config.yaml",
+    ".mcp.json",
 )
+# Agents and the Claude reviewer load these from the base branch, at any depth.
+PROTECTED_NAMES = {"agents.md", "claude.md", "claude.local.md", ".claude", ".claude.json"}
 QUERY = """
 query($owner:String!, $repo:String!, $number:Int!) {
   repository(owner:$owner,name:$repo) {
@@ -102,7 +105,7 @@ def claude_review(base, number, pr):
     found = api(f"{base}/actions/workflows/{CLAUDE_WORKFLOW}/runs?{query}")
     if found["total_count"] != len(found["workflow_runs"]):
         return "incomplete evidence", None
-    # The title binds a run to one PR and target. Runs for drafts and other labels are skipped.
+    # The title names the PR and target. Runs for drafts and other labels are skipped.
     title = f"Claude Code review #{number} into {pr['baseRefName']}"
     scans = [
         r
@@ -111,6 +114,12 @@ def claude_review(base, number, pr):
     ]
     if not scans:
         return PENDING, None
+    # Another PR with this head could run a different workflow file that prints the same title.
+    # GitHub lists a run's open PRs, so the list is empty only after a PR closes.
+    for r in scans:
+        owners = {(p["number"], p["base"]["ref"]) for p in r["pull_requests"]}
+        if owners != {(number, pr["baseRefName"])} and (owners or pr["state"] == "OPEN"):
+            return "ambiguous review run", None
     scan = max(scans, key=lambda r: (r["run_started_at"], r["id"]))
     if scan["status"] != "completed":
         return PENDING, None
@@ -121,8 +130,8 @@ def claude_review(base, number, pr):
     ]
     if len(jobs) != 1 or jobs[0]["head_sha"] != head:
         return "review failed or unknown", None
-    when = jobs[0]["completed_at"]
-    if any(requested > when for requested in requests):
+    started = jobs[0]["started_at"]
+    if any(requested > started for requested in requests):
         return PENDING, None
     results = {
         name: [s["conclusion"] for s in jobs[0]["steps"] if s["name"] == name]
@@ -136,7 +145,8 @@ def claude_review(base, number, pr):
         return "review failed or unknown", None
     if results[CLAUDE_CLEAN] != ["success"]:
         return "review findings", None
-    return None, when
+    # The scan reads its input at the start, so later feedback is unreviewed.
+    return None, (started, jobs[0]["completed_at"])
 
 
 def codex_review(pr, comments):
@@ -180,11 +190,11 @@ def codex_review(pr, comments):
     except (ValueError, AttributeError, IndexError, KeyError, TypeError):
         return "malformed review", None
 
-    return None, node["updatedAt"]
+    return None, (node["updatedAt"], node["updatedAt"])
 
 
 def review(provider, base, number, pr, comments):
-    """Return a reason to withhold success and the timestamp of a verified review."""
+    """Return a reason to withhold success, or when a verified review took its input and finished."""
     if any(
         pr[key]["pageInfo"]["hasNextPage"] is not False
         for key in ("comments", "reviews", "latestReviews", "reviewThreads", "labels")
@@ -246,6 +256,7 @@ def status(pr, number, runs, required):
 
 
 def eligibility(pr, comments, files, when):
+    started, finished = when
     labels = {item["name"].lower() for item in pr["labels"]["nodes"]}
     if pr["isDraft"] is not False or labels & {"human-review", "do-not-merge"}:
         return "draft or human hold"
@@ -254,25 +265,25 @@ def eligibility(pr, comments, files, when):
     if pr["reviewDecision"] not in (None, "APPROVED"):
         return "review decision pending"
     if len(files) != pr["changedFiles"] or any(
-        path.startswith(PROTECTED) or Path(path).name.casefold() == "agents.md"
+        path.startswith(PROTECTED) or PROTECTED_NAMES & set(path.casefold().split("/"))
         for f in files
         for path in (f["filename"], f.get("previous_filename", ""))
     ):
         return "enforcement changes or incomplete diff"
-    if any(c["user"]["type"] == "User" and c["updated_at"] >= when for c in comments):
+    if any(c["user"]["type"] == "User" and c["updated_at"] >= started for c in comments):
         return "new feedback"
     # Review summaries can contain feedback without any inline thread or issue comment.
     if any(
         (r["author"] or {}).get("__typename") != "Bot"
         and r["state"] != "DISMISSED"
         and r["body"].strip()
-        and max(r["submittedAt"] or "", r["updatedAt"]) >= when
+        and max(r["submittedAt"] or "", r["updatedAt"]) >= started
         for r in pr["reviews"]["nodes"]
     ):
         return "new review feedback"
     if "symphony" in labels:
         ready = any(
-            e["label"]["name"].lower() == "symphony-ready" and e["createdAt"] > when
+            e["label"]["name"].lower() == "symphony-ready" and e["createdAt"] > finished
             for e in pr["timelineItems"]["nodes"]
         )
         if "symphony-ready" not in labels or not ready:

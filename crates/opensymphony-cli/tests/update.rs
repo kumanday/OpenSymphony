@@ -1081,6 +1081,16 @@ async fn switching_provider_updates_an_installed_review_gate() {
     let install =
         run_update_with_args(root, &cargo_log, &server, &["--auto-merge", "review-gated"]).await;
     assert!(install.status.success());
+    // `init` may have installed template wording that names Codex.
+    fs::write(
+        &workflow,
+        switched.replace("a review from the active provider", "Codex review"),
+    )
+    .expect("workflow should write");
+    let install =
+        run_update_with_args(root, &cargo_log, &server, &["--auto-merge", "review-gated"]).await;
+    assert!(install.status.success());
+    assert_eq!(fs::read_to_string(&workflow).expect("read"), switched);
     assert!(switch("claude").await.status.success());
     assert_eq!(fs::read_to_string(&claude).expect("read"), tuned);
     fs::write(&claude, "name: claude-code-review\n").expect("workflow should write");

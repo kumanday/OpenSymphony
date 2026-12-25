@@ -11,6 +11,7 @@ use super::{
 };
 use crate::opensymphony_cli::init_repo::{
     CLAUDE_REVIEW_WORKFLOW, CLAUDE_REVIEW_WORKFLOW_PATH, ReviewProviderArg,
+    provider_neutral_guidance,
 };
 
 const POLICY: &str = ".github/opensymphony-auto-merge.json";
@@ -170,19 +171,6 @@ pub(super) fn plan_switch(
     Ok(GateSwitch::Ready(changes))
 }
 
-/// Gate instructions written for Codex alone, reworded for either provider.
-pub(super) fn provider_neutral_guidance(workflow: String) -> String {
-    workflow
-        .replace(
-            "`develop` with Codex review. Keep",
-            "`develop` with a review from the active provider. Keep",
-        )
-        .replace(
-            "and use Codex review. If the policy",
-            "and use the active review provider. If the policy",
-        )
-}
-
 pub(super) fn configure(
     root: &Path,
     mode: Mode,
@@ -253,6 +241,11 @@ pub(super) fn configure(
                 workflow.push_str(&block);
             }
             changes.push(("WORKFLOW.md", workflow));
+        } else if claude {
+            let reworded = provider_neutral_guidance(workflow.clone());
+            if reworded != workflow {
+                changes.push(("WORKFLOW.md", reworded));
+            }
         }
         for asset in ASSETS {
             if let Some(contents) = asset.plan(root)? {
