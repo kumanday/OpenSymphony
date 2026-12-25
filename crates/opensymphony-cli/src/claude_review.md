@@ -16,5 +16,7 @@ Claude subscription. The review ledger and the eight-scan limit also apply.
 - If the `claude-review` job fails, or succeeds without a summary for the
   current head, the scan is incomplete. Read the job log. Report a missing
   token or an exhausted subscription limit as a blocker.
+- If review-gated auto-merge is enabled, `code-review-clean` reads the result
+  from the `claude-review` job for the current head, not from the comment.
 - Never ask Claude to change code through GitHub. Implement fixes in this
   workspace.

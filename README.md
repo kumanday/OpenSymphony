@@ -284,7 +284,7 @@ opensymphony update --target-branch main --code-review codex
 others. For `claude`, it also installs the workflow if it is missing. See [configuration](docs/configuration.md)
 for review setup and permissions.
 
-Projects using Codex review can opt into [automatic squash merges to
+Projects using Codex or Claude review can opt into [automatic squash merges to
 `develop`](docs/review-gated-auto-merge.md). Manual approval is the default.
 The [setup example](docs/review-gated-auto-merge.md#worked-example-for-a-project-with-one-ci-job)
 covers CI job selection, GitHub rules, a maintainer bypass and activation.

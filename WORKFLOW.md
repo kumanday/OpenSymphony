@@ -346,6 +346,8 @@ Claude subscription. The review ledger and the eight-scan limit also apply.
 - If the `claude-review` job fails, or succeeds without a summary for the
   current head, the scan is incomplete. Read the job log. Report a missing
   token or an exhausted subscription limit as a blocker.
+- If review-gated auto-merge is enabled, `code-review-clean` reads the result
+  from the `claude-review` job for the current head, not from the comment.
 - Never ask Claude to change code through GitHub. Implement fixes in this
   workspace.
 
@@ -355,7 +357,7 @@ Manual approval is the default. This section takes precedence over manual waitin
 instructions only when the trusted default branch enables `review-gated` in
 `.github/opensymphony-auto-merge.json`, the repository switch
 `OPENSYMPHONY_AUTO_MERGE` is true, and this ready same-repository PR targets
-`develop` with Codex review. Keep promotion and enforcement changes manual.
+`develop` with a review from the active provider. Keep promotion and enforcement changes manual.
 
 - Open managed PRs with the `symphony` label. Only add `symphony-ready` after
   validation, green required CI, a successful `code-review-clean` for this

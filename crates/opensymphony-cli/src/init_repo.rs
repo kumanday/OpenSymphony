@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use super::memory_init_summary::record_memory_init_changes;
+use super::{memory_init_summary::record_memory_init_changes, update_repo};
 use crate::opensymphony_memory::ensure_memory_initialized;
 use clap::{Args, ValueEnum};
 use reqwest::{Client, StatusCode, Url};
@@ -890,6 +890,26 @@ where
         }
     }
 
+    let provider_recorded = review_provider == ReviewProviderArg::None
+        || !skipped.iter().any(|path| path == "WORKFLOW.md")
+        || workflow_records_review_provider(&target_repo, review_provider)?;
+    let gate = (review_provider != ReviewProviderArg::None && provider_recorded)
+        .then(|| update_repo::switch_review_gate(&target_repo, review_provider));
+    if let Some(Ok(report)) = &gate {
+        for path in &report.written {
+            for unchanged_group in [&mut skipped, &mut unchanged] {
+                unchanged_group.retain(|existing| existing != path);
+            }
+            if !created
+                .iter()
+                .chain(&overwritten)
+                .any(|existing| existing == path)
+            {
+                updated.push((*path).to_string());
+            }
+        }
+    }
+
     record_memory_init_changes(
         &ensure_memory_initialized(&target_repo, None)?,
         &target_repo,
@@ -929,11 +949,23 @@ where
     if review_provider == ReviewProviderArg::Claude {
         handle_claude_review_setup(ui, env_lookup, &target_repo, &git_remote, &args)?;
     }
-    let kept_workflow = skipped.iter().any(|path| path == "WORKFLOW.md");
-    if review_provider != ReviewProviderArg::None
-        && kept_workflow
-        && !workflow_records_review_provider(&target_repo, review_provider)?
-    {
+    match gate {
+        Some(Ok(report)) => {
+            if let Some(note) = report.note(review_provider) {
+                ui.blank_line()?;
+                ui.line(note)?;
+            }
+        }
+        Some(Err(error)) => {
+            ui.blank_line()?;
+            ui.line(format!(
+                "Warning: the installed review gate was not updated for `{}`. {error}",
+                review_provider.as_str()
+            ))?;
+        }
+        None => {}
+    }
+    if !provider_recorded {
         // Agents follow WORKFLOW.md, so its provider and the enabled workflow must change together.
         let provider = review_provider.as_str();
         ui.blank_line()?;
@@ -1945,7 +1977,21 @@ fn ensure_target_branch_marker(mut workflow: String, target_branch: &TargetBranc
 
 /// Add the Claude re-review instructions to the managed review section once.
 /// Expects LF line endings.
-pub(crate) fn ensure_claude_review_guidance(mut workflow: String) -> String {
+/// Gate instructions written for Codex alone, reworded for either provider.
+pub(crate) fn provider_neutral_guidance(workflow: String) -> String {
+    workflow
+        .replace(
+            "`develop` with Codex review. Keep",
+            "`develop` with a review from the active provider. Keep",
+        )
+        .replace(
+            "and use Codex review. If the policy",
+            "and use the active review provider. If the policy",
+        )
+}
+
+pub(crate) fn ensure_claude_review_guidance(workflow: String) -> String {
+    let mut workflow = provider_neutral_guidance(workflow);
     if workflow
         .lines()
         .any(|line| line.trim() == CLAUDE_REVIEW_GUIDANCE_HEADING)
@@ -3518,6 +3564,13 @@ Pull skill: merged origin/main clean, HEAD now <short-sha>.
         assert!(updated[..guidance].contains("Active review provider: `claude`"));
         assert!(updated[guidance..].ends_with("\n\n## Next\n\nBody\n"));
         assert_eq!(ensure_claude_review_guidance(updated.clone()), updated);
+
+        // The template's gate section names Codex. `init` must not keep that for Claude.
+        let gate = "target `develop`\nand use Codex review. If the policy is unavailable\n";
+        assert!(
+            ensure_claude_review_guidance(gate.to_string())
+                .contains("and use the active review provider. If the policy")
+        );
 
         let bare = ensure_claude_review_guidance("# Workflow".to_string());
         assert!(bare.starts_with("# Workflow\n\n### Claude Code review\n"));

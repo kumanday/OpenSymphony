@@ -1004,3 +1004,107 @@ fn review_gate_is_offline_opt_in_and_idempotent() {
     assert!(run(&off).status.success());
     assert!(!root.join(".opensymphony").exists());
 }
+
+/// The gate files as OpenSymphony 4.2.3 bundled them.
+fn earlier_gate_workflow() -> String {
+    include_str!("../../../.github/workflows/review-gated-auto-merge.yml")
+        .replace("[ci, claude-code-review]", "[ci]")
+        .replace("      actions: read\n", "")
+}
+
+#[tokio::test]
+async fn switching_provider_updates_an_installed_review_gate() {
+    let server = UpdateServer::start("9.9.9").await;
+    let repo = TempDir::new().expect("temp repo should exist");
+    let root = repo.path();
+    let cargo_log = root.join("cargo.log");
+    write_fake_gh(root.join(".test-bin/gh"), &root.join("gh.log"), 0);
+    write_target_repo_files(root, "codex");
+    let workflow = root.join("WORKFLOW.md");
+    let text = format!(
+        "# Custom\n\nTarget branch: `develop`\n\n## Automated AI PR review\n\nActive review provider: `codex`\n\n{}",
+        include_str!("../src/auto_merge.md")
+            .replace("a review from the active provider", "Codex review")
+    );
+    fs::write(&workflow, &text).expect("workflow should write");
+    let gate = root.join(".github/workflows/review-gated-auto-merge.yml");
+    let script = root.join(".github/scripts/review_gate.py");
+    let policy = root.join(".github/opensymphony-auto-merge.json");
+    let claude = root.join(".github/workflows/claude-code-review.yml");
+    fs::create_dir_all(gate.parent().expect("parent")).expect("workflow dir");
+    fs::create_dir_all(script.parent().expect("parent")).expect("script dir");
+    let policy_text = r#"{"mode":"review-gated","required_checks":["workspace"]}"#;
+    fs::write(&policy, policy_text).expect("policy should write");
+    fs::write(&gate, earlier_gate_workflow()).expect("gate should write");
+    fs::write(&script, "customized\n").expect("script should write");
+    let switch = async |provider: &str| {
+        run_update_with_args(root, &cargo_log, &server, &["--code-review", provider]).await
+    };
+
+    // A customized gate stops the switch before anything changes.
+    assert!(!switch("claude").await.status.success());
+    assert_eq!(fs::read_to_string(&workflow).expect("read"), text);
+    assert_eq!(
+        fs::read_to_string(&gate).expect("read"),
+        earlier_gate_workflow()
+    );
+    assert!(!claude.exists());
+    fs::remove_file(&script).expect("move aside");
+
+    let output = switch("claude").await;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("The review gate will verify `claude` reviews"));
+    assert_eq!(
+        fs::read_to_string(&gate).expect("read"),
+        include_str!("../../../.github/workflows/review-gated-auto-merge.yml")
+    );
+    assert_eq!(
+        fs::read_to_string(&script).expect("read"),
+        include_str!("../../../.github/scripts/review_gate.py")
+    );
+    assert_eq!(
+        fs::read_to_string(&claude).expect("read"),
+        include_str!("../src/claude_code_review.yml")
+    );
+    assert_eq!(fs::read_to_string(&policy).expect("read"), policy_text);
+    let switched = fs::read_to_string(&workflow).expect("read");
+    assert!(switched.contains("Active review provider: `claude`"));
+    assert!(!switched.contains("with Codex review"));
+
+    // The installer accepts claude too. Local settings survive while the evidence remains.
+    let tuned = include_str!("../src/claude_code_review.yml").replace(
+        "--permission-mode dontAsk",
+        "--permission-mode dontAsk\n            --model claude-sonnet-5-6",
+    );
+    fs::write(&claude, &tuned).expect("tuned workflow should write");
+    let install =
+        run_update_with_args(root, &cargo_log, &server, &["--auto-merge", "review-gated"]).await;
+    assert!(install.status.success());
+    // `init` may have installed template wording that names Codex.
+    fs::write(
+        &workflow,
+        switched.replace("a review from the active provider", "Codex review"),
+    )
+    .expect("workflow should write");
+    let install =
+        run_update_with_args(root, &cargo_log, &server, &["--auto-merge", "review-gated"]).await;
+    assert!(install.status.success());
+    assert_eq!(fs::read_to_string(&workflow).expect("read"), switched);
+    assert!(switch("claude").await.status.success());
+    assert_eq!(fs::read_to_string(&claude).expect("read"), tuned);
+    fs::write(&claude, "name: claude-code-review\n").expect("workflow should write");
+    let output = switch("claude").await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("claude-code-review.yml lacks"));
+
+    // Codex works with any gate version, and an unsupported provider warns.
+    fs::write(&script, "customized\n").expect("script should write");
+    assert!(switch("codex").await.status.success());
+    assert_eq!(fs::read_to_string(&script).expect("read"), "customized\n");
+    let output = switch("openhands").await;
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("verifies only codex and claude reviews")
+    );
+}

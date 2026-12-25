@@ -15,6 +15,8 @@ HEAD = "a" * 40
 CHECKS = ["rust", "acp-windows", "typescript"]
 WHEN = "2026-01-01T00:00:00Z"
 AFTER = "2026-01-02T00:00:00Z"
+START = "2025-12-31T23:51:00Z"
+DURING = "2025-12-31T23:55:00Z"
 
 
 def nodes(*items):
@@ -89,6 +91,28 @@ class GateTest(unittest.TestCase):
         self.on_ci_refresh = lambda: None
         self.on_second = lambda: None
         self.default = {"name": "main", "target": {"oid": "c" * 40}}
+        self.provider = "codex"
+        self.scan = dict(
+            id=7,
+            head_sha=HEAD,
+            display_title="Claude Code review #1 into develop",
+            run_started_at="2025-12-31T23:50:00Z",
+            status="completed",
+            conclusion="success",
+            pull_requests=[dict(number=1, base=dict(ref="develop"))],
+        )
+        self.scans = [self.scan]
+        self.job = dict(
+            name=gate.CLAUDE_JOB,
+            head_sha=HEAD,
+            conclusion="success",
+            started_at=START,
+            completed_at=WHEN,
+            steps=[
+                dict(name=gate.CLAUDE_POSTED, conclusion="success"),
+                dict(name=gate.CLAUDE_CLEAN, conclusion="success"),
+            ],
+        )
 
     def api(self, path, method="GET", data=None, pages=False):
         if path == "graphql":
@@ -111,6 +135,12 @@ class GateTest(unittest.TestCase):
             return self.files
         if "/rules/branches/" in path:
             return self.rules
+        if "/workflows/claude-code-review.yml/runs?" in path:
+            self.assertIn(f"head_sha={self.pr['headRefOid']}&event=pull_request&", path)
+            return {"workflow_runs": deepcopy(self.scans), "total_count": len(self.scans)}
+        if "/actions/runs/" in path:
+            self.assertIn("/actions/runs/7/jobs?", path)
+            return {"jobs": [deepcopy(self.job)]}
         if "/check-runs?" in path:
             self.check_reads += 1
             if self.check_reads == 2:
@@ -123,7 +153,7 @@ class GateTest(unittest.TestCase):
             patch.object(gate, "api", self.api),
             patch.dict(os.environ, GITHUB_REF="refs/heads/main", GITHUB_SHA="c" * 40),
         ):
-            return gate.reconcile(REPO, 1, CHECKS, apply)
+            return gate.reconcile(REPO, 1, CHECKS, apply, self.provider)
 
     def assert_held(self):
         self.assertNotEqual(self.run_gate(), "merged")
@@ -161,7 +191,7 @@ class GateTest(unittest.TestCase):
         ]:
             with self.subTest(body=body):
                 self.comment["body"] = body
-                self.assertIsNotNone(gate.review(self.pr, self.comments)[0])
+                self.assertIsNotNone(gate.codex_review(self.pr, self.comments)[0])
         self.comment["body"] = summary()
         for changes in [
             dict(user={"id": 1, "type": "Bot"}),
@@ -169,7 +199,7 @@ class GateTest(unittest.TestCase):
             dict(updated_at=AFTER),
             dict(performed_via_github_app={"id": 1}),
         ]:
-            self.assertIsNotNone(gate.review(self.pr, [self.comment | changes])[0])
+            self.assertIsNotNone(gate.codex_review(self.pr, [self.comment | changes])[0])
         self.pr["comments"]["nodes"][0]["editor"] = {"databaseId": 7}
         self.assert_held()
 
@@ -192,11 +222,11 @@ class GateTest(unittest.TestCase):
             self.pr["comments"]["nodes"].append(
                 dict(fullDatabaseId=str(i), updatedAt=self.comments[-1]["updated_at"])
             )
-            self.assertEqual(gate.review(self.pr, self.comments)[0], None if i < 9 else "scan limit")
+            self.assertEqual(gate.codex_review(self.pr, self.comments)[0], None if i < 9 else "scan limit")
         self.comments.pop()
         self.pr["comments"]["nodes"].pop()
         self.comments[-1]["updated_at"] = self.pr["comments"]["nodes"][-1]["updatedAt"] = AFTER
-        self.assertEqual(gate.review(self.pr, self.comments)[0], gate.PENDING)
+        self.assertEqual(gate.codex_review(self.pr, self.comments)[0], gate.PENDING)
 
     def test_changes_during_final_read(self):
         for changes in [
@@ -323,7 +353,17 @@ class GateTest(unittest.TestCase):
         self.assert_held()
 
     def test_scoped_guidance_added_or_renamed(self):
-        for path in ["examples/target-repo/AGENTS.md", "packages/ui-core/AGENTS.md"]:
+        for path in [
+            "examples/target-repo/AGENTS.md",
+            "packages/ui-core/AGENTS.md",
+            "CLAUDE.md",
+            "packages/ui-core/CLAUDE.md",
+            "CLAUDE.local.md",
+            ".claude/settings.json",
+            ".claude",
+            "packages/ui-core/.claude/settings.json",
+            ".mcp.json",
+        ]:
             for field in ["filename", "previous_filename"]:
                 with self.subTest(path=path, field=field):
                     self.setUp()
@@ -338,7 +378,179 @@ class GateTest(unittest.TestCase):
         self.files.clear()
         self.assert_held()
         self.pr["reviewThreads"]["pageInfo"]["hasNextPage"] = True
-        self.assertIsNotNone(gate.review(self.pr, self.comments)[0])
+        self.assertEqual(self.run_gate(False)["review"], "incomplete evidence")
+
+
+class ClaudeGateTest(GateTest):
+    """Repeat the shared merge rules with Claude evidence, then cover its own evidence."""
+
+    def setUp(self):
+        super().setUp()
+        self.provider = "claude"
+        self.comments = [
+            dict(
+                id=1,
+                user={"id": 41898282, "type": "Bot"},
+                updated_at=WHEN,
+                body=f"## Claude Code review\n\nReviewed commit: `{HEAD}`\nResult: no issues found",
+            )
+        ]
+        self.pr["comments"] = nodes(dict(fullDatabaseId="1", updatedAt=WHEN))
+
+    # These read the Codex summary comment.
+    test_audit_never_writes = None
+    test_only_verified_unique_clean_summary_counts = None
+    test_pending_request_and_ninth_scan = None
+
+    def review(self):
+        return self.run_gate(False)["review"]
+
+    def test_pending_publishes_in_progress(self):
+        self.scan.update(status="in_progress", conclusion=None)
+        self.assert_held()
+        self.assertEqual(self.writes[0][2]["status"], "in_progress")
+        self.assertNotIn("conclusion", self.writes[0][2])
+
+    def test_failed_rereview_revokes_success(self):
+        self.job["steps"][1]["conclusion"] = "skipped"
+        self.runs.append(
+            dict(
+                name=gate.CHECK,
+                id=99,
+                app={"id": gate.ACTIONS_APP},
+                head_sha=HEAD,
+                status="completed",
+                conclusion="success",
+                external_id="opensymphony:1",
+            )
+        )
+        self.assert_held()
+        self.assertEqual(self.writes[0][2]["conclusion"], "failure")
+
+    def test_scan_must_match_head_request_and_target(self):
+        self.assertEqual(self.review(), "clean")
+        for change in [
+            dict(head_sha="d" * 40),
+            dict(display_title="Claude Code review #1 into main"),
+            dict(display_title="Claude Code review #2 into develop"),
+            dict(display_title="claude-code-review"),
+            dict(conclusion="skipped"),
+            dict(status="queued", conclusion=None),
+        ]:
+            with self.subTest(change=change):
+                self.setUp()
+                self.scan.update(change)
+                self.assertEqual(self.review(), gate.PENDING)
+        self.scans.clear()
+        self.assertEqual(self.review(), gate.PENDING)
+
+    def test_failed_incomplete_or_unclean_scans(self):
+        for change, expected in [
+            (lambda: self.scan.update(conclusion="failure"), "review failed or unknown"),
+            (lambda: self.scan.update(conclusion="cancelled"), "review failed or unknown"),
+            (lambda: self.job.update(conclusion="failure"), "review failed or unknown"),
+            (lambda: self.job.update(name="other"), "review failed or unknown"),
+            (lambda: self.job.update(steps=[]), "review failed or unknown"),
+            # A missing token skips every review step and still succeeds.
+            (lambda: [s.update(conclusion="skipped") for s in self.job["steps"]], "review failed or unknown"),
+            (lambda: self.job["steps"][1].update(conclusion="skipped"), "review findings"),
+            (lambda: self.job["steps"].append(self.job["steps"][1]), "review findings"),
+        ]:
+            self.setUp()
+            change()
+            self.assertEqual(self.review(), expected)
+
+    def test_latest_scan_decides(self):
+        self.scans.append(
+            self.scan | dict(id=8, run_started_at=AFTER, status="in_progress", conclusion=None)
+        )
+        self.assertEqual(self.review(), gate.PENDING)
+        # Other labels start runs that skip the review job.
+        self.scans[1].update(status="completed", conclusion="skipped")
+        self.assertEqual(self.review(), "clean")
+
+    def test_feedback_and_requests_during_the_scan_hold(self):
+        self.comments.append(dict(id=2, user={"id": 2, "type": "User"}, body="hold", updated_at=DURING))
+        self.pr["comments"]["nodes"].append(dict(fullDatabaseId="2", updatedAt=DURING))
+        self.assertEqual(self.run_gate(), "new feedback")
+        self.comments[1]["updated_at"] = self.pr["comments"]["nodes"][1]["updatedAt"] = "2025-12-01T00:00:00Z"
+        self.assertEqual(self.run_gate(), "merged")
+        self.setUp()
+        self.pr["timelineItems"] = nodes({"label": {"name": "review-this"}, "createdAt": DURING})
+        self.assertEqual(self.review(), gate.PENDING)
+
+    def test_readiness_must_follow_the_result(self):
+        self.pr["labels"] = nodes({"name": "symphony"}, {"name": "symphony-ready"})
+        self.pr["timelineItems"] = nodes({"label": {"name": "symphony-ready"}, "createdAt": DURING})
+        self.assertEqual(self.run_gate(), "awaiting worker sweep")
+
+    def test_run_must_belong_to_this_pull_request(self):
+        ours = self.scan["pull_requests"]
+        for owners in [
+            [],
+            [dict(number=2, base=dict(ref="develop"))],
+            [dict(number=1, base=dict(ref="other"))],
+            [*ours, dict(number=2, base=dict(ref="other"))],
+        ]:
+            self.scan["pull_requests"] = owners
+            self.assertEqual(self.review(), "ambiguous review run")
+        # GitHub drops the list once a PR closes. Inspection still works.
+        self.scan["pull_requests"] = []
+        self.pr["state"] = "MERGED"
+        self.assertEqual(self.review(), "clean")
+
+    def test_new_request_and_scan_limit(self):
+        request = {"label": {"name": "review-this"}, "createdAt": "2025-12-31T23:49:59Z"}
+        self.pr["timelineItems"] = nodes(*[request] * 7)
+        self.assertEqual(self.review(), "clean")
+        request["createdAt"] = AFTER
+        self.assertEqual(self.review(), gate.PENDING)
+        self.pr["timelineItems"] = nodes(*[request] * 8)
+        self.assertEqual(self.review(), "scan limit")
+
+    def test_pr_cannot_change_its_reviewer(self):
+        for field in ["filename", "previous_filename"]:
+            self.setUp()
+            self.files[0][field] = ".github/workflows/claude-code-review.yml"
+            self.assertEqual(self.review(), "PR changes the review workflow")
+
+    def test_comments_are_not_evidence(self):
+        self.assertIn("no issues found", self.comments[0]["body"])
+        self.scans.clear()
+        self.assertEqual(self.review(), gate.PENDING)
+
+    def test_bundled_workflow_supplies_the_evidence(self):
+        root = Path(__file__).resolve().parents[2]
+        text = (root / "crates/opensymphony-cli/src/claude_code_review.yml").read_text()
+        for line in [
+            "name: claude-code-review",
+            f"name: {gate.CLAUDE_JOB}",
+            f"- name: {gate.CLAUDE_POSTED}",
+            f"- name: {gate.CLAUDE_CLEAN}",
+        ]:
+            self.assertEqual([entry.strip() for entry in text.splitlines()].count(line), 1, line)
+
+
+class ProviderTest(unittest.TestCase):
+    def main(self, provider):
+        policy = json.dumps(dict(mode="review-gated", required_checks=["ci"]))
+        prompt = f"Target branch: `develop`\nActive review provider: `{provider}`\n"
+        with (
+            patch.object(gate, "api", return_value=[{"number": 1}]),
+            patch.object(gate, "reconcile", return_value="merged") as reconcile,
+            patch.dict(os.environ, GITHUB_ACTIONS="true", GITHUB_REPOSITORY=REPO),
+            patch("sys.argv", ["gate", "--apply"]),
+            patch.object(gate.Path, "read_text", side_effect=[policy, prompt]),
+        ):
+            self.assertEqual(gate.main(), 0)
+            return reconcile.call_args.args[-1]
+
+    def test_workflow_marker_selects_the_reviewer(self):
+        for provider in ["codex", "claude"]:
+            self.assertEqual(self.main(provider), provider)
+        for provider in ["openhands", "none", "codex` `claude"]:
+            with self.assertRaises(ValueError):
+                self.main(provider)
 
 
 class PushSkillTest(unittest.TestCase):

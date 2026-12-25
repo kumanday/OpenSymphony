@@ -5,7 +5,7 @@ on:
   issue_comment:
     types: [created, edited, deleted]
   workflow_run:
-    workflows: [ci]
+    workflows: [ci, claude-code-review]
     types: [completed]
   schedule:
     - cron: '7,22,37,52 * * * *'
@@ -25,6 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
       checks: write
       issues: read

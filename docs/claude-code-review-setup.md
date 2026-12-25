@@ -109,8 +109,10 @@ To choose a model, add a line such as `--model claude-sonnet-5-6` to
 `claude_args` in the workflow. Without it, Claude Code uses its default for your
 plan.
 
-[Review-gated auto-merge](review-gated-auto-merge.md) requires Codex review. PRs
-reviewed by Claude need a manual merge. In a central multi-repository
+[Review-gated auto-merge](review-gated-auto-merge.md) accepts Claude reviews.
+Switching the provider also switches an installed gate. If you customize the
+workflow, keep its name, `run-name`, the `claude-review` job name and the last two
+step names, because the gate reads them. In a central multi-repository
 configuration, set the review profile's `provider` to `github` for repositories
 that use Claude review.
 
