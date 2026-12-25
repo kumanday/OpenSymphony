@@ -222,6 +222,14 @@ impl IssueDispatchLedger {
         self.launching
     }
 
+    /// Whether a run was launched and its end never recorded.
+    pub fn has_unrecorded_run(&self) -> bool {
+        self.launching
+            || (self.usage.model_runs > 0
+                && self.last_run_finished_at.is_none()
+                && self.unsettled_run.is_none())
+    }
+
     /// Count a launch that a restart cut short as a failed run, because its
     /// turn may have used tokens. Returns whether there was one.
     pub fn count_interrupted_launch(

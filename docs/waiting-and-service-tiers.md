@@ -69,7 +69,8 @@ workpad edits, a bot rewriting its own comment, and check results that have not
 changed.
 
 A failed check counts at once. Further failures while other checks are still
-running do not count separately, but the final result does. Checks pass when
+running do not count separately, but the final result does. A check added after
+that produces a new final result. Checks pass when
 none has failed and none is still running. A check pending for over six hours is
 ignored, because GitHub ends its own jobs after six hours. For a queued check
 without a start time, the six hours begin when OpenSymphony first sees it, and
@@ -152,6 +153,14 @@ the worker does not start and OpenSymphony tries again. If the process stops
 before the launch result is saved, the next start counts that launch as a failed
 run and checks the limits before it resumes the work. A process that keeps
 crashing during launch therefore stops at the same limits.
+
+If those limits refuse the work, OpenSymphony asks the OpenHands server to stop
+the turn it may still be running. The run stays visible until the server
+confirms, and the request is repeated after each stall timeout. Codex and ACP
+agents are child processes that end with OpenSymphony.
+
+A run that finishes just before OpenSymphony stops is recorded at the next
+start, including the wait it reported.
 
 ## Service tiers
 

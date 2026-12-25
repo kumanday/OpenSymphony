@@ -510,6 +510,7 @@ pub(super) struct RuntimeWorkspaceBackend {
     terminal_states: HashSet<String>,
     terminal_cleanup_paths: HashSet<PathBuf>,
     recovered_run_started_at: BTreeMap<IssueId, TimestampMs>,
+    recovered_run_finished_at: BTreeMap<IssueId, TimestampMs>,
     codex_bin: String,
     acp_host: Option<crate::opensymphony_acp::SessionHost>,
     retain_failed: bool,
@@ -2203,7 +2204,11 @@ impl RuntimeTrackerBackend {
             complete,
             now,
         );
-        observed.events.extend(event);
+        // A result put together while some checks are temporarily unreadable
+        // would change once they are, and count twice.
+        observed
+            .events
+            .extend(event.filter(|_| checks_watch != Watch::Unknown));
         observed.checks = checks_watch.and(watch);
         observed
     }
@@ -3580,16 +3585,16 @@ fn github_check_event(
     let (mut passed, mut failed) = (Vec::new(), Vec::new());
     let mut given_up = Vec::new();
     let mut running = false;
-    let mut pending = |since: Option<TimestampMs>| {
+    let mut pending = |id: u64, since: Option<TimestampMs>| {
         let deadline = since.map(|since| since.saturating_add(CHECK_PENDING_LIMIT));
         match deadline.filter(|deadline| *deadline <= now) {
-            Some(deadline) => given_up.push(deadline),
+            Some(deadline) => given_up.push((id, Some(deadline))),
             None => running = true,
         }
     };
     for run in runs {
         if run.status != "completed" {
-            pending(time(run.started_at.as_ref()).or(run.first_seen));
+            pending(run.id, time(run.started_at.as_ref()).or(run.first_seen));
             continue;
         }
         let result = (run.id, time(run.completed_at.as_ref()));
@@ -3601,7 +3606,7 @@ fn github_check_event(
     for status in statuses {
         let at = time(status.updated_at.as_ref().or(status.created_at.as_ref()));
         match status.state.as_str() {
-            "pending" => pending(at),
+            "pending" => pending(status.id, at),
             "success" => passed.push((status.id, at)),
             _ => failed.push((status.id, at)),
         }
@@ -3615,6 +3620,18 @@ fn github_check_event(
     let times = |results: &[(u64, Option<TimestampMs>)]| {
         results.iter().filter_map(|(_, at)| *at).collect::<Vec<_>>()
     };
+    // Checks can be added after others have finished, so a final result is
+    // identified by every check behind it and not by the commit alone.
+    let digest = |results: &[(u64, Option<TimestampMs>)]| {
+        let mut ids = results.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        ids.sort_unstable();
+        let mut hasher = Sha256::new();
+        for id in ids {
+            hasher.update(id.to_be_bytes());
+        }
+        format!("{:x}", hasher.finalize())
+    };
+    let others = digest(&[passed.as_slice(), given_up.as_slice()].concat());
     if !failed.is_empty() {
         // Jobs of one run fail one after another. Together they earn one event
         // while the run continues and one more when it ends.
@@ -3627,17 +3644,14 @@ fn github_check_event(
                 at.into_iter().min(),
             )
         } else {
-            failed.sort_unstable();
-            let ids = failed
-                .iter()
-                .map(|(id, _)| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
             event(
                 ExternalEventKind::ChecksFailed,
-                format!("failed:{ids}"),
+                format!("failed:{}:{others}", digest(&failed)),
                 // The run ends with its last check, whatever its result.
-                at.into_iter().chain(times(&passed)).chain(given_up).max(),
+                at.into_iter()
+                    .chain(times(&passed))
+                    .chain(times(&given_up))
+                    .max(),
             )
         };
         return (Some(event), Watch::Watched);
@@ -3656,15 +3670,8 @@ fn github_check_event(
         };
         return (None, Watch::Unwatchable(why.to_owned()));
     }
-    // Checks can be added after the first ones pass, so the result is
-    // identified by what passed and not by the commit alone.
-    passed.sort_unstable();
-    let mut hasher = Sha256::new();
-    for (id, _) in &passed {
-        hasher.update(id.to_be_bytes());
-    }
-    let at = times(&passed).into_iter().chain(given_up).max();
-    let result = format!("passed:{:x}", hasher.finalize());
+    let at = times(&passed).into_iter().chain(times(&given_up)).max();
+    let result = format!("passed:{others}");
     (
         Some(event(ExternalEventKind::ChecksPassed, result, at)),
         Watch::Watched,
@@ -4811,6 +4818,7 @@ impl RuntimeWorkspaceBackend {
                 .collect(),
             terminal_cleanup_paths: HashSet::new(),
             recovered_run_started_at: BTreeMap::new(),
+            recovered_run_finished_at: BTreeMap::new(),
             codex_bin: env::var("OPENSYMPHONY_CODEX_BIN").unwrap_or_else(|_| "codex".into()),
             acp_host: None,
             retain_failed,
@@ -5252,12 +5260,17 @@ impl WorkspaceBackend for RuntimeWorkspaceBackend {
     async fn recover_workspaces(&mut self) -> Result<Vec<RecoveryRecord>, Self::Error> {
         let mut recoveries = Vec::new();
         self.recovered_run_started_at.clear();
+        self.recovered_run_finished_at.clear();
         for (handle, manifest) in self.manager.list_all_workspaces().await? {
             let mut run_manifest = self.manager.load_run_manifest(&handle).await?;
             if let Some(run) = run_manifest.as_ref() {
                 self.recovered_run_started_at.insert(
                     IssueId::new(run.issue_id.clone())?,
                     datetime_to_timestamp_ms(run.started_at.unwrap_or(run.created_at)),
+                );
+                self.recovered_run_finished_at.insert(
+                    IssueId::new(run.issue_id.clone())?,
+                    datetime_to_timestamp_ms(run.updated_at),
                 );
             }
             let mut had_in_flight_run = run_manifest.as_ref().is_some_and(|run| {
@@ -5349,6 +5362,10 @@ impl WorkspaceBackend for RuntimeWorkspaceBackend {
             });
         }
         Ok(recoveries)
+    }
+
+    fn recovered_run_finished_at(&self, issue_id: &IssueId) -> Option<TimestampMs> {
+        self.recovered_run_finished_at.get(issue_id).copied()
     }
 
     async fn recovered_run_started_at(
@@ -11142,6 +11159,12 @@ impl WorkerBackend for RuntimeWorkerBackend {
             })
     }
 
+    fn recovered_run_may_be_live(&self, record: &RecoveryRecord) -> bool {
+        // Codex and ACP agents are child processes that end with their pipes.
+        // An OpenHands server can outlive this process.
+        record.harness_kind.as_deref() == Some(OPENHANDS_AGENT_SERVER_KIND)
+    }
+
     fn launch_may_have_run(error: &Self::Error) -> bool {
         matches!(
             error,
@@ -14115,8 +14138,25 @@ mod tests {
         let now = at("2026-01-01T11:00:00Z");
         let event = github_check_event(7, "head", &runs, &[], true, now).0;
         let event = event.expect("event");
-        assert_eq!(event.id, "github:7:checks:head:failed:1");
         assert_eq!(event.at, Some(at("2026-01-01T10:10:00Z")));
+
+        // A check added later changes the result, whether it passes or hangs.
+        let passed_later = run(3, "success", "2026-01-01T10:20:00Z");
+        let abandoned = GitHubCheckRun {
+            id: 3,
+            status: "queued".to_owned(),
+            started_at: Some("2026-01-01T00:00:00Z".to_owned()),
+            ..Default::default()
+        };
+        let mut runs = Vec::from(runs);
+        for added in [passed_later, abandoned] {
+            runs.truncate(2);
+            runs.push(added);
+            let later = github_check_event(7, "head", &runs, &[], true, now).0;
+            let later = later.expect("event");
+            assert_eq!(later.kind, ExternalEventKind::ChecksFailed);
+            assert_ne!(later.id, event.id);
+        }
     }
 
     #[test]

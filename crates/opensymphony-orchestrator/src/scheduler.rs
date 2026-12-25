@@ -607,6 +607,11 @@ pub trait WorkspaceBackend {
         Ok(BTreeMap::new())
     }
 
+    /// When a run found finished by [`Self::recover_workspaces`] ended.
+    fn recovered_run_finished_at(&self, _issue_id: &IssueId) -> Option<TimestampMs> {
+        None
+    }
+
     /// Identify the durable work in a workspace. Unchanged means a run
     /// produced nothing. `None` when the workspace has no comparable content.
     ///
@@ -823,6 +828,11 @@ pub trait WorkerBackend {
         false
     }
 
+    /// Whether a run from a prior invocation may still be using a model.
+    fn recovered_run_may_be_live(&self, _record: &RecoveryRecord) -> bool {
+        true
+    }
+
     /// Whether a failed launch may still have started a model turn. Such a
     /// launch counts as a run.
     fn launch_may_have_run(_error: &Self::Error) -> bool {
@@ -1002,6 +1012,9 @@ pub struct Scheduler<T, W, M> {
     linear_blocked_until: Option<TimestampMs>,
     health: HealthStatus,
 }
+
+/// A claimed issue whose launch has been saved.
+type PreparedLaunch = (IssueId, IssueExecution, RunAttempt, WorkerStartRequest);
 
 enum DispatchCandidates {
     Full {
@@ -4743,14 +4756,8 @@ where
                 self.upsert_active_execution(normalized.clone(), observed_at, recovered_workspace)?;
                 if record.had_in_flight_run {
                     if recovered_run.is_some() {
-                        self.restore_recovered_run(
-                            &issue_id,
-                            recovered_run,
-                            recovered_harness_kind,
-                            record.interrupt_reason,
-                            observed_at,
-                        )
-                        .await?;
+                        self.restore_recovered_run(&record, recovered_run, observed_at)
+                            .await?;
                         if binding_changed {
                             self.supersede_binding(
                                 issue_id.clone(),
@@ -4967,6 +4974,7 @@ where
                         .expect("active recovery execution should be present");
                     self.insert_execution(issue_id.clone(), execution.restore_retry(retry)?);
                 }
+                self.settle_recovered_run(&record, observed_at).await?;
                 continue;
             }
 
@@ -5986,12 +5994,13 @@ where
 
     async fn restore_recovered_run(
         &mut self,
-        issue_id: &IssueId,
+        record: &RecoveryRecord,
         recovered_run: Option<RecoveredRun>,
-        harness_kind: Option<String>,
-        interrupt_reason: Option<HarnessInterruptReason>,
         observed_at: TimestampMs,
     ) -> Result<(), SchedulerError> {
+        let issue_id = &record.issue.id;
+        let harness_kind = record.harness_kind.clone();
+        let interrupt_reason = record.interrupt_reason;
         let Some(recovered_run) = recovered_run else {
             return Ok(());
         };
@@ -6018,6 +6027,17 @@ where
             && !self.admit_model_run(current_execution.issue(), observed_at)
         {
             warn!(issue_id = %issue_id, "not reattaching a recovered worker to a parked issue");
+            // Its turn may still be running. Until the harness confirms the
+            // stop, the run stays tracked and later passes repeat the request.
+            if self.worker.recovered_run_may_be_live(record) {
+                self.stop_recovered_run_before_workspace_removal(
+                    record,
+                    &recovered_run,
+                    record.harness_kind.as_deref(),
+                    observed_at,
+                )
+                .await?;
+            }
             return Ok(());
         }
         let recovered_binding = recovered_run
@@ -6609,6 +6629,49 @@ where
         }
     }
 
+    /// Record a run that finished before OpenSymphony stopped and that no
+    /// earlier process recorded.
+    async fn settle_recovered_run(
+        &mut self,
+        record: &RecoveryRecord,
+        observed_at: TimestampMs,
+    ) -> Result<(), SchedulerError> {
+        let issue_id = &record.issue.id;
+        if !record.completed_run || record.had_in_flight_run || record.pending_retry {
+            return Ok(());
+        }
+        let Some(execution) = self.executions.get(issue_id).cloned() else {
+            return Ok(());
+        };
+        let started_at = self
+            .hierarchy_state
+            .run_started_at_by_issue
+            .get(issue_id)
+            .copied()
+            .unwrap_or(observed_at);
+        let finished_at = self
+            .workspace
+            .recovered_run_finished_at(issue_id)
+            .unwrap_or(observed_at);
+        let Some(ledger) = self.hierarchy_state.dispatch.get_mut(issue_id) else {
+            return Ok(());
+        };
+        if execution.status() != SchedulerStatus::RetryQueued || !ledger.has_unrecorded_run() {
+            return Ok(());
+        }
+        if ledger.is_launching() {
+            // The run finished before its launch could be recorded.
+            ledger.run_started(started_at);
+        }
+        let outcome = if record.successful_run {
+            WorkerOutcomeKind::Succeeded
+        } else {
+            WorkerOutcomeKind::Failed
+        };
+        self.settle_model_run(&execution, outcome, finished_at)
+            .await
+    }
+
     /// Record what a finished run achieved before its continuation is queued.
     async fn settle_model_run(
         &mut self,
@@ -6775,482 +6838,21 @@ where
 
         let mut pending_launches = Vec::new();
         let mut first_error = None;
-        let mut planned_running_by_state: HashMap<String, usize> = HashMap::new();
-
-        for tracker_issue in ready {
-            if pending_launches.len() >= available_capacity {
-                break;
-            }
-
-            let normalized = normalize_tracker_issue(&tracker_issue, &self.config)?;
-            let issue_id = normalized.id.clone();
-            // Summary discovery may see a reopened issue before the next
-            // full snapshot can reconcile its retained run.
-            if self.pending_recovery.as_ref().is_some_and(|records| {
-                records
-                    .iter()
-                    .any(|record| record.issue.id == issue_id && record.recovered_run.is_some())
-            }) {
-                self.last_full_detail_refresh_at = None;
-                continue;
-            }
-            let should_dispatch = match self.executions.get(&issue_id) {
-                Some(execution) => match execution.status() {
-                    SchedulerStatus::Unclaimed => true,
-                    SchedulerStatus::RetryQueued => execution
-                        .retry()
-                        .is_some_and(|retry| retry.due_at <= observed_at),
-                    SchedulerStatus::Released => false,
-                    SchedulerStatus::Claimed | SchedulerStatus::Running => false,
-                },
-                None => true,
-            };
-            if !should_dispatch {
-                continue;
-            }
-
-            if normalized
-                .repository_binding
-                .as_ref()
-                .is_some_and(|binding| binding.resolved_binding().is_none())
-            {
-                // Keep typed routing failures visible to the control plane but
-                // never materialize a workspace for a blocked candidate.
-                let mut execution = self
-                    .remove_execution(&issue_id)
-                    .unwrap_or_else(|| IssueExecution::new(normalized.clone(), observed_at));
-                execution.refresh_issue(normalized)?;
-                self.insert_execution(issue_id, execution);
-                continue;
-            }
-
-            if !self.admit_model_run(&normalized, observed_at) {
-                // Keep parked issues visible even when they never ran.
-                let mut execution = self
-                    .remove_execution(&issue_id)
-                    .unwrap_or_else(|| IssueExecution::new(normalized.clone(), observed_at));
-                execution.refresh_issue(normalized)?;
-                self.insert_execution(issue_id, execution);
-                continue;
-            }
-
-            let state_key = normalized_state_name(&normalized.state.name);
-            let issue_id = normalized.id.clone();
-
-            if let Some(limit) =
-                state_limit_for(&self.config.max_concurrent_agents_by_state, &state_key)
-            {
-                let running_in_state = self.running_count_for_normalized_state(&state_key)
-                    + planned_running_by_state
-                        .get(&state_key)
-                        .copied()
-                        .unwrap_or_default();
-                if running_in_state >= usize::try_from(limit).unwrap_or(usize::MAX) {
-                    continue;
-                }
-            }
-
-            if self.reconcile_hierarchy_issue(&tracker_issue, None)? || self.hierarchy_state_dirty {
-                self.hierarchy_state_dirty = true;
-                self.persist_orchestrator_state().await?;
-            }
-            // Keep the known execution hydrated with the same detailed issue
-            // that just drove hierarchy reconciliation. The later known-
-            // candidate pass must not reintroduce an older child-edge list.
-            self.refresh_execution_issue(&issue_id, normalized.clone())?;
-
-            if normalized.sub_issues.is_empty() && self.parent_issue_ids.contains(&normalized.id) {
-                continue;
-            }
-
-            // Check the ancestor fence before parent eligibility can persist a
-            // dispatch intent and acquire leases. A nested parent may be
-            // reactivated while a higher parent is integrating retained
-            // evidence; leaving the intent behind would make the nested
-            // parent permanently undispatchable after the higher lease ends.
-            if self
-                .hierarchy_state
-                .has_active_dispatched_ancestor(&issue_id)
-            {
-                continue;
-            }
-
-            let parent_repair_retry = self
-                .hierarchy_state
-                .parent_integrations
-                .get(&issue_id)
-                .is_some_and(|controller| {
-                    matches!(
-                        controller.state,
-                        super::ParentIntegrationState::Fixing { .. }
-                    )
-                });
-            if !normalized.sub_issues.is_empty() && !parent_repair_retry {
-                let parent_retry = self
-                    .executions
-                    .get(&issue_id)
-                    .is_some_and(|execution| execution.status() == SchedulerStatus::RetryQueued);
-                if !self
-                    .parent_dispatch_is_eligible(
-                        &tracker_issue,
-                        &normalized,
-                        observed_at,
-                        parent_retry,
-                        reachable_child_edges,
-                    )
-                    .await?
-                {
-                    continue;
-                }
-            }
-
-            if let Some(hierarchy_generation) = self
-                .hierarchy_state
-                .hierarchy
-                .values()
-                .filter(|snapshot| {
-                    snapshot
-                        .required_child_edges
-                        .iter()
-                        .any(|edge| edge.required && edge.child_id == issue_id)
-                })
-                .map(|snapshot| snapshot.generation)
-                .next()
-            {
-                let previous_state = self.hierarchy_state.clone();
-                self.hierarchy_state
-                    .run_hierarchy_generations
-                    .insert(issue_id.clone(), hierarchy_generation);
-                if let Err(error) = self.persist_orchestrator_state().await {
-                    self.hierarchy_state = previous_state;
-                    let error = self
-                        .clear_parent_dispatch_intent_after_preparation_failure(&issue_id, error)
-                        .await;
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
-            }
-
-            let workspace = match self
-                .workspace
-                .ensure_workspace(&normalized, observed_at)
-                .await
-            {
-                Ok(workspace) => workspace,
-                Err(error) => {
-                    let error = self
-                        .clear_parent_dispatch_intent_after_preparation_failure(
-                            &issue_id,
-                            SchedulerError::Workspace {
-                                detail: error.to_string(),
-                            },
-                        )
-                        .await;
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
-            };
-
-            if !normalized.sub_issues.is_empty() && !parent_repair_retry {
-                let targets = match self
-                    .workspace
-                    .parent_workspace_targets(&normalized, &workspace)
-                    .await
-                {
-                    Ok(targets) => targets,
-                    Err(error) => {
-                        let error = self
-                            .clear_parent_dispatch_intent_after_preparation_failure(
-                                &issue_id,
-                                SchedulerError::Workspace {
-                                    detail: error.to_string(),
-                                },
-                            )
-                            .await;
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
-                        continue;
-                    }
-                };
-                let input_version = parent_targets_input_version(
-                    self.hierarchy_state
-                        .hierarchy
-                        .get(&issue_id)
-                        .map_or(0, |snapshot| snapshot.generation),
-                    &targets,
-                );
-                let previous_state = self.hierarchy_state.clone();
-                let result = self
-                    .hierarchy_state
-                    .parent_integrations
-                    .get_mut(&issue_id)
-                    .ok_or_else(|| SchedulerError::Workspace {
-                        detail: "parent workspace has no durable integration controller".to_owned(),
-                    })?
-                    .record_workspace_prepared(targets, &input_version, observed_at);
-                if let Err(error) = result {
-                    self.hierarchy_state = previous_state;
-                    let error = self
-                        .clear_parent_dispatch_intent_after_preparation_failure(
-                            &issue_id,
-                            error.into(),
-                        )
-                        .await;
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
-                if let Err(error) = self.persist_orchestrator_state().await {
-                    self.hierarchy_state = previous_state;
-                    let error = self
-                        .clear_parent_dispatch_intent_after_preparation_failure(&issue_id, error)
-                        .await;
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
-            }
-
-            if let Some(normal_retry_count) = self
-                .executions
-                .get(&issue_id)
-                .and_then(IssueExecution::retry)
-                .map(|retry| retry.normal_retry_count)
-            {
-                // Keep the durable pending-retry marker intact until the
-                // worker's start_run preparation writes the replacement run
-                // manifest. A crash before start_workers must recover the
-                // queued retry rather than an advanced, unqueued count.
-                if let Err(error) = self
-                    .workspace
-                    .persist_retry_count(&workspace, normal_retry_count)
-                    .await
-                {
-                    let error = self
-                        .clear_parent_dispatch_intent_after_preparation_failure(
-                            &issue_id,
-                            SchedulerError::Workspace {
-                                detail: error.to_string(),
-                            },
-                        )
-                        .await;
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
-            }
-
-            let worker_id = match self.next_worker_id() {
-                Ok(worker_id) => worker_id,
-                Err(error) => {
-                    let error = self
-                        .clear_parent_dispatch_intent_after_preparation_failure(&issue_id, error)
-                        .await;
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
-            };
-            let previous_retry = self
-                .executions
-                .get(&issue_id)
-                .and_then(IssueExecution::retry)
-                .map(|retry| retry.attempt);
-            let run = RunAttempt::new(
-                worker_id.clone(),
-                normalized.id.clone(),
-                normalized.identifier.clone(),
-                workspace.path.clone(),
+        // An error that ends the preparation early must not strand the issues
+        // prepared before it: their launches are already saved.
+        if let Err(error) = self
+            .prepare_launches(
+                ready,
+                available_capacity,
                 observed_at,
-                previous_retry,
-                self.config.max_turns,
+                reachable_child_edges,
+                &mut pending_launches,
+                &mut first_error,
             )
-            .with_repository_binding(
-                normalized
-                    .repository_binding
-                    .as_ref()
-                    .and_then(RepositoryBindingOutcome::resolved_binding)
-                    .cloned(),
-            );
-            let route = match decide_issue_route(&normalized, &self.config) {
-                Ok(route) => route,
-                Err(error) => {
-                    let error = self
-                        .clear_parent_dispatch_intent_after_preparation_failure(&issue_id, error)
-                        .await;
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
-            };
-
-            let mut execution = self
-                .remove_execution(&issue_id)
-                .unwrap_or_else(|| IssueExecution::new(normalized.clone(), observed_at));
-            if let Err(error) = execution.refresh_issue(normalized.clone()) {
-                self.insert_execution(issue_id.clone(), execution);
-                let error = self
-                    .clear_parent_dispatch_intent_after_preparation_failure(&issue_id, error.into())
-                    .await;
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-                continue;
-            }
-            if let Err(error) = execution.attach_workspace(workspace.clone()) {
-                self.insert_execution(issue_id.clone(), execution);
-                let error = self
-                    .clear_parent_dispatch_intent_after_preparation_failure(&issue_id, error.into())
-                    .await;
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-                continue;
-            }
-            let execution_before_claim = execution.clone();
-            let unclaimed_execution = execution_before_claim.clone();
-            execution = match execution.claim(run.clone()) {
-                Ok(execution) => execution,
-                Err(error) => {
-                    self.insert_execution(issue_id.clone(), execution_before_claim);
-                    let error = self
-                        .clear_parent_dispatch_intent_after_preparation_failure(
-                            &issue_id,
-                            error.into(),
-                        )
-                        .await;
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
-            };
-            let claimed_run = execution
-                .current_run()
-                .cloned()
-                .expect("claimed execution must expose the claimed run");
-
-            let start_request = WorkerStartRequest {
-                issue: normalized.clone(),
-                workspace,
-                run: claimed_run.clone(),
-                route,
-                memory_grant_registry_recovered: self
-                    .recovered_memory_issue_ids
-                    .contains(&issue_id),
-                expected_parent_conversation_id: (!normalized.sub_issues.is_empty())
-                    .then(|| {
-                        self.hierarchy_state
-                            .parent_integrations
-                            .get(&issue_id)
-                            .and_then(|controller| controller.conversation_id.clone())
-                    })
-                    .flatten(),
-                parent_repair: self
-                    .hierarchy_state
-                    .parent_integrations
-                    .get(&issue_id)
-                    .and_then(|controller| {
-                        controller
-                            .repair_attempts
-                            .iter()
-                            .rev()
-                            .find(|repair| {
-                                repair.status == ParentRepairStatus::ChangesRequested
-                                    || (repair.status == ParentRepairStatus::Implementing
-                                        && !repair.implementation_completed)
-                            })
-                            .cloned()
-                    }),
-            };
-
-            if !normalized.sub_issues.is_empty() && !start_request.route.dry_run {
-                let previous_state = self.hierarchy_state.clone();
-                if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue_id) {
-                    ledger.launch_begins();
-                }
-                let input_version = self
-                    .hierarchy_state
-                    .parent_integrations
-                    .get(&issue_id)
-                    .map(parent_controller_input_version)
-                    .unwrap_or_default();
-                let result = self
-                    .hierarchy_state
-                    .parent_integrations
-                    .get_mut(&issue_id)
-                    .ok_or_else(|| SchedulerError::Workspace {
-                        detail: "parent launch has no durable integration controller".to_owned(),
-                    })?
-                    .start_attempt_intent(
-                        "parent integration harness run",
-                        format!("parent-run:{}", claimed_run.worker_id),
-                        ParentAttemptRoot::ParentRoot,
-                        effective_stall_timeout(self.config.stall_timeout_ms).as_u64(),
-                        input_version,
-                        observed_at,
-                    );
-                if let Err(error) = result {
-                    self.hierarchy_state = previous_state;
-                    self.insert_execution(issue_id.clone(), unclaimed_execution);
-                    let error = self
-                        .clear_parent_dispatch_intent_after_preparation_failure(
-                            &issue_id,
-                            error.into(),
-                        )
-                        .await;
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
-                if let Err(error) = self.persist_orchestrator_state().await {
-                    self.hierarchy_state = previous_state;
-                    self.insert_execution(issue_id.clone(), unclaimed_execution);
-                    let error = self
-                        .clear_parent_dispatch_intent_after_preparation_failure(&issue_id, error)
-                        .await;
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
-            } else if !start_request.route.dry_run
-                && let Err(error) = self.persist_launch_intent(&issue_id).await
-            {
-                self.insert_execution(issue_id.clone(), unclaimed_execution);
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-                continue;
-            }
-
-            if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue_id)
-                && ledger.needs_progress_baseline()
-            {
-                ledger.expect_progress_baseline(state_key.clone(), observed_at);
-                self.settle_finished_run_in(&issue_id, execution.workspace());
-            }
-            if !start_request.route.dry_run {
-                // A report left by an interrupted run says nothing about this one.
-                self.workspace
-                    .take_worker_disposition(&start_request.workspace)
-                    .await;
-            }
-            *planned_running_by_state.entry(state_key).or_default() += 1;
-            pending_launches.push((issue_id, execution, claimed_run, start_request));
+            .await
+        {
+            first_error.get_or_insert(error);
         }
-
         let start_results = self
             .worker
             .start_workers(
@@ -7430,6 +7032,493 @@ where
         }
 
         first_error.map_or(Ok(()), Err)
+    }
+
+    async fn prepare_launches(
+        &mut self,
+        ready: Vec<TrackerIssue>,
+        available_capacity: usize,
+        observed_at: TimestampMs,
+        reachable_child_edges: Option<&BTreeSet<(IssueId, IssueId)>>,
+        pending_launches: &mut Vec<PreparedLaunch>,
+        first_error: &mut Option<SchedulerError>,
+    ) -> Result<(), SchedulerError> {
+        let mut planned_running_by_state: HashMap<String, usize> = HashMap::new();
+
+        for tracker_issue in ready {
+            if pending_launches.len() >= available_capacity {
+                break;
+            }
+
+            let normalized = normalize_tracker_issue(&tracker_issue, &self.config)?;
+            let issue_id = normalized.id.clone();
+            // Summary discovery may see a reopened issue before the next
+            // full snapshot can reconcile its retained run.
+            if self.pending_recovery.as_ref().is_some_and(|records| {
+                records
+                    .iter()
+                    .any(|record| record.issue.id == issue_id && record.recovered_run.is_some())
+            }) {
+                self.last_full_detail_refresh_at = None;
+                continue;
+            }
+            let should_dispatch = match self.executions.get(&issue_id) {
+                Some(execution) => match execution.status() {
+                    SchedulerStatus::Unclaimed => true,
+                    SchedulerStatus::RetryQueued => execution
+                        .retry()
+                        .is_some_and(|retry| retry.due_at <= observed_at),
+                    SchedulerStatus::Released => false,
+                    SchedulerStatus::Claimed | SchedulerStatus::Running => false,
+                },
+                None => true,
+            };
+            if !should_dispatch {
+                continue;
+            }
+
+            if normalized
+                .repository_binding
+                .as_ref()
+                .is_some_and(|binding| binding.resolved_binding().is_none())
+            {
+                // Keep typed routing failures visible to the control plane but
+                // never materialize a workspace for a blocked candidate.
+                let mut execution = self
+                    .remove_execution(&issue_id)
+                    .unwrap_or_else(|| IssueExecution::new(normalized.clone(), observed_at));
+                execution.refresh_issue(normalized)?;
+                self.insert_execution(issue_id, execution);
+                continue;
+            }
+
+            if !self.admit_model_run(&normalized, observed_at) {
+                // Keep parked issues visible even when they never ran.
+                let mut execution = self
+                    .remove_execution(&issue_id)
+                    .unwrap_or_else(|| IssueExecution::new(normalized.clone(), observed_at));
+                execution.refresh_issue(normalized)?;
+                self.insert_execution(issue_id, execution);
+                continue;
+            }
+
+            let state_key = normalized_state_name(&normalized.state.name);
+            let issue_id = normalized.id.clone();
+
+            if let Some(limit) =
+                state_limit_for(&self.config.max_concurrent_agents_by_state, &state_key)
+            {
+                let running_in_state = self.running_count_for_normalized_state(&state_key)
+                    + planned_running_by_state
+                        .get(&state_key)
+                        .copied()
+                        .unwrap_or_default();
+                if running_in_state >= usize::try_from(limit).unwrap_or(usize::MAX) {
+                    continue;
+                }
+            }
+
+            if self.reconcile_hierarchy_issue(&tracker_issue, None)? || self.hierarchy_state_dirty {
+                self.hierarchy_state_dirty = true;
+                self.persist_orchestrator_state().await?;
+            }
+            // Keep the known execution hydrated with the same detailed issue
+            // that just drove hierarchy reconciliation. The later known-
+            // candidate pass must not reintroduce an older child-edge list.
+            self.refresh_execution_issue(&issue_id, normalized.clone())?;
+
+            if normalized.sub_issues.is_empty() && self.parent_issue_ids.contains(&normalized.id) {
+                continue;
+            }
+
+            // Check the ancestor fence before parent eligibility can persist a
+            // dispatch intent and acquire leases. A nested parent may be
+            // reactivated while a higher parent is integrating retained
+            // evidence; leaving the intent behind would make the nested
+            // parent permanently undispatchable after the higher lease ends.
+            if self
+                .hierarchy_state
+                .has_active_dispatched_ancestor(&issue_id)
+            {
+                continue;
+            }
+
+            let parent_repair_retry = self
+                .hierarchy_state
+                .parent_integrations
+                .get(&issue_id)
+                .is_some_and(|controller| {
+                    matches!(
+                        controller.state,
+                        super::ParentIntegrationState::Fixing { .. }
+                    )
+                });
+            if !normalized.sub_issues.is_empty() && !parent_repair_retry {
+                let parent_retry = self
+                    .executions
+                    .get(&issue_id)
+                    .is_some_and(|execution| execution.status() == SchedulerStatus::RetryQueued);
+                if !self
+                    .parent_dispatch_is_eligible(
+                        &tracker_issue,
+                        &normalized,
+                        observed_at,
+                        parent_retry,
+                        reachable_child_edges,
+                    )
+                    .await?
+                {
+                    continue;
+                }
+            }
+
+            if let Some(hierarchy_generation) = self
+                .hierarchy_state
+                .hierarchy
+                .values()
+                .filter(|snapshot| {
+                    snapshot
+                        .required_child_edges
+                        .iter()
+                        .any(|edge| edge.required && edge.child_id == issue_id)
+                })
+                .map(|snapshot| snapshot.generation)
+                .next()
+            {
+                let previous_state = self.hierarchy_state.clone();
+                self.hierarchy_state
+                    .run_hierarchy_generations
+                    .insert(issue_id.clone(), hierarchy_generation);
+                if let Err(error) = self.persist_orchestrator_state().await {
+                    self.hierarchy_state = previous_state;
+                    let error = self
+                        .clear_parent_dispatch_intent_after_preparation_failure(&issue_id, error)
+                        .await;
+                    if first_error.is_none() {
+                        *first_error = Some(error);
+                    }
+                    continue;
+                }
+            }
+
+            let workspace = match self
+                .workspace
+                .ensure_workspace(&normalized, observed_at)
+                .await
+            {
+                Ok(workspace) => workspace,
+                Err(error) => {
+                    let error = self
+                        .clear_parent_dispatch_intent_after_preparation_failure(
+                            &issue_id,
+                            SchedulerError::Workspace {
+                                detail: error.to_string(),
+                            },
+                        )
+                        .await;
+                    if first_error.is_none() {
+                        *first_error = Some(error);
+                    }
+                    continue;
+                }
+            };
+
+            if !normalized.sub_issues.is_empty() && !parent_repair_retry {
+                let targets = match self
+                    .workspace
+                    .parent_workspace_targets(&normalized, &workspace)
+                    .await
+                {
+                    Ok(targets) => targets,
+                    Err(error) => {
+                        let error = self
+                            .clear_parent_dispatch_intent_after_preparation_failure(
+                                &issue_id,
+                                SchedulerError::Workspace {
+                                    detail: error.to_string(),
+                                },
+                            )
+                            .await;
+                        if first_error.is_none() {
+                            *first_error = Some(error);
+                        }
+                        continue;
+                    }
+                };
+                let input_version = parent_targets_input_version(
+                    self.hierarchy_state
+                        .hierarchy
+                        .get(&issue_id)
+                        .map_or(0, |snapshot| snapshot.generation),
+                    &targets,
+                );
+                let previous_state = self.hierarchy_state.clone();
+                let result = self
+                    .hierarchy_state
+                    .parent_integrations
+                    .get_mut(&issue_id)
+                    .ok_or_else(|| SchedulerError::Workspace {
+                        detail: "parent workspace has no durable integration controller".to_owned(),
+                    })?
+                    .record_workspace_prepared(targets, &input_version, observed_at);
+                if let Err(error) = result {
+                    self.hierarchy_state = previous_state;
+                    let error = self
+                        .clear_parent_dispatch_intent_after_preparation_failure(
+                            &issue_id,
+                            error.into(),
+                        )
+                        .await;
+                    if first_error.is_none() {
+                        *first_error = Some(error);
+                    }
+                    continue;
+                }
+                if let Err(error) = self.persist_orchestrator_state().await {
+                    self.hierarchy_state = previous_state;
+                    let error = self
+                        .clear_parent_dispatch_intent_after_preparation_failure(&issue_id, error)
+                        .await;
+                    if first_error.is_none() {
+                        *first_error = Some(error);
+                    }
+                    continue;
+                }
+            }
+
+            if let Some(normal_retry_count) = self
+                .executions
+                .get(&issue_id)
+                .and_then(IssueExecution::retry)
+                .map(|retry| retry.normal_retry_count)
+            {
+                // Keep the durable pending-retry marker intact until the
+                // worker's start_run preparation writes the replacement run
+                // manifest. A crash before start_workers must recover the
+                // queued retry rather than an advanced, unqueued count.
+                if let Err(error) = self
+                    .workspace
+                    .persist_retry_count(&workspace, normal_retry_count)
+                    .await
+                {
+                    let error = self
+                        .clear_parent_dispatch_intent_after_preparation_failure(
+                            &issue_id,
+                            SchedulerError::Workspace {
+                                detail: error.to_string(),
+                            },
+                        )
+                        .await;
+                    if first_error.is_none() {
+                        *first_error = Some(error);
+                    }
+                    continue;
+                }
+            }
+
+            let worker_id = match self.next_worker_id() {
+                Ok(worker_id) => worker_id,
+                Err(error) => {
+                    let error = self
+                        .clear_parent_dispatch_intent_after_preparation_failure(&issue_id, error)
+                        .await;
+                    if first_error.is_none() {
+                        *first_error = Some(error);
+                    }
+                    continue;
+                }
+            };
+            let previous_retry = self
+                .executions
+                .get(&issue_id)
+                .and_then(IssueExecution::retry)
+                .map(|retry| retry.attempt);
+            let run = RunAttempt::new(
+                worker_id.clone(),
+                normalized.id.clone(),
+                normalized.identifier.clone(),
+                workspace.path.clone(),
+                observed_at,
+                previous_retry,
+                self.config.max_turns,
+            )
+            .with_repository_binding(
+                normalized
+                    .repository_binding
+                    .as_ref()
+                    .and_then(RepositoryBindingOutcome::resolved_binding)
+                    .cloned(),
+            );
+            let route = match decide_issue_route(&normalized, &self.config) {
+                Ok(route) => route,
+                Err(error) => {
+                    let error = self
+                        .clear_parent_dispatch_intent_after_preparation_failure(&issue_id, error)
+                        .await;
+                    if first_error.is_none() {
+                        *first_error = Some(error);
+                    }
+                    continue;
+                }
+            };
+
+            let mut execution = self
+                .remove_execution(&issue_id)
+                .unwrap_or_else(|| IssueExecution::new(normalized.clone(), observed_at));
+            if let Err(error) = execution.refresh_issue(normalized.clone()) {
+                self.insert_execution(issue_id.clone(), execution);
+                let error = self
+                    .clear_parent_dispatch_intent_after_preparation_failure(&issue_id, error.into())
+                    .await;
+                if first_error.is_none() {
+                    *first_error = Some(error);
+                }
+                continue;
+            }
+            if let Err(error) = execution.attach_workspace(workspace.clone()) {
+                self.insert_execution(issue_id.clone(), execution);
+                let error = self
+                    .clear_parent_dispatch_intent_after_preparation_failure(&issue_id, error.into())
+                    .await;
+                if first_error.is_none() {
+                    *first_error = Some(error);
+                }
+                continue;
+            }
+            let execution_before_claim = execution.clone();
+            let unclaimed_execution = execution_before_claim.clone();
+            execution = match execution.claim(run.clone()) {
+                Ok(execution) => execution,
+                Err(error) => {
+                    self.insert_execution(issue_id.clone(), execution_before_claim);
+                    let error = self
+                        .clear_parent_dispatch_intent_after_preparation_failure(
+                            &issue_id,
+                            error.into(),
+                        )
+                        .await;
+                    if first_error.is_none() {
+                        *first_error = Some(error);
+                    }
+                    continue;
+                }
+            };
+            let claimed_run = execution
+                .current_run()
+                .cloned()
+                .expect("claimed execution must expose the claimed run");
+
+            let start_request = WorkerStartRequest {
+                issue: normalized.clone(),
+                workspace,
+                run: claimed_run.clone(),
+                route,
+                memory_grant_registry_recovered: self
+                    .recovered_memory_issue_ids
+                    .contains(&issue_id),
+                expected_parent_conversation_id: (!normalized.sub_issues.is_empty())
+                    .then(|| {
+                        self.hierarchy_state
+                            .parent_integrations
+                            .get(&issue_id)
+                            .and_then(|controller| controller.conversation_id.clone())
+                    })
+                    .flatten(),
+                parent_repair: self
+                    .hierarchy_state
+                    .parent_integrations
+                    .get(&issue_id)
+                    .and_then(|controller| {
+                        controller
+                            .repair_attempts
+                            .iter()
+                            .rev()
+                            .find(|repair| {
+                                repair.status == ParentRepairStatus::ChangesRequested
+                                    || (repair.status == ParentRepairStatus::Implementing
+                                        && !repair.implementation_completed)
+                            })
+                            .cloned()
+                    }),
+            };
+
+            if !normalized.sub_issues.is_empty() && !start_request.route.dry_run {
+                let previous_state = self.hierarchy_state.clone();
+                if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue_id) {
+                    ledger.launch_begins();
+                }
+                let input_version = self
+                    .hierarchy_state
+                    .parent_integrations
+                    .get(&issue_id)
+                    .map(parent_controller_input_version)
+                    .unwrap_or_default();
+                let result = self
+                    .hierarchy_state
+                    .parent_integrations
+                    .get_mut(&issue_id)
+                    .ok_or_else(|| SchedulerError::Workspace {
+                        detail: "parent launch has no durable integration controller".to_owned(),
+                    })?
+                    .start_attempt_intent(
+                        "parent integration harness run",
+                        format!("parent-run:{}", claimed_run.worker_id),
+                        ParentAttemptRoot::ParentRoot,
+                        effective_stall_timeout(self.config.stall_timeout_ms).as_u64(),
+                        input_version,
+                        observed_at,
+                    );
+                if let Err(error) = result {
+                    self.hierarchy_state = previous_state;
+                    self.insert_execution(issue_id.clone(), unclaimed_execution);
+                    let error = self
+                        .clear_parent_dispatch_intent_after_preparation_failure(
+                            &issue_id,
+                            error.into(),
+                        )
+                        .await;
+                    if first_error.is_none() {
+                        *first_error = Some(error);
+                    }
+                    continue;
+                }
+                if let Err(error) = self.persist_orchestrator_state().await {
+                    self.hierarchy_state = previous_state;
+                    self.insert_execution(issue_id.clone(), unclaimed_execution);
+                    let error = self
+                        .clear_parent_dispatch_intent_after_preparation_failure(&issue_id, error)
+                        .await;
+                    if first_error.is_none() {
+                        *first_error = Some(error);
+                    }
+                    continue;
+                }
+            } else if !start_request.route.dry_run
+                && let Err(error) = self.persist_launch_intent(&issue_id).await
+            {
+                self.insert_execution(issue_id.clone(), unclaimed_execution);
+                if first_error.is_none() {
+                    *first_error = Some(error);
+                }
+                continue;
+            }
+
+            if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue_id)
+                && ledger.needs_progress_baseline()
+            {
+                ledger.expect_progress_baseline(state_key.clone(), observed_at);
+                self.settle_finished_run_in(&issue_id, execution.workspace());
+            }
+            if !start_request.route.dry_run {
+                // A report left by an interrupted run says nothing about this one.
+                self.workspace
+                    .take_worker_disposition(&start_request.workspace)
+                    .await;
+            }
+            *planned_running_by_state.entry(state_key).or_default() += 1;
+            pending_launches.push((issue_id, execution, claimed_run, start_request));
+        }
+        Ok(())
     }
 
     async fn record_parent_worker_outcome(

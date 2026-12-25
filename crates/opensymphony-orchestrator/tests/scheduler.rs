@@ -12881,6 +12881,174 @@ async fn a_crash_during_every_launch_stops_at_the_limits() {
     }
 }
 
+fn recovered_record(worker_id: Option<&WorkerId>, successful_run: bool) -> RecoveryRecord {
+    RecoveryRecord {
+        issue: normalized_issue("lin-30", "COE-30", "In Progress"),
+        workspace: workspace_record("COE-30", "/tmp/recovered/COE-30"),
+        successful_run,
+        cancelled_run: false,
+        completed_run: worker_id.is_none(),
+        had_in_flight_run: worker_id.is_some(),
+        pending_retry: false,
+        normal_retry_count: 0,
+        retry_scheduled_at: None,
+        retry_due_at: None,
+        retry_reason: None,
+        retry_error: None,
+        harness_kind: Some("openhands_agent_server".to_owned()),
+        interrupt_reason: None,
+        recovered_run: worker_id.map(|worker_id| RecoveredRun {
+            conversation: conversation(worker_id),
+            worker_id: worker_id.clone(),
+            normal_retry_count: 0,
+            repository_binding: None,
+        }),
+    }
+}
+
+/// The worker finished, but OpenSymphony stopped before it noticed. The launch
+/// result was saved in one case and not in the other.
+#[tokio::test]
+async fn a_run_that_finished_unnoticed_is_recorded_after_a_restart() {
+    for launching in [false, true] {
+        for successful in [true, false] {
+            let mut sim = WaitSim::new("In Progress");
+            sim.now += MINUTE_MS;
+            sim.scheduler.tick(ts(sim.now)).await.expect("launch");
+            assert_eq!(sim.launches(), 1);
+            let saved = sim
+                .scheduler
+                .workspace()
+                .persisted_durable_states
+                .iter()
+                .rev()
+                .find(|state| state["dispatch"]["lin-30"]["launching"] == launching)
+                .cloned();
+            sim.scheduler.workspace_mut().durable_state = Some(saved.expect("saved state"));
+            sim.restart(false);
+            let record = recovered_record(None, successful);
+            let workspace = sim.scheduler.workspace_mut();
+            workspace
+                .records
+                .insert("lin-30".to_owned(), record.workspace.clone());
+            workspace.recoveries.push(record);
+            workspace
+                .dispositions
+                .push_back(waiting_for(WaitReason::Human));
+            sim.now += MINUTE_MS;
+            sim.scheduler.tick(ts(sim.now)).await.expect("restart");
+            let state = sim.scheduler.workspace().durable_state.clone();
+            let ledger = state.expect("state")["dispatch"]["lin-30"].clone();
+            // The retry of a failed run is due at once.
+            assert_eq!(
+                ledger["usage"]["model_runs"],
+                if successful { 1 } else { 2 }
+            );
+            if successful {
+                assert_eq!(sim.wait_reason(), Some(WaitReason::Human));
+                sim.run_minutes(5).await;
+                assert_eq!(sim.launches(), 1);
+            } else {
+                assert_eq!(ledger["failed_runs"], 1);
+            }
+        }
+    }
+}
+
+/// The turn of a run that may not resume could still be using tokens.
+#[tokio::test]
+async fn a_run_that_may_not_resume_is_stopped_after_a_restart() {
+    for confirmed in [true, false] {
+        let mut sim = WaitSim::with_policy(
+            "In Progress",
+            DispatchPolicy {
+                max_runs_per_issue: Some(1),
+                ..DispatchPolicy::default()
+            },
+        );
+        sim.now += MINUTE_MS;
+        sim.scheduler.tick(ts(sim.now)).await.expect("launch");
+        let saved = sim
+            .scheduler
+            .workspace()
+            .persisted_durable_states
+            .iter()
+            .find(|state| state["dispatch"]["lin-30"]["launching"] == true)
+            .cloned();
+        sim.scheduler.workspace_mut().durable_state = Some(saved.expect("saved launch"));
+        sim.config.stall_timeout_ms = Some(MINUTE_MS);
+        sim.restart(false);
+        let worker_id = WorkerId::new("worker-live").expect("worker id");
+        let record = recovered_record(Some(&worker_id), false);
+        let workspace = sim.scheduler.workspace_mut();
+        workspace
+            .records
+            .insert("lin-30".to_owned(), record.workspace.clone());
+        workspace.recoveries.push(record);
+        if !confirmed {
+            sim.scheduler.worker_mut().interrupt_results.push_back(Ok(
+                WorkerInterruptAcknowledgement {
+                    accepted: false,
+                    detail: None,
+                    timed_out: false,
+                },
+            ));
+        }
+        sim.now += MINUTE_MS;
+        sim.scheduler.tick(ts(sim.now)).await.expect("restart");
+        assert!(!sim.scheduler.worker().interrupts.is_empty());
+        assert_eq!(sim.wait_reason(), Some(WaitReason::BudgetExhausted));
+        let status = |sim: &WaitSim| {
+            let issue_id = IssueId::new("lin-30").expect("issue id");
+            sim.scheduler
+                .execution(&issue_id)
+                .expect("tracked")
+                .status()
+        };
+        if !confirmed {
+            assert_eq!(status(&sim), SchedulerStatus::Running);
+            sim.now += 2 * MINUTE_MS;
+            sim.scheduler.tick(ts(sim.now)).await.expect("stop again");
+        }
+        assert_ne!(status(&sim), SchedulerStatus::Running);
+        assert_eq!(sim.scheduler.worker().aborted.len(), 1);
+        sim.run_minutes(5).await;
+        assert_eq!(sim.launches(), 1);
+    }
+}
+
+/// Saving the state fails once, at every point of a pass over two issues.
+#[tokio::test]
+async fn a_failed_save_never_charges_a_run_that_did_not_start() {
+    for failing_save in 0..8 {
+        let mut sim = WaitSim::new("In Progress");
+        sim.scheduler.tracker_mut().active.push(tracker_issue(
+            "lin-31",
+            "COE-31",
+            "In Progress",
+            1,
+        ));
+        let snapshot = tracker_state_snapshot("lin-31", "COE-31", "In Progress", "started", 0);
+        sim.scheduler
+            .tracker_mut()
+            .states
+            .insert("lin-31".to_owned(), snapshot);
+        sim.scheduler.workspace_mut().persist_durable_state_results = (0..failing_save)
+            .map(|_| Ok(()))
+            .chain([Err(FakeError::new("disk full"))])
+            .collect();
+        for _ in 0..3 {
+            sim.now += MINUTE_MS;
+            let _ = sim.scheduler.tick(ts(sim.now)).await;
+        }
+        assert_eq!(sim.launches(), 2, "failing save {failing_save}");
+        for issue in sim.scheduler.snapshot(ts(sim.now)).issues {
+            let usage = issue.usage.expect("usage");
+            assert_eq!(usage.model_runs, 1, "failing save {failing_save}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_launch_that_cannot_be_saved_does_not_start() {
     let mut sim = WaitSim::new("In Progress");
