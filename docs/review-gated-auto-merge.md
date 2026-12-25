@@ -220,6 +220,12 @@ It never checks out a proposed branch or runs its code or artifacts.
   `github-actions[bot]`. A missing, running or newly requested scan stays
   pending. A PR that changes `claude-code-review.yml` cannot get a clean result.
   More than seven `review-this` requests exceed the scan limit.
+- **Keep `CLAUDE.md` and Claude hooks self-contained.** The gate holds changes to
+  `CLAUDE.md` and `.claude/`, but not to other files they use. The Claude review
+  reads those files from the PR head. If `CLAUDE.md` imports
+  `@docs/review-rules.md`, or a hook runs a script from the repository, a PR can
+  edit that file, influence its own review and merge without a maintainer. Put
+  the rules directly in `CLAUDE.md` and the commands directly in the hook.
 - The gate requires successful completed checks for the head, an active
   ruleset and a clean GitHub merge state. It checks both paths of renames.
   Changes under `.github/`, shared skills, workflow and agent instructions
