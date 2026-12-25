@@ -2158,6 +2158,9 @@ fn generate_central_config(source: &SourceContext) -> Result<String, MigrationEr
             "harness_env": source.workflow.front_matter.routing.harness_env.clone(),
             "model_env": source.workflow.front_matter.routing.model_env.clone(),
             "model_profile_env": source.workflow.front_matter.routing.model_profile_env.clone(),
+            "service_tier": source.workflow.front_matter.routing.service_tier.clone(),
+            "service_tier_env": source.workflow.front_matter.routing.service_tier_env.clone(),
+            "allowed_service_tiers": source.workflow.front_matter.routing.allowed_service_tiers.clone(),
         },
         "tracker_profiles": {
             "legacy-linear": {
@@ -2165,6 +2168,7 @@ fn generate_central_config(source: &SourceContext) -> Result<String, MigrationEr
                 "endpoint": source.workflow.front_matter.tracker.endpoint.clone().unwrap_or_else(|| "https://api.linear.app/graphql".to_owned()),
                 "credential": "linear-api-key",
                 "active_states": source.workflow.front_matter.tracker.active_states.clone().unwrap_or_else(|| vec!["Todo".to_owned(), "In Progress".to_owned(), "Rework".to_owned()]),
+                "waiting_states": source.workflow.front_matter.tracker.waiting_states.clone(),
                 "terminal_states": source.workflow.front_matter.tracker.terminal_states.clone().unwrap_or_else(|| vec!["Done".to_owned(), "Canceled".to_owned()]),
             }
         },
@@ -2197,6 +2201,10 @@ fn generate_central_config(source: &SourceContext) -> Result<String, MigrationEr
             "max_turns": source.workflow.front_matter.agent.max_turns.as_ref().map(|value| migrated_positive_u64(value, "agent.max_turns")).transpose()?,
             "max_retry_backoff_ms": source.workflow.front_matter.agent.max_retry_backoff_ms.as_ref().map(|value| migrated_positive_u64(value, "agent.max_retry_backoff_ms")).transpose()?,
             "stall_timeout_ms": source.workflow.front_matter.agent.stall_timeout_ms.as_ref().map(migrated_stall_timeout_ms).transpose()?,
+            "max_no_progress_continuations": source.workflow.front_matter.agent.max_no_progress_continuations.as_ref().map(|value| migrated_positive_u64(value, "agent.max_no_progress_continuations")).transpose()?,
+            "max_consecutive_failures": source.workflow.front_matter.agent.max_consecutive_failures.as_ref().map(|value| migrated_positive_u64(value, "agent.max_consecutive_failures")).transpose()?,
+            "max_runs_per_issue": source.workflow.front_matter.agent.max_runs_per_issue.as_ref().map(|value| migrated_positive_u64(value, "agent.max_runs_per_issue")).transpose()?,
+            "max_tokens_per_issue": source.workflow.front_matter.agent.max_tokens_per_issue.as_ref().map(|value| migrated_positive_u64(value, "agent.max_tokens_per_issue")).transpose()?,
             "poll_interval_ms": source.workflow.front_matter.polling.interval_ms.as_ref().map(|value| migrated_positive_u64(value, "polling.interval_ms")).transpose()?,
         },
         "hooks": {

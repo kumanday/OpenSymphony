@@ -47,6 +47,9 @@ fn fixture_snapshot(
         issues: vec![IssueSnapshot {
             operator_interactions: Vec::new(),
             harness_capability: None,
+            execution_profile: None,
+            wait: None,
+            issue_usage: None,
             identifier: identifier.to_owned(),
             title: "Test Issue".to_owned(),
             tracker_state: "In Progress".to_owned(),

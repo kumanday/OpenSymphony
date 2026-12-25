@@ -3,6 +3,7 @@ use std::{
     path::PathBuf,
 };
 
+use crate::opensymphony_domain::ServiceTier;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PROMPT_TEMPLATE: &str = "You are working on an issue from Linear.";
@@ -12,6 +13,12 @@ pub const DEFAULT_WORKSPACE_ROOT: &str = "/symphony_workspaces";
 pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_MAX_CONCURRENT_AGENTS: u64 = 10;
 pub const DEFAULT_MAX_TURNS: u64 = 20;
+/// Successful runs that change nothing before an issue is parked.
+pub const DEFAULT_MAX_NO_PROGRESS_CONTINUATIONS: u32 = 3;
+/// Failed model-backed runs that change nothing before an issue is parked.
+pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 10;
+/// Active states that are observed without model inference.
+pub const DEFAULT_WAITING_STATES: &[&str] = &["Human Review"];
 pub const DEFAULT_MAX_RETRY_BACKOFF_MS: u64 = 300_000;
 pub const DEFAULT_STALL_TIMEOUT_MS: u64 = 300_000;
 pub const DEFAULT_OPENHANDS_BASE_URL: &str = "http://127.0.0.1:8000";
@@ -32,6 +39,7 @@ pub const DEFAULT_OPENHANDS_LLM_CREDENTIAL_MODE: &str = "api_key";
 pub const DEFAULT_ROUTING_HARNESS: &str = "openhands_agent_server";
 pub const DEFAULT_ROUTING_HARNESS_ENV: &str = "OPENSYMPHONY_HARNESS";
 pub const DEFAULT_ROUTING_MODEL_ENV: &str = "OPENSYMPHONY_MODEL";
+pub const DEFAULT_ROUTING_SERVICE_TIER_ENV: &str = "OPENSYMPHONY_SERVICE_TIER";
 pub const DEFAULT_ROUTING_MODEL_PROFILE_ENV: &str = "OPENSYMPHONY_MODEL_PROFILE";
 pub const OPENHANDS_LLM_CREDENTIAL_MODE_API_KEY: &str = "api_key";
 pub const OPENHANDS_LLM_CREDENTIAL_MODE_OPENAI_SUBSCRIPTION: &str = "openai_subscription";
@@ -83,6 +91,7 @@ pub struct TrackerFrontMatter {
     #[serde(default)]
     pub project_id_slug_fallbacks: Option<Vec<bool>>,
     pub active_states: Option<Vec<String>>,
+    pub waiting_states: Option<Vec<String>>,
     pub terminal_states: Option<Vec<String>>,
 }
 
@@ -116,6 +125,10 @@ pub struct AgentFrontMatter {
     pub max_retry_backoff_ms: Option<IntegerLike>,
     pub stall_timeout_ms: Option<IntegerLike>,
     pub max_concurrent_agents_by_state: Option<BTreeMap<String, IntegerLike>>,
+    pub max_no_progress_continuations: Option<IntegerLike>,
+    pub max_consecutive_failures: Option<IntegerLike>,
+    pub max_runs_per_issue: Option<IntegerLike>,
+    pub max_tokens_per_issue: Option<IntegerLike>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -128,6 +141,10 @@ pub struct RoutingFrontMatter {
     pub harness_env: Option<String>,
     pub model_env: Option<String>,
     pub model_profile_env: Option<String>,
+    /// Literal tier. Naming anything above `standard` here authorizes it.
+    pub service_tier: Option<String>,
+    pub service_tier_env: Option<String>,
+    pub allowed_service_tiers: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -295,6 +312,7 @@ pub struct TrackerConfig {
     pub project_slugs: Vec<String>,
     pub project_id_slug_fallbacks: Vec<bool>,
     pub active_states: Vec<String>,
+    pub waiting_states: Vec<String>,
     pub terminal_states: Vec<String>,
 }
 
@@ -324,6 +342,10 @@ pub struct AgentConfig {
     pub max_retry_backoff_ms: u64,
     pub stall_timeout_ms: Option<u64>,
     pub max_concurrent_agents_by_state: BTreeMap<String, u64>,
+    pub max_no_progress_continuations: u32,
+    pub max_consecutive_failures: u32,
+    pub max_runs_per_issue: Option<u64>,
+    pub max_tokens_per_issue: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,6 +360,9 @@ pub struct RoutingConfig {
     pub harness_from_env: bool,
     pub model_from_env: bool,
     pub model_profile_from_env: bool,
+    pub service_tier: ServiceTier,
+    /// Which setting selected `service_tier`.
+    pub service_tier_source: String,
     pub dry_run: bool,
 }
 

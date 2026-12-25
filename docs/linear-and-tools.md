@@ -19,7 +19,8 @@ the daemon.
 It is responsible for:
 
 - fetching active candidates for the configured project
-- refreshing current state for already-running issues
+- refreshing current state for already-running and parked issues
+- reading issue text, comments and pull request links to decide whether a parked issue can resume
 - reading terminal issues for startup cleanup
 - normalizing GraphQL payloads into stable domain models
 - serving gateway task graph reads with Linear-native parent, child, and

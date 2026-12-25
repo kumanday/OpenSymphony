@@ -671,6 +671,10 @@ pub struct DurableOrchestratorState {
     /// ancestors; cleanup policy is handled by the later subtree-cleanup slice.
     #[serde(default)]
     pub parent_integrations: BTreeMap<IssueId, ParentIntegrationController>,
+    /// Waits, run admission and usage totals. Persisted so a restart neither
+    /// redispatches parked issues nor loses their spend.
+    #[serde(default)]
+    pub dispatch: BTreeMap<IssueId, super::IssueDispatchLedger>,
 }
 
 impl Default for DurableOrchestratorState {
@@ -683,6 +687,7 @@ impl Default for DurableOrchestratorState {
             run_started_at_by_issue: BTreeMap::new(),
             terminal_orchestrator_issues: BTreeSet::new(),
             parent_integrations: BTreeMap::new(),
+            dispatch: BTreeMap::new(),
         }
     }
 }

@@ -126,6 +126,10 @@ export type {
   DiffLine,
   DiffHunk,
   FileDiffPage,
+  ExecutionProfile,
+  IssueUsage,
+  IssueWait,
+  ServiceTier,
 } from "./run.js";
 
 // terminal

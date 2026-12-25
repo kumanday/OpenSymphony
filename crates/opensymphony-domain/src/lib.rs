@@ -5,12 +5,14 @@ mod issue;
 mod journal;
 mod repository;
 mod runtime;
+mod service_tier;
 mod snapshot;
 mod state_machine;
 mod terminal_log;
 mod time;
 mod timeline;
 mod tracker;
+mod waiting;
 
 pub const CRATE_NAME: &str = "opensymphony-domain";
 
@@ -46,6 +48,7 @@ pub use runtime::{
     RuntimeProgressSnapshot, RuntimeStreamState, StallMetadata, StreamHealth, WorkerOutcomeKind,
     WorkerOutcomeRecord, WorkspaceRecord,
 };
+pub use service_tier::{ExecutionProfile, ServiceTier};
 pub use snapshot::{
     ComponentHealthSnapshot, DaemonSnapshot, HealthStatus, HierarchyStateSnapshot, IssueSnapshot,
     OrchestratorSnapshot, RetrySnapshot, RuntimeStateSnapshot, RuntimeUsageTotals,
@@ -60,6 +63,10 @@ pub use timeline::{TimelineBuilder, belongs_to_run, payload_run_id};
 pub use tracker::{
     TrackerErrorCategory, TrackerIssue, TrackerIssueBlocker, TrackerIssueRef, TrackerIssueState,
     TrackerIssueStateKind, TrackerIssueStateSnapshot, TrackerIssueSummary, TrackerProjectMilestone,
+};
+pub use waiting::{
+    ExternalEvent, ExternalEventKind, IssueObservation, IssueUsage, IssueWait, WaitReason, Watch,
+    WorkerDisposition,
 };
 
 #[cfg(test)]
@@ -198,6 +205,7 @@ mod tests {
     fn sample_conversation(fresh_conversation: bool) -> ConversationMetadata {
         ConversationMetadata {
             harness_capability: None,
+            execution_profile: None,
             conversation_id: must(super::ConversationId::new("conv_260")),
             server_base_url: Some("http://127.0.0.1:3000".to_owned()),
             transport_target: Some("loopback".to_owned()),

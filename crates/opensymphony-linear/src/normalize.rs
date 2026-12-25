@@ -98,7 +98,9 @@ fn normalize_branch_name(branch_name: Option<String>) -> Option<String> {
     })
 }
 
-fn normalize_pr_urls(attachments: Vec<super::graphql::LinearAttachmentNode>) -> Vec<String> {
+pub(super) fn normalize_pr_urls(
+    attachments: Vec<super::graphql::LinearAttachmentNode>,
+) -> Vec<String> {
     attachment_urls(attachments, &["github", "api"])
 }
 

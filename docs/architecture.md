@@ -88,6 +88,7 @@ Rust owns:
 
 - poll cadence
 - issue eligibility
+- whether an eligible issue has work for a model, and parking it when it does not ([rules](waiting-and-service-tiers.md))
 - bounded concurrency
 - retry scheduling
 - stall detection

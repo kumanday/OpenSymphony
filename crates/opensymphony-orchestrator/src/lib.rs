@@ -1,3 +1,4 @@
+mod dispatch_ledger;
 mod hierarchy;
 mod parent_integration;
 mod scheduler;
@@ -16,6 +17,7 @@ pub use crate::opensymphony_domain::{
     TrackerIssueSummary, TrackerStateId, TransitionAction, WorkerAttemptSnapshot, WorkerId,
     WorkerOutcomeKind, WorkerOutcomeRecord, WorkspaceKey, WorkspaceRecord,
 };
+pub use dispatch_ledger::{DispatchPolicy, IssueDispatchLedger, TokenCounters};
 pub use hierarchy::{
     ChildEligibilityEvidence, DurableOrchestratorState, HierarchyBlockedReason, HierarchyChildEdge,
     HierarchyReconciliation, HierarchySnapshot, LeaseError, LeaseKind, LeaseOwner, LeaseRecord,
@@ -125,6 +127,7 @@ mod tests {
             DurationMs::new(300_000),
             Some(ConversationMetadata {
                 harness_capability: None,
+                execution_profile: None,
                 conversation_id: must(ConversationId::new("conv_260")),
                 server_base_url: Some("http://127.0.0.1:3000".to_owned()),
                 transport_target: Some("loopback".to_owned()),

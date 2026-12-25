@@ -67,6 +67,7 @@ pub struct RuntimeProjection {
     terminal_waits: BTreeMap<String, (String, bool)>,
     completed_terminals: BTreeSet<String>,
     filesystem_callbacks: BTreeSet<String>,
+    usage_reported: bool,
 }
 
 impl RuntimeProjection {
@@ -90,6 +91,11 @@ impl RuntimeProjection {
 
     pub fn last_cursor(&self) -> Option<(u64, u64)> {
         self.last
+    }
+
+    /// Whether the agent reported token usage for a turn of this run.
+    pub fn usage_reported(&self) -> bool {
+        self.usage_reported
     }
 
     pub fn cursor_callback_saturated(&self) -> bool {
@@ -251,6 +257,7 @@ impl RuntimeProjection {
             // response counters separately from context occupancy; do not infer
             // delta accumulation from the peer's response observation.
             let payload = reported_turn_usage(&frame.payload)?;
+            self.usage_reported = true;
             return Some(RuntimeUpdate {
                 sequence: frame.sequence,
                 generation: *generation,

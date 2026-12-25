@@ -8,6 +8,7 @@ use crate::opensymphony_workspace::{AcpProcessState, AcpSessionIdentity, AcpSess
 use tokio_util::sync::CancellationToken;
 
 pub(super) const KIND: &str = "acp";
+const TURN_USAGE_KIND: &str = "turn_usage";
 #[derive(Clone)]
 pub(super) struct ActiveSession {
     pub handle: SessionHandle,
@@ -714,6 +715,7 @@ async fn try_run(
     if let Some(scope) = memory_prompt {
         prompt.push_str(&scope);
     }
+    prompt = crate::opensymphony_workspace::with_waiting_contract(prompt);
     manifest.status = RunStatus::Running;
     manifest.started_at = Some(chrono::Utc::now());
     if let Some(envelope) = manifest.runtime_envelope.as_mut() {
@@ -735,6 +737,7 @@ async fn try_run(
     let view = conversation_view(&raw).map_err(|e| e.to_string())?;
     let mut metadata = conversation_metadata_from_manifest(&view);
     metadata.stream_state = RuntimeStreamState::Ready;
+    metadata.fresh_conversation = fresh;
     let mut capability = crate::opensymphony_acp::run_capability(&snapshot.state);
     metadata.harness_capability = Some(Box::new(capability.clone()));
     let cancellation = CancellationToken::new();
@@ -868,6 +871,13 @@ async fn try_run(
         }
     }
     prompt_finished.cancel();
+    if workflow.config.agent.max_tokens_per_issue.is_some() && !projection.usage_reported() {
+        tracing::warn!(
+            issue = %issue.identifier,
+            profile = %profile_id,
+            "the ACP agent reported no token usage, so agent.max_tokens_per_issue cannot limit this run; set agent.max_runs_per_issue"
+        );
+    }
     if result.is_err() && cancellation.is_cancelled() {
         let stopped = timeout(Duration::from_secs(15), async {
             loop {
@@ -912,6 +922,9 @@ fn project_event(
         }
     }
     if let Some(update) = projection.apply(event, run_id) {
+        if let Some(usage) = turn_usage_update(&update, worker_id) {
+            let _ = updates.send(usage);
+        }
         let payload = (!update.payload.is_null()).then_some(update.payload);
         let _ = updates.send(WorkerUpdate::RuntimeEvent {
             worker_id: worker_id.clone(),
@@ -926,6 +939,28 @@ fn project_event(
         return Err("ACP Cursor callback projection saturated; submission remains fenced".into());
     }
     Ok(())
+}
+
+/// ACP defines the counters in a prompt response as totals for the session.
+fn turn_usage_update(
+    update: &crate::opensymphony_acp::RuntimeUpdate,
+    worker_id: &crate::opensymphony_domain::WorkerId,
+) -> Option<WorkerUpdate> {
+    if update.kind != TURN_USAGE_KIND {
+        return None;
+    }
+    let count = |name: &str| update.payload.get(name).and_then(serde_json::Value::as_u64);
+    let input_tokens = count("inputTokens").unwrap_or_default();
+    let output_tokens = count("outputTokens").unwrap_or_default();
+    Some(WorkerUpdate::TokenUsageUpdate {
+        worker_id: worker_id.clone(),
+        input_tokens,
+        output_tokens,
+        cache_read_tokens: count("cachedReadTokens").unwrap_or_default(),
+        total_tokens: count("totalTokens")
+            .unwrap_or_default()
+            .max(input_tokens.saturating_add(output_tokens)),
+    })
 }
 
 fn forward_operator_response(
@@ -953,6 +988,31 @@ fn forward_operator_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_usage_reaches_the_issue_totals() {
+        let update = |kind: &str| crate::opensymphony_acp::RuntimeUpdate {
+            sequence: 1,
+            generation: 1,
+            observed_at: chrono::Utc::now(),
+            kind: kind.to_owned(),
+            summary: None,
+            payload: serde_json::json!({"inputTokens": 4, "outputTokens": 2, "totalTokens": 9}),
+        };
+        let worker_id = crate::opensymphony_domain::WorkerId::new("worker").expect("worker id");
+        assert!(matches!(
+            turn_usage_update(&update(TURN_USAGE_KIND), &worker_id),
+            Some(WorkerUpdate::TokenUsageUpdate {
+                input_tokens: 4,
+                output_tokens: 2,
+                cache_read_tokens: 0,
+                total_tokens: 9,
+                ..
+            })
+        ));
+        assert_eq!(turn_usage_update(&update("usage_update"), &worker_id), None);
+    }
+
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
 

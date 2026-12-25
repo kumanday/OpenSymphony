@@ -519,6 +519,9 @@ pub enum RuntimeStreamState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationMetadata {
+    /// Model, tier and effort the harness confirmed for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_profile: Option<Box<super::ExecutionProfile>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_capability:
         Option<Box<crate::opensymphony_gateway_schema::capability::HarnessRunCapability>>,
@@ -1193,6 +1196,7 @@ mod tests {
     fn conversation() -> ConversationMetadata {
         ConversationMetadata {
             harness_capability: None,
+            execution_profile: None,
             conversation_id: must(ConversationId::new("conv_1")),
             server_base_url: None,
             transport_target: None,

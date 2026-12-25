@@ -151,8 +151,9 @@ or replaying a completed prompt. They contain no commands, arguments, resolved
 credentials or source
 protocol payloads. Runtime activity carries context occupancy and optional usage
 reported with prompt responses separately, with summaries for structural updates
-such as plans. Response observations retain reported counters without inferring
-delta accumulation into native aggregate totals. Missing counters stay absent
+such as plans. The pinned ACP schema defines response counters as session
+totals, so they feed the issue's usage totals and token limit the way Codex
+thread totals do. Missing counters stay absent from the activity record,
 and duplicate or load-replayed observations are suppressed. Numeric usage counters retain their meaning through source redaction;
 credential fields remain redacted.
 Unrecognized `session/update` variants still emit a bounded, redacted generic

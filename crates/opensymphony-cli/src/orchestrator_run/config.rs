@@ -20,6 +20,7 @@ use crate::opensymphony_workflow::{
 };
 use crate::opensymphony_workflow::{
     DEFAULT_ROUTING_HARNESS_ENV, DEFAULT_ROUTING_MODEL_ENV, DEFAULT_ROUTING_MODEL_PROFILE_ENV,
+    DEFAULT_ROUTING_SERVICE_TIER_ENV,
 };
 use crate::opensymphony_workspace::{
     CheckoutRepository, SSH_AUTH_SOCK_ENV, environment_variable_names_equal,
@@ -123,6 +124,12 @@ struct CentralRoutingFile {
     model_env: Option<String>,
     #[serde(default)]
     model_profile_env: Option<String>,
+    #[serde(default)]
+    service_tier: Option<String>,
+    #[serde(default)]
+    service_tier_env: Option<String>,
+    #[serde(default)]
+    allowed_service_tiers: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -134,6 +141,8 @@ struct CentralTrackerProfileFile {
     credential: String,
     #[serde(default)]
     active_states: Vec<String>,
+    #[serde(default)]
+    waiting_states: Option<Vec<String>>,
     #[serde(default)]
     terminal_states: Vec<String>,
 }
@@ -236,6 +245,14 @@ struct CentralSchedulerFile {
     max_retry_backoff_ms: Option<u64>,
     #[serde(default)]
     stall_timeout_ms: Option<u64>,
+    #[serde(default)]
+    max_no_progress_continuations: Option<u64>,
+    #[serde(default)]
+    max_consecutive_failures: Option<u64>,
+    #[serde(default)]
+    max_runs_per_issue: Option<u64>,
+    #[serde(default)]
+    max_tokens_per_issue: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -980,6 +997,10 @@ fn resolve_central_config(
             "routing.model_profile_env",
             config.routing.model_profile_env.as_deref(),
         ),
+        (
+            "routing.service_tier_env",
+            config.routing.service_tier_env.as_deref(),
+        ),
     ] {
         if let Some(value) = value {
             validate_central_env_name(value).map_err(|_| CentralConfigError::InvalidReference {
@@ -1568,6 +1589,14 @@ fn reject_checkout_credential_env_reuse(
                 .as_deref()
                 .unwrap_or(DEFAULT_ROUTING_MODEL_PROFILE_ENV),
         ),
+        (
+            "routing.service_tier_env",
+            config
+                .routing
+                .service_tier_env
+                .as_deref()
+                .unwrap_or(DEFAULT_ROUTING_SERVICE_TIER_ENV),
+        ),
     ] {
         non_checkout_variables.insert(variable.to_owned(), field);
     }
@@ -1983,6 +2012,7 @@ fn central_workflow_front_matter(
             project_id_slug_fallbacks,
             active_states: (!tracker.active_states.is_empty())
                 .then(|| tracker.active_states.clone()),
+            waiting_states: tracker.waiting_states.clone(),
             terminal_states: (!tracker.terminal_states.is_empty())
                 .then(|| tracker.terminal_states.clone()),
         },
@@ -2051,6 +2081,30 @@ fn central_workflow_front_matter(
                         .collect::<Result<BTreeMap<_, _>, _>>()
                 })
                 .transpose()?,
+            max_no_progress_continuations: config
+                .scheduler
+                .as_ref()
+                .and_then(|scheduler| scheduler.max_no_progress_continuations)
+                .map(|value| central_integer(value, "scheduler.max_no_progress_continuations"))
+                .transpose()?,
+            max_consecutive_failures: config
+                .scheduler
+                .as_ref()
+                .and_then(|scheduler| scheduler.max_consecutive_failures)
+                .map(|value| central_integer(value, "scheduler.max_consecutive_failures"))
+                .transpose()?,
+            max_runs_per_issue: config
+                .scheduler
+                .as_ref()
+                .and_then(|scheduler| scheduler.max_runs_per_issue)
+                .map(|value| central_integer(value, "scheduler.max_runs_per_issue"))
+                .transpose()?,
+            max_tokens_per_issue: config
+                .scheduler
+                .as_ref()
+                .and_then(|scheduler| scheduler.max_tokens_per_issue)
+                .map(|value| central_integer(value, "scheduler.max_tokens_per_issue"))
+                .transpose()?,
         },
         acp: config.acp.clone(),
         routing: RoutingFrontMatter {
@@ -2061,6 +2115,9 @@ fn central_workflow_front_matter(
             harness_env: config.routing.harness_env.clone(),
             model_env: config.routing.model_env.clone(),
             model_profile_env: config.routing.model_profile_env.clone(),
+            service_tier: config.routing.service_tier.clone(),
+            service_tier_env: config.routing.service_tier_env.clone(),
+            allowed_service_tiers: config.routing.allowed_service_tiers.clone(),
         },
         openhands: {
             let mut openhands = config.openhands.front_matter.clone().unwrap_or_default();

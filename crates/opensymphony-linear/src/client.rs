@@ -7,6 +7,7 @@ use std::{
 use crate::opensymphony_domain::{
     TrackerErrorCategory, TrackerIssue, TrackerIssueStateSnapshot, TrackerIssueSummary,
 };
+
 use reqwest::{
     Client, StatusCode,
     header::{ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER},
@@ -19,28 +20,30 @@ use tracing::debug;
 use super::error::{GraphqlError, LinearError, ResponseMetadata};
 use super::graphql::{
     COMMENT_CREATE_MUTATION, CommentCreateData, CommentCreateInput, CommentCreateVariables,
-    GraphqlEnvelope, GraphqlErrorPayload, ISSUE_ARCHIVE_MUTATION, ISSUE_BY_IDENTIFIER_QUERY,
-    ISSUE_CHILDREN_QUERY, ISSUE_COMMENTS_QUERY, ISSUE_CREATE_MUTATION,
+    GraphqlEnvelope, GraphqlErrorPayload, ISSUE_ACTIVITY_QUERY, ISSUE_ARCHIVE_MUTATION,
+    ISSUE_BY_IDENTIFIER_QUERY, ISSUE_CHILDREN_QUERY, ISSUE_COMMENTS_QUERY, ISSUE_CREATE_MUTATION,
     ISSUE_INVERSE_RELATIONS_QUERY, ISSUE_LABELS_QUERY, ISSUE_RELATION_CREATE_MUTATION,
     ISSUE_STATES_BY_IDS_QUERY, ISSUE_STATES_BY_IDS_UNSCOPED_QUERY, ISSUE_SUMMARIES_BY_STATE_QUERY,
-    ISSUE_UPDATE_MUTATION, ISSUES_BY_STATE_QUERY, IssueArchiveData, IssueArchiveVariables,
-    IssueByIdentifierData, IssueByIdentifierVariables, IssueChildrenData, IssueChildrenVariables,
-    IssueCommentsData, IssueCommentsVariables, IssueCreateData, IssueCreateInput,
-    IssueCreateVariables, IssueInverseRelationsData, IssueInverseRelationsVariables,
-    IssueLabelsData, IssueLabelsVariables, IssueRelationCreateData, IssueRelationCreateInput,
-    IssueRelationCreateVariables, IssueRelationMutationNode, IssueStatesByIdsData,
-    IssueStatesByIdsUnscopedVariables, IssueStatesByIdsVariables, IssueSummariesByStateData,
-    IssueSummariesByStateVariables, IssueUpdateData, IssueUpdateInput, IssueUpdateVariables,
-    IssuesByStateData, IssuesByStateVariables, LinearIssueNode, LinearLabelConnection,
-    LinearProjectNode, LinearRelationConnection, PROJECT_BY_ID_QUERY, PROJECT_BY_SLUG_QUERY,
-    PROJECT_ISSUES_QUERY, PROJECT_MILESTONE_CREATE_MUTATION, PROJECT_MILESTONE_UPDATE_MUTATION,
-    PROJECT_UPDATE_CONTENT_MUTATION, ProjectByIdData, ProjectByIdVariables, ProjectBySlugData,
-    ProjectBySlugVariables, ProjectIssuesData, ProjectIssuesVariables, ProjectMilestoneCreateData,
-    ProjectMilestoneCreateInput, ProjectMilestoneCreateVariables, ProjectMilestoneUpdateData,
-    ProjectMilestoneUpdateInput, ProjectMilestoneUpdateVariables, ProjectUpdateContentData,
-    ProjectUpdateContentVariables,
+    ISSUE_UPDATE_MUTATION, ISSUES_BY_STATE_QUERY, IssueActivityData, IssueActivityVariables,
+    IssueArchiveData, IssueArchiveVariables, IssueByIdentifierData, IssueByIdentifierVariables,
+    IssueChildrenData, IssueChildrenVariables, IssueCommentsData, IssueCommentsVariables,
+    IssueCreateData, IssueCreateInput, IssueCreateVariables, IssueInverseRelationsData,
+    IssueInverseRelationsVariables, IssueLabelsData, IssueLabelsVariables, IssueRelationCreateData,
+    IssueRelationCreateInput, IssueRelationCreateVariables, IssueRelationMutationNode,
+    IssueStatesByIdsData, IssueStatesByIdsUnscopedVariables, IssueStatesByIdsVariables,
+    IssueSummariesByStateData, IssueSummariesByStateVariables, IssueUpdateData, IssueUpdateInput,
+    IssueUpdateVariables, IssuesByStateData, IssuesByStateVariables, LinearIssueNode,
+    LinearLabelConnection, LinearProjectNode, LinearRelationConnection, PROJECT_BY_ID_QUERY,
+    PROJECT_BY_SLUG_QUERY, PROJECT_ISSUES_QUERY, PROJECT_MILESTONE_CREATE_MUTATION,
+    PROJECT_MILESTONE_UPDATE_MUTATION, PROJECT_UPDATE_CONTENT_MUTATION, ProjectByIdData,
+    ProjectByIdVariables, ProjectBySlugData, ProjectBySlugVariables, ProjectIssuesData,
+    ProjectIssuesVariables, ProjectMilestoneCreateData, ProjectMilestoneCreateInput,
+    ProjectMilestoneCreateVariables, ProjectMilestoneUpdateData, ProjectMilestoneUpdateInput,
+    ProjectMilestoneUpdateVariables, ProjectUpdateContentData, ProjectUpdateContentVariables,
 };
-use super::normalize::{normalize_issue, normalize_issue_state, normalize_issue_summary};
+use super::normalize::{
+    normalize_issue, normalize_issue_state, normalize_issue_summary, normalize_pr_urls,
+};
 
 const DEFAULT_BASE_URL: &str = "https://api.linear.app/graphql";
 const DEFAULT_PAGE_SIZE: usize = 50;
@@ -978,6 +981,54 @@ impl LinearClient {
         }
     }
 
+    /// Everything on the issue that can end a wait, in one request. Workpad
+    /// comments are left out because the worker maintains them itself.
+    pub async fn fetch_issue_activity(&self, issue_id: &str) -> Result<IssueActivity, LinearError> {
+        let issue_id = normalize_required_string("issue_id", issue_id)?;
+        let variables = IssueActivityVariables {
+            issue_id: issue_id.clone(),
+            first: self.config.page_size,
+        };
+        let response: IssueActivityData = self
+            .execute_graphql(ISSUE_ACTIVITY_QUERY, json!(variables))
+            .await?;
+        let issue = response.issue.filter(|issue| issue.id == issue_id).ok_or(
+            LinearError::MissingIssueIds {
+                issue_ids: vec![issue_id],
+            },
+        )?;
+        Ok(IssueActivity {
+            edits: issue
+                .history
+                .nodes
+                .into_iter()
+                .filter(|entry| entry.updated_description == Some(true) || entry.to_title.is_some())
+                .map(|entry| IssueActivityEdit {
+                    id: entry.id,
+                    at: entry.updated_at,
+                    is_me: entry.actor.is_some_and(|actor| actor.is_me),
+                })
+                .collect(),
+            comments: issue
+                .comments
+                .nodes
+                .into_iter()
+                .filter(|comment| !contains_workpad_marker(&comment.body))
+                .map(|comment| {
+                    let user = comment.user.unwrap_or_default();
+                    IssueActivityComment {
+                        id: comment.id,
+                        at: comment.edited_at.unwrap_or(comment.created_at),
+                        is_me: user.is_me,
+                        automated: comment.external_user.is_none()
+                            && (user.app || comment.bot_actor.is_some()),
+                    }
+                })
+                .collect(),
+            pr_urls: normalize_pr_urls(issue.attachments.nodes),
+        })
+    }
+
     pub async fn archive_issue(&self, issue_id_or_identifier: &str) -> Result<(), LinearError> {
         let issue_id_or_identifier =
             normalize_required_string("issue_id_or_identifier", issue_id_or_identifier)?;
@@ -1720,6 +1771,32 @@ fn normalize_required_string(field_name: &str, value: &str) -> Result<String, Li
     } else {
         Ok(normalized.to_string())
     }
+}
+
+/// Recent edits and comments, for deciding whether a wait is over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueActivity {
+    pub edits: Vec<IssueActivityEdit>,
+    pub comments: Vec<IssueActivityComment>,
+    pub pr_urls: Vec<String>,
+}
+
+/// A change to the title or description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueActivityEdit {
+    pub id: String,
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub is_me: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueActivityComment {
+    pub id: String,
+    /// When the text was written or last edited. Reactions and other metadata
+    /// do not change it.
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub is_me: bool,
+    pub automated: bool,
 }
 
 fn contains_workpad_marker(body: &str) -> bool {

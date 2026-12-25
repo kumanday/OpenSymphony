@@ -2,7 +2,7 @@
 
 mod acp;
 
-use futures_util::{StreamExt, stream};
+use futures_util::{FutureExt, StreamExt, stream};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,6 +10,7 @@ use std::{
     env, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -19,18 +20,22 @@ use crate::opensymphony_cli::{
 };
 use crate::opensymphony_codex::{
     CODEX_APP_SERVER_CONTRACT, CODEX_APP_SERVER_KIND, CodexActivity, CodexAppServerAdapter,
-    CodexAppServerSchemaValidator, CodexContractGeneration, CodexJsonRpcSession,
+    CodexAppServerSchemaValidator, CodexContractGeneration, CodexJsonRpcSession, CodexTokenUsage,
     JsonRpcRequestEnvelope, NormalizedCodexEvent, NormalizedCodexEventKind,
     codex_approval_request_from_event, normalize_server_notification, turn_status,
+    verify_codex_service_tier,
 };
 use crate::opensymphony_domain::{
-    CanonicalRepositoryId, ConversationId, ConversationMetadata, HarnessInterruptReason, IssueId,
-    IssueIdentifier, IssueState, IssueStateCategory, NormalizedIssue, ParentVerificationEvidence,
+    CanonicalRepositoryId, ConversationId, ConversationMetadata, DurationMs, ExecutionProfile,
+    ExternalEvent, ExternalEventKind, HarnessInterruptReason, IssueId, IssueIdentifier,
+    IssueObservation, IssueState, IssueStateCategory, NormalizedIssue, ParentVerificationEvidence,
     RepositoryBindingOutcome, RepositoryRouting, RetryEntry, RetryReason, RuntimeStreamState,
-    TimestampMs, TrackerErrorCategory, TrackerIssue, TrackerIssueSummary, WorkerOutcomeKind,
-    WorkerOutcomeRecord, WorkspaceKey,
+    ServiceTier, TimestampMs, TrackerErrorCategory, TrackerIssue, TrackerIssueSummary, Watch,
+    WorkerDisposition, WorkerOutcomeKind, WorkerOutcomeRecord, WorkspaceKey,
 };
-use crate::opensymphony_linear::{LinearClient, LinearConfig, LinearError, WorkpadComment};
+use crate::opensymphony_linear::{
+    IssueActivity, LinearClient, LinearConfig, LinearError, WorkpadComment,
+};
 use crate::opensymphony_openhands::{
     Conversation, ConversationMoveOutcome, ConversationStoreKind, IssueConversationManifest,
     IssueSessionError, IssueSessionObserver, IssueSessionPromptKind, IssueSessionResult,
@@ -45,8 +50,8 @@ use crate::opensymphony_orchestrator::{
     ChildEligibilityEvidence, DurableOrchestratorState, HierarchySnapshot, LeaseResource,
     ParentEligibilityEvidence, ParentRepairPolicy, ParentRepositoryTarget, ParentReviewFeedback,
     ProviderEvidenceBoundary, RecoveredRun, RecoveryRecord, RequiredMergeCommit,
-    RetryExhaustionRecord, RetryPendingRecord, TrackerBackend, WorkerAbortReason, WorkerBackend,
-    WorkerInterruptAcknowledgement, WorkerLaunch, WorkerStartRequest, WorkerUpdate,
+    RetryExhaustionRecord, RetryPendingRecord, TokenCounters, TrackerBackend, WorkerAbortReason,
+    WorkerBackend, WorkerInterruptAcknowledgement, WorkerLaunch, WorkerStartRequest, WorkerUpdate,
     WorkspaceBackend, parent_command_identity,
 };
 use crate::opensymphony_workflow::{Environment, ProcessEnvironment, ResolvedWorkflow};
@@ -127,6 +132,8 @@ fn harness_route_from_acp_run_route(
         harness_profile: route.harness_profile,
         model: route.model,
         model_profile: route.model_profile,
+        service_tier: Default::default(),
+        service_tier_source: String::new(),
         reason: route.reason,
         dry_run: route.dry_run,
         user_override: route.user_override,
@@ -441,9 +448,31 @@ pub(super) struct RuntimeTrackerBackend {
     repository_routing: Option<RepositoryRouting>,
     active_states: HashSet<String>,
     terminal_states: HashSet<String>,
+    /// Login behind each review credential, looked up once.
+    github_logins: AsyncMutex<HashMap<Option<String>, Option<String>>>,
+    /// Responses by credential and endpoint. GitHub does not count an
+    /// authenticated request it answers with "not modified".
+    github_responses: Mutex<HashMap<(Option<String>, String), CachedGitHubResponse>>,
+    /// When each unfinished check was first seen, by pull request and check ID.
+    github_pending_checks: Mutex<HashMap<String, HashMap<u64, TimestampMs>>>,
+    /// Credentials not used for observation until the given time.
+    github_blocked_until: HashMap<Option<String>, tokio::time::Instant>,
+}
+
+#[derive(Clone)]
+struct CachedGitHubResponse {
+    etag: String,
+    body: Arc<str>,
 }
 
 const GITHUB_ELIGIBILITY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Shorter than the scheduler's own limit, so tracker feedback still counts
+/// when GitHub does not answer.
+const GITHUB_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(6);
+const GITHUB_OBSERVATION_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_GITHUB_OBSERVATION_BACKOFF: Duration = Duration::from_secs(3_600);
+const MAX_CACHED_GITHUB_RESPONSES: usize = 512;
+const MAX_CACHED_GITHUB_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct ActiveConversationStorePreparation {
@@ -481,11 +510,15 @@ pub(super) struct RuntimeWorkspaceBackend {
     terminal_states: HashSet<String>,
     terminal_cleanup_paths: HashSet<PathBuf>,
     recovered_run_started_at: BTreeMap<IssueId, TimestampMs>,
+    recovered_run_finished_at: BTreeMap<IssueId, TimestampMs>,
     codex_bin: String,
     acp_host: Option<crate::opensymphony_acp::SessionHost>,
     retain_failed: bool,
     retry_state_root: PathBuf,
+    progress_fingerprints: HashMap<(PathBuf, TimestampMs), PendingFingerprint>,
 }
+
+type PendingFingerprint = (JoinHandle<Option<String>>, tokio::time::Instant);
 
 pub(super) struct RuntimeWorkerBackend {
     client: Option<OpenHandsClient>,
@@ -693,6 +726,10 @@ pub(super) fn build_tracker_backend(
             .iter()
             .map(|state| normalized_state_name(state))
             .collect(),
+        github_logins: AsyncMutex::new(HashMap::new()),
+        github_responses: Mutex::new(HashMap::new()),
+        github_pending_checks: Mutex::new(HashMap::new()),
+        github_blocked_until: HashMap::new(),
     })
 }
 
@@ -1303,6 +1340,84 @@ fn run_manifest_proves_no_harness_conversation(run: Option<&RunManifest>) -> boo
 
 impl TrackerBackend for RuntimeTrackerBackend {
     type Error = LinearError;
+
+    async fn observe_issue(
+        &mut self,
+        issue: &NormalizedIssue,
+    ) -> Result<IssueObservation, Self::Error> {
+        let activity = self.client.fetch_issue_activity(issue.id.as_str()).await?;
+        let events = linear_activity_events(&activity);
+        let (repository, api, pull_requests) = match self.observable_pull_requests(issue, &activity)
+        {
+            Ok(observable) => observable,
+            Err(why) => {
+                return Ok(IssueObservation {
+                    events,
+                    checks: Watch::Unwatchable(why.to_owned()),
+                    reviews: Watch::Unwatchable(why.to_owned()),
+                    partial: false,
+                });
+            }
+        };
+        let mut observation = IssueObservation {
+            events,
+            partial: true,
+            ..IssueObservation::default()
+        };
+        let credential = repository.review_credential_env.clone();
+        if self
+            .github_blocked_until
+            .get(&credential)
+            .is_some_and(|until| *until > tokio::time::Instant::now())
+        {
+            return Ok(observation);
+        }
+        let mut backoff = None;
+        let mut watches = Vec::new();
+        let mut partial = false;
+        let finished = timeout(GITHUB_OBSERVATION_TIMEOUT, async {
+            // The newest pull requests are the ones still in play.
+            for number in pull_requests
+                .into_iter()
+                .rev()
+                .take(MAX_OBSERVED_PULL_REQUESTS)
+            {
+                let observed = self
+                    .github_pull_request_events(&api, number, repository)
+                    .await;
+                observation.events.extend(observed.events);
+                partial |= observed.partial;
+                watches.push((observed.checks, observed.reviews));
+                if observed.backoff.is_some() {
+                    backoff = observed.backoff;
+                    break;
+                }
+            }
+        })
+        .await;
+        if finished.is_err() {
+            tracing::warn!(
+                issue = %issue.identifier,
+                "timed out observing the pull requests of a parked issue"
+            );
+            backoff = Some(GITHUB_OBSERVATION_BACKOFF);
+            watches.push((Watch::Unknown, Watch::Unknown));
+            partial = true;
+        }
+        observation.partial = partial;
+        if let Some((checks, reviews)) = watches
+            .into_iter()
+            .reduce(|left, right| (left.0.or(right.0), left.1.or(right.1)))
+        {
+            observation.checks = checks;
+            observation.reviews = reviews;
+        }
+        if let Some(backoff) = backoff {
+            self.github_blocked_until
+                .insert(credential, tokio::time::Instant::now() + backoff);
+        }
+        Ok(observation)
+    }
 
     async fn parent_eligibility(
         &mut self,
@@ -1932,16 +2047,212 @@ impl RuntimeTrackerBackend {
     }
 
     fn checkout_policy_for_issue(&self, issue: &TrackerIssue) -> Option<&CheckoutRepository> {
+        self.checkout_policy(
+            &issue.labels,
+            issue.project_id.as_deref(),
+            issue.project_slug.as_deref(),
+            !issue.sub_issues.is_empty(),
+        )
+    }
+
+    /// The pull requests that report on an issue, or why there are none.
+    fn observable_pull_requests(
+        &self,
+        issue: &NormalizedIssue,
+        activity: &IssueActivity,
+    ) -> Result<ObservablePullRequests<'_>, &'static str> {
         if !issue.sub_issues.is_empty() {
-            return None;
+            return Err("pull requests of parent issues are not watched");
         }
-        if let Some(routing) = self.repository_routing.as_ref() {
-            let binding = routing.resolve(
+        let repository = self
+            .checkout_policy(
                 &issue.labels,
                 issue.project_id.as_deref(),
                 issue.project_slug.as_deref(),
                 false,
-            );
+            )
+            .ok_or("no repository checkout is configured for this issue")?;
+        if !repository.provider.eq_ignore_ascii_case("github") {
+            return Err("the repository is not on GitHub");
+        }
+        let api = github_repository_api(repository)
+            .map_err(|_| "the configured remote is not a GitHub repository address")?;
+        let pull_requests = activity
+            .pr_urls
+            .iter()
+            .chain(&issue.pr_urls)
+            .chain(&issue.pr_url)
+            .filter_map(|url| github_pull_number(url, repository))
+            .collect::<BTreeSet<_>>();
+        if pull_requests.is_empty() {
+            return Err("no pull request of this repository is linked in Linear");
+        }
+        Ok((repository, api, pull_requests))
+    }
+
+    /// Reviews, comments, checks and the merge state of one pull request.
+    /// Whatever GitHub does return counts, even when other parts are refused.
+    async fn github_pull_request_events(
+        &self,
+        (api_root, owner, name): &(String, String, String),
+        number: u64,
+        repository: &CheckoutRepository,
+    ) -> PullRequestObservation {
+        let mut observed = PullRequestObservation::default();
+        let pull = match self
+            .github_get_json::<GitHubPullRequest>(
+                &format!("{api_root}/repos/{owner}/{name}/pulls/{number}"),
+                repository,
+            )
+            .await
+        {
+            Ok(pull) => pull,
+            Err(error) => {
+                let watch = observed.failed(number, "pull request", &error);
+                observed.checks = watch.clone();
+                observed.reviews = watch;
+                return observed;
+            }
+        };
+        let ended = match (pull.merged_at.as_deref(), pull.closed_at.as_deref()) {
+            (Some(at), _) => Some((
+                ExternalEventKind::PullRequestMerged,
+                "merged".to_owned(),
+                at,
+            )),
+            (None, Some(at)) => Some((
+                ExternalEventKind::PullRequestClosed,
+                format!("closed:{at}"),
+                at,
+            )),
+            (None, None) => None,
+        };
+        if let Some((kind, result, at)) = ended {
+            observed.events.push(ExternalEvent {
+                id: format!("github:{number}:{result}"),
+                kind,
+                at: github_event_time(at),
+                worker_identity: false,
+            });
+            let watch = Watch::Unwatchable("no open pull request is linked in Linear".to_owned());
+            observed.checks = watch.clone();
+            observed.reviews = watch;
+            return observed;
+        }
+        let number_text = number.to_string();
+        let head = pull.head.sha.as_deref().unwrap_or_default();
+        let inline_endpoint = format!("{api_root}/repos/{owner}/{name}/pulls/{number}/comments");
+        let reaction_endpoint =
+            format!("{api_root}/repos/{owner}/{name}/issues/{number}/reactions");
+        let (own_login, reviews, comments, inline, reactions, checks, statuses) = tokio::join!(
+            self.github_own_login(api_root, repository),
+            self.github_reviews(api_root, owner, name, &number_text, repository),
+            self.github_issue_comments(api_root, owner, name, &number_text, repository),
+            self.github_list::<GitHubIssueComment>(&inline_endpoint, repository),
+            self.github_list::<GitHubReaction>(&reaction_endpoint, repository),
+            self.github_check_runs(api_root, owner, name, head, repository),
+            self.github_commit_statuses(api_root, owner, name, head, repository),
+        );
+        let author = pull.user.and_then(|user| user.login);
+        let mut reviews_watch = Watch::Watched;
+        let own_login = observed.part(number, "own account", own_login, &mut reviews_watch);
+        let reviews = observed.part(number, "reviews", reviews, &mut reviews_watch);
+        let comments = observed.part(number, "comments", comments, &mut reviews_watch);
+        let inline = observed.part(number, "inline comments", inline, &mut reviews_watch);
+        let reactions = observed.part(number, "reactions", reactions, &mut reviews_watch);
+        // Without the login, the worker's own comments would look like feedback.
+        if let Some(own_login) = own_login {
+            let worker_logins = [author, own_login]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            observed.events.extend(github_feedback_events(
+                number,
+                &reviews.unwrap_or_default(),
+                &comments.unwrap_or_default(),
+                &inline.unwrap_or_default(),
+                &worker_logins,
+            ));
+        }
+        observed.events.extend(codex_approval_events(
+            number,
+            &reactions.unwrap_or_default(),
+        ));
+        observed.reviews = reviews_watch;
+
+        let mut checks_watch = Watch::Watched;
+        let checks = observed.part(number, "check runs", checks, &mut checks_watch);
+        let statuses = observed.part(number, "commit statuses", statuses, &mut checks_watch);
+        let complete = checks.is_some() && statuses.is_some();
+        let now = TimestampMs::new(
+            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default(),
+        );
+        let checks = checks.map(|(_, mut runs)| {
+            if let Ok(mut seen) = self.github_pending_checks.lock() {
+                let seen = seen
+                    .entry(format!("{api_root}/{owner}/{name}/{number}"))
+                    .or_default();
+                remember_pending_checks(seen, &mut runs, now);
+            }
+            runs
+        });
+        let (event, watch) = github_check_event(
+            number,
+            head,
+            &checks.unwrap_or_default(),
+            &statuses.unwrap_or_default(),
+            complete,
+            now,
+        );
+        // A result put together while some checks are temporarily unreadable
+        // would change once they are, and count twice.
+        observed
+            .events
+            .extend(event.filter(|_| checks_watch != Watch::Unknown));
+        observed.checks = checks_watch.and(watch);
+        observed
+    }
+
+    /// `None` when the credential is absent or does not belong to a user.
+    /// Temporary failures are errors: without the login, the worker's own
+    /// comments would look like feedback.
+    async fn github_own_login(
+        &self,
+        api_root: &str,
+        repository: &CheckoutRepository,
+    ) -> Result<Option<String>, LinearError> {
+        if repository.review_credential_env.is_none() && self.github_token.is_none() {
+            return Ok(None);
+        }
+        let mut logins = self.github_logins.lock().await;
+        let key = repository.review_credential_env.clone();
+        if let Some(login) = logins.get(&key) {
+            return Ok(login.clone());
+        }
+        let login = match self
+            .github_get_json::<GitHubReviewUser>(&format!("{api_root}/user"), repository)
+            .await
+        {
+            Ok(user) => user.login,
+            Err(error) if github_identity_refused(&error) => None,
+            Err(error) => return Err(error),
+        };
+        logins.insert(key, login.clone());
+        Ok(login)
+    }
+
+    fn checkout_policy(
+        &self,
+        labels: &[String],
+        project_id: Option<&str>,
+        project_slug: Option<&str>,
+        is_parent: bool,
+    ) -> Option<&CheckoutRepository> {
+        if is_parent {
+            return None;
+        }
+        if let Some(routing) = self.repository_routing.as_ref() {
+            let binding = routing.resolve(labels, project_id, project_slug, false);
             return binding
                 .repository_id()
                 .and_then(|repository_id| self.repository_checkouts.get(repository_id.as_str()));
@@ -2261,6 +2572,18 @@ impl RuntimeTrackerBackend {
         if !configured_token.is_empty() {
             request = request.bearer_auth(configured_token);
         }
+        let cache_key = (
+            repository.review_credential_env.clone(),
+            endpoint.to_owned(),
+        );
+        let cached = self
+            .github_responses
+            .lock()
+            .ok()
+            .and_then(|responses| responses.get(&cache_key).cloned());
+        if let Some(cached) = cached.as_ref() {
+            request = request.header(reqwest::header::IF_NONE_MATCH, &cached.etag);
+        }
         let response = request
             .send()
             .await
@@ -2268,11 +2591,32 @@ impl RuntimeTrackerBackend {
         let status = response.status();
         let retry_after = github_retry_after(response.headers());
         let headers_indicate_rate_limit = github_headers_indicate_rate_limit(response.headers());
-        let response_body = response
-            .text()
-            .await
-            .map_err(|error| LinearError::Request(Box::new(error)))?;
-        if !status.is_success() {
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|etag| etag.to_str().ok())
+            .map(str::to_owned);
+        let response_body: Arc<str> = match cached {
+            Some(cached) if status == reqwest::StatusCode::NOT_MODIFIED => cached.body,
+            _ => response
+                .text()
+                .await
+                .map_err(|error| LinearError::Request(Box::new(error)))?
+                .into(),
+        };
+        if status.is_success()
+            && let Some(etag) = etag
+            && response_body.len() <= MAX_CACHED_GITHUB_RESPONSE_BYTES
+            && let Ok(mut responses) = self.github_responses.lock()
+        {
+            // Entries for finished pull requests are never asked for again.
+            if responses.len() >= MAX_CACHED_GITHUB_RESPONSES {
+                responses.clear();
+            }
+            let body = Arc::clone(&response_body);
+            responses.insert(cache_key, CachedGitHubResponse { etag, body });
+        }
+        if !status.is_success() && status != reqwest::StatusCode::NOT_MODIFIED {
             let rate_limited = headers_indicate_rate_limit
                 || response_body.to_ascii_lowercase().contains("rate limit")
                 || response_body
@@ -2494,19 +2838,31 @@ impl RuntimeTrackerBackend {
         issue_number: &str,
         repository: &CheckoutRepository,
     ) -> Result<Vec<GitHubIssueComment>, LinearError> {
+        self.github_list(
+            &format!("{api_root}/repos/{owner}/{repository_name}/issues/{issue_number}/comments"),
+            repository,
+        )
+        .await
+    }
+
+    async fn github_list<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        repository: &CheckoutRepository,
+    ) -> Result<Vec<T>, LinearError> {
         let mut page = 1;
-        let mut comments = Vec::new();
+        let mut items = Vec::new();
         loop {
-            let endpoint = format!(
-                "{api_root}/repos/{owner}/{repository_name}/issues/{issue_number}/comments?per_page=100&page={page}"
-            );
-            let page_comments = self
-                .github_get_json::<Vec<GitHubIssueComment>>(&endpoint, repository)
+            let page_items = self
+                .github_get_json::<Vec<T>>(
+                    &format!("{endpoint}?per_page=100&page={page}"),
+                    repository,
+                )
                 .await?;
-            let page_count = page_comments.len();
-            comments.extend(page_comments);
+            let page_count = page_items.len();
+            items.extend(page_items);
             if page_count < 100 || page >= 1000 {
-                return Ok(comments);
+                return Ok(items);
             }
             page += 1;
         }
@@ -2981,6 +3337,347 @@ fn github_remote_repository(locator: &str) -> Option<(String, String)> {
     Some((owner, repository))
 }
 
+const PROGRESS_FINGERPRINT_TIMEOUT: Duration = Duration::from_secs(20);
+const PROGRESS_FINGERPRINT_RETENTION: Duration = Duration::from_secs(3_600);
+const MAX_OBSERVED_PULL_REQUESTS: usize = 2;
+/// GitHub ends its own jobs after six hours. A check pending for longer has
+/// most likely been abandoned by the service that posted it.
+const CHECK_PENDING_LIMIT: DurationMs = DurationMs::new(6 * 3_600_000);
+
+/// The checkout, its GitHub API root, owner and name, and the pull requests.
+type ObservablePullRequests<'a> = (
+    &'a CheckoutRepository,
+    (String, String, String),
+    BTreeSet<u64>,
+);
+
+/// What one pull request shows, and what could not be read.
+#[derive(Debug, Default)]
+struct PullRequestObservation {
+    events: Vec<ExternalEvent>,
+    checks: Watch,
+    reviews: Watch,
+    /// Something could not be read that may be readable later.
+    partial: bool,
+    /// Set when GitHub asked for a pause.
+    backoff: Option<Duration>,
+}
+
+impl PullRequestObservation {
+    fn part<T>(
+        &mut self,
+        number: u64,
+        part: &str,
+        result: Result<T, LinearError>,
+        watch: &mut Watch,
+    ) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                let failed = self.failed(number, part, &error);
+                *watch = std::mem::take(watch).and(failed);
+                None
+            }
+        }
+    }
+
+    fn failed(&mut self, number: u64, part: &str, error: &LinearError) -> Watch {
+        tracing::warn!(
+            pull_request = number,
+            part,
+            %error,
+            "failed to observe part of a parked issue's pull request"
+        );
+        if error.is_rate_limited() {
+            let backoff = github_observation_backoff(error.retry_after());
+            self.backoff = self.backoff.max(Some(backoff));
+        }
+        if github_identity_refused(error) || matches!(error, LinearError::InvalidConfiguration(_)) {
+            Watch::Unwatchable(format!("GitHub did not allow reading the {part}"))
+        } else {
+            self.partial = true;
+            Watch::Unknown
+        }
+    }
+}
+const CODEX_REVIEW_SUMMARY: &str = "<!-- codex-pull-request-review-summary -->";
+
+fn linear_activity_events(activity: &IssueActivity) -> Vec<ExternalEvent> {
+    let timestamp = |at: chrono::DateTime<chrono::Utc>| {
+        u64::try_from(at.timestamp_millis())
+            .ok()
+            .map(TimestampMs::new)
+    };
+    let edits = activity.edits.iter().map(|edit| ExternalEvent {
+        id: format!("linear:edit:{}:{}", edit.id, edit.at.timestamp_millis()),
+        kind: ExternalEventKind::IssueContent,
+        at: timestamp(edit.at),
+        worker_identity: edit.is_me,
+    });
+    let comments = activity.comments.iter().map(|comment| ExternalEvent {
+        id: format!(
+            "linear:comment:{}:{}",
+            comment.id,
+            comment.at.timestamp_millis()
+        ),
+        kind: if comment.automated {
+            ExternalEventKind::BotComment
+        } else {
+            ExternalEventKind::HumanFeedback
+        },
+        at: timestamp(comment.at),
+        worker_identity: comment.is_me,
+    });
+    edits.chain(comments).collect()
+}
+
+fn github_event_time(value: &str) -> Option<TimestampMs> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .and_then(|at| u64::try_from(at.timestamp_millis()).ok())
+        .map(TimestampMs::new)
+}
+
+/// The pull request number when the URL belongs to the configured repository.
+/// Credentials are never sent for any other repository.
+fn github_pull_number(pr_url: &str, repository: &CheckoutRepository) -> Option<u64> {
+    let url = Url::parse(pr_url).ok()?;
+    let segments = url.path_segments()?.collect::<Vec<_>>();
+    let [owner, name, "pull", number] = segments.as_slice() else {
+        return None;
+    };
+    let (configured_owner, configured_name) = github_remote_repository(&repository.remote_locator)?;
+    (url.scheme() == "https"
+        && github_url_authority(&url) == github_remote_authority(&repository.remote_locator)
+        && configured_owner.eq_ignore_ascii_case(owner)
+        && configured_name.eq_ignore_ascii_case(name))
+    .then(|| number.parse().ok())
+    .flatten()
+}
+
+fn github_feedback_events(
+    number: u64,
+    reviews: &[GitHubPullRequestReview],
+    comments: &[GitHubIssueComment],
+    inline_comments: &[GitHubIssueComment],
+    worker_logins: &[String],
+) -> Vec<ExternalEvent> {
+    let bot = |user: Option<&GitHubReviewUser>| {
+        user.is_some_and(|user| {
+            user.kind.as_deref() == Some("Bot")
+                || user
+                    .login
+                    .as_deref()
+                    .is_some_and(|login| login.ends_with("[bot]"))
+        })
+    };
+    let worker = |user: Option<&GitHubReviewUser>| {
+        user.and_then(|user| user.login.as_deref())
+            .is_some_and(|login| {
+                worker_logins
+                    .iter()
+                    .any(|own| own.eq_ignore_ascii_case(login))
+            })
+    };
+    // Pending reviews are unsubmitted drafts without a submission time.
+    let reviews = reviews.iter().filter_map(|review| {
+        let user = review.user.as_ref();
+        Some(ExternalEvent {
+            id: format!("github:{number}:review:{}:{}", review.id, review.state),
+            kind: match (bot(user), review.state.as_str()) {
+                (false, _) => ExternalEventKind::HumanFeedback,
+                (true, "APPROVED" | "DISMISSED") => ExternalEventKind::BotComment,
+                (true, _) => ExternalEventKind::ReviewFinding,
+            },
+            at: Some(github_event_time(review.submitted_at.as_deref()?)?),
+            worker_identity: worker(user),
+        })
+    });
+    // Codex posts its summary when a review starts and edits it afterwards. A
+    // review with findings or a reaction reports the result.
+    let comments = comments
+        .iter()
+        .filter(|comment| !comment.body.starts_with(CODEX_REVIEW_SUMMARY))
+        .map(|comment| ("comment", comment))
+        .chain(
+            inline_comments
+                .iter()
+                .map(|comment| ("inline-comment", comment)),
+        );
+    let comments = comments.filter_map(|(source, comment)| {
+        let user = comment.user.as_ref();
+        let automated = bot(user);
+        // Bots rewrite their status comments constantly; people edit to say
+        // something new.
+        let at = comment
+            .updated_at
+            .as_deref()
+            .filter(|_| !automated)
+            .unwrap_or(&comment.created_at);
+        Some(ExternalEvent {
+            id: format!("github:{number}:{source}:{}:{at}", comment.id),
+            kind: if automated {
+                ExternalEventKind::BotComment
+            } else {
+                ExternalEventKind::HumanFeedback
+            },
+            at: Some(github_event_time(at)?),
+            worker_identity: worker(user),
+        })
+    });
+    reviews.chain(comments).collect()
+}
+
+/// Codex reports a review without findings only as a thumbs-up on the pull
+/// request. It removes and re-adds the reaction for each review.
+fn codex_approval_events(number: u64, reactions: &[GitHubReaction]) -> Vec<ExternalEvent> {
+    reactions
+        .iter()
+        .filter(|reaction| {
+            reaction.content == "+1"
+                && reaction
+                    .user
+                    .as_ref()
+                    .and_then(|user| user.login.as_deref())
+                    .is_some_and(is_codex_connector_login)
+        })
+        .filter_map(|reaction| {
+            Some(ExternalEvent {
+                id: format!("github:{number}:reaction:{}", reaction.id),
+                kind: ExternalEventKind::BotComment,
+                at: Some(github_event_time(&reaction.created_at)?),
+                worker_identity: false,
+            })
+        })
+        .collect()
+}
+
+/// Note when each unfinished check was first seen, and forget the others.
+/// GitHub does not say when a check was queued.
+fn remember_pending_checks(
+    seen: &mut HashMap<u64, TimestampMs>,
+    runs: &mut [GitHubCheckRun],
+    now: TimestampMs,
+) {
+    let mut pending = HashMap::new();
+    for run in runs.iter_mut().filter(|run| run.status != "completed") {
+        let first_seen = seen.get(&run.id).copied().unwrap_or(now);
+        run.first_seen = Some(first_seen);
+        pending.insert(run.id, first_seen);
+    }
+    *seen = pending;
+}
+
+/// The result of the checks on one commit, and whether waiting for one makes
+/// sense. A failure counts at once. A pass counts when nothing is still
+/// running, ignoring checks that have been pending for too long to finish.
+/// `complete` is false when some results could not be read, so that a pass
+/// would be a guess.
+fn github_check_event(
+    number: u64,
+    head: &str,
+    runs: &[GitHubCheckRun],
+    statuses: &[GitHubCommitStatus],
+    complete: bool,
+    now: TimestampMs,
+) -> (Option<ExternalEvent>, Watch) {
+    let time = |value: Option<&String>| value.and_then(|value| github_event_time(value));
+    let (mut passed, mut failed) = (Vec::new(), Vec::new());
+    let mut given_up = Vec::new();
+    let mut running = false;
+    let mut pending = |id: u64, since: Option<TimestampMs>| {
+        let deadline = since.map(|since| since.saturating_add(CHECK_PENDING_LIMIT));
+        match deadline.filter(|deadline| *deadline <= now) {
+            Some(deadline) => given_up.push((id, Some(deadline))),
+            None => running = true,
+        }
+    };
+    for run in runs {
+        if run.status != "completed" {
+            pending(run.id, time(run.started_at.as_ref()).or(run.first_seen));
+            continue;
+        }
+        let result = (run.id, time(run.completed_at.as_ref()));
+        match run.conclusion.as_deref() {
+            Some("success" | "neutral" | "skipped") => passed.push(result),
+            _ => failed.push(result),
+        }
+    }
+    for status in statuses {
+        let at = time(status.updated_at.as_ref().or(status.created_at.as_ref()));
+        match status.state.as_str() {
+            "pending" => pending(status.id, at),
+            "success" => passed.push((status.id, at)),
+            _ => failed.push((status.id, at)),
+        }
+    }
+    let event = |kind, result: String, at| ExternalEvent {
+        id: format!("github:{number}:checks:{head}:{result}"),
+        kind,
+        at,
+        worker_identity: false,
+    };
+    let times = |results: &[(u64, Option<TimestampMs>)]| {
+        results.iter().filter_map(|(_, at)| *at).collect::<Vec<_>>()
+    };
+    // Checks can be added after others have finished, so a final result is
+    // identified by every check behind it and not by the commit alone.
+    let digest = |results: &[(u64, Option<TimestampMs>)]| {
+        let mut ids = results.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        ids.sort_unstable();
+        let mut hasher = Sha256::new();
+        for id in ids {
+            hasher.update(id.to_be_bytes());
+        }
+        format!("{:x}", hasher.finalize())
+    };
+    let others = digest(&[passed.as_slice(), given_up.as_slice()].concat());
+    if !failed.is_empty() {
+        // Jobs of one run fail one after another. Together they earn one event
+        // while the run continues and one more when it ends.
+        let at = times(&failed);
+        let event = if running {
+            let result = "failing".to_owned();
+            event(
+                ExternalEventKind::ChecksFailed,
+                result,
+                at.into_iter().min(),
+            )
+        } else {
+            event(
+                ExternalEventKind::ChecksFailed,
+                format!("failed:{}:{others}", digest(&failed)),
+                // The run ends with its last check, whatever its result.
+                at.into_iter()
+                    .chain(times(&passed))
+                    .chain(times(&given_up))
+                    .max(),
+            )
+        };
+        return (Some(event), Watch::Watched);
+    }
+    if running {
+        return (None, Watch::Watched);
+    }
+    if !complete {
+        return (None, Watch::Unknown);
+    }
+    if passed.is_empty() {
+        let why = if given_up.is_empty() {
+            "the latest commit has no checks"
+        } else {
+            "its checks have been pending for over six hours"
+        };
+        return (None, Watch::Unwatchable(why.to_owned()));
+    }
+    let at = times(&passed).into_iter().chain(times(&given_up)).max();
+    let result = format!("passed:{others}");
+    (
+        Some(event(ExternalEventKind::ChecksPassed, result, at)),
+        Watch::Watched,
+    )
+}
+
 fn github_repository_api(
     repository: &CheckoutRepository,
 ) -> Result<(String, String, String), LinearError> {
@@ -3076,6 +3773,22 @@ fn github_provider_evidence_timestamp_ms(value: &str) -> Option<TimestampMs> {
     // starting later in the same second is ambiguous and must remain fenced
     // instead of being allowed to reuse a prior merge.
     github_timestamp_ms(value)
+}
+
+fn github_observation_backoff(retry_after: Option<Duration>) -> Duration {
+    retry_after
+        .unwrap_or_default()
+        .clamp(GITHUB_OBSERVATION_BACKOFF, MAX_GITHUB_OBSERVATION_BACKOFF)
+}
+
+/// GitHub answered that this credential has no user, as for app tokens.
+fn github_identity_refused(error: &LinearError) -> bool {
+    !error.is_rate_limited()
+        && matches!(
+            error,
+            LinearError::HttpStatus { status, .. }
+                if matches!(status.as_u16(), 401 | 403 | 404)
+        )
 }
 
 fn github_headers_indicate_rate_limit(headers: &reqwest::header::HeaderMap) -> bool {
@@ -3307,6 +4020,10 @@ struct GitHubPullRequest {
     state: String,
     created_at: String,
     merged_at: Option<String>,
+    #[serde(default)]
+    closed_at: Option<String>,
+    #[serde(default)]
+    user: Option<GitHubReviewUser>,
     merge_commit_sha: Option<String>,
     base: GitHubPullRequestBase,
     head: GitHubPullRequestHead,
@@ -3384,6 +4101,15 @@ struct GitHubPullRequestReview {
 }
 
 #[derive(Debug, serde::Deserialize)]
+struct GitHubReaction {
+    id: u64,
+    content: String,
+    created_at: String,
+    #[serde(default)]
+    user: Option<GitHubReviewUser>,
+}
+
+#[derive(Debug, serde::Deserialize)]
 struct GitHubIssueComment {
     #[serde(default)]
     id: u64,
@@ -3391,6 +4117,8 @@ struct GitHubIssueComment {
     body: String,
     #[serde(default)]
     created_at: String,
+    #[serde(default)]
+    updated_at: Option<String>,
     #[serde(default)]
     user: Option<GitHubReviewUser>,
 }
@@ -3474,6 +4202,8 @@ struct GitHubGraphQlCommit {
 struct GitHubReviewUser {
     #[serde(default)]
     login: Option<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
 }
 
 fn latest_github_review_states(
@@ -3767,6 +4497,9 @@ struct GitHubCheckRun {
     started_at: Option<String>,
     #[serde(default)]
     completed_at: Option<String>,
+    /// When OpenSymphony first saw this check unfinished.
+    #[serde(skip)]
+    first_seen: Option<TimestampMs>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -4085,10 +4818,12 @@ impl RuntimeWorkspaceBackend {
                 .collect(),
             terminal_cleanup_paths: HashSet::new(),
             recovered_run_started_at: BTreeMap::new(),
+            recovered_run_finished_at: BTreeMap::new(),
             codex_bin: env::var("OPENSYMPHONY_CODEX_BIN").unwrap_or_else(|_| "codex".into()),
             acp_host: None,
             retain_failed,
             retry_state_root,
+            progress_fingerprints: HashMap::new(),
         }
     }
 
@@ -4392,6 +5127,52 @@ impl RuntimeWorkspaceBackend {
 impl WorkspaceBackend for RuntimeWorkspaceBackend {
     type Error = CliWorkspaceError;
 
+    fn poll_progress_fingerprint(
+        &mut self,
+        workspace: &crate::opensymphony_domain::WorkspaceRecord,
+        token: TimestampMs,
+    ) -> Poll<Option<String>> {
+        // Forget work for issues that were released before collecting it.
+        self.progress_fingerprints
+            .retain(|_, (_, started)| started.elapsed() < PROGRESS_FINGERPRINT_RETENTION);
+        let key = (workspace.path.clone(), token);
+        let (mut fingerprint, started) =
+            self.progress_fingerprints.remove(&key).unwrap_or_else(|| {
+                let path = workspace.path.clone();
+                let fingerprint = tokio::task::spawn_blocking(move || {
+                    crate::opensymphony_workspace::workspace_progress_fingerprint(&path)
+                });
+                (fingerprint, tokio::time::Instant::now())
+            });
+        if let Some(result) = (&mut fingerprint).now_or_never() {
+            return Poll::Ready(result.ok().flatten());
+        }
+        // The progress of a huge checkout is then unknown, which does not
+        // count as a run without progress.
+        if started.elapsed() >= PROGRESS_FINGERPRINT_TIMEOUT {
+            return Poll::Ready(None);
+        }
+        self.progress_fingerprints
+            .insert(key, (fingerprint, started));
+        Poll::Pending
+    }
+
+    async fn take_worker_disposition(
+        &mut self,
+        workspace: &crate::opensymphony_domain::WorkspaceRecord,
+    ) -> Option<WorkerDisposition> {
+        let path = workspace
+            .path
+            .join(crate::opensymphony_workspace::WORKER_DISPOSITION_PATH);
+        match crate::opensymphony_workspace::take_worker_disposition(&path) {
+            Ok(disposition) => disposition,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "ignored an invalid worker disposition");
+                None
+            }
+        }
+    }
+
     fn revoke_issue_resources(&mut self, issue_identifier: &str) {
         if let Some(scope_grants) = &self.scope_grants {
             scope_grants.revoke_issue(issue_identifier);
@@ -4479,12 +5260,17 @@ impl WorkspaceBackend for RuntimeWorkspaceBackend {
     async fn recover_workspaces(&mut self) -> Result<Vec<RecoveryRecord>, Self::Error> {
         let mut recoveries = Vec::new();
         self.recovered_run_started_at.clear();
+        self.recovered_run_finished_at.clear();
         for (handle, manifest) in self.manager.list_all_workspaces().await? {
             let mut run_manifest = self.manager.load_run_manifest(&handle).await?;
             if let Some(run) = run_manifest.as_ref() {
                 self.recovered_run_started_at.insert(
                     IssueId::new(run.issue_id.clone())?,
                     datetime_to_timestamp_ms(run.started_at.unwrap_or(run.created_at)),
+                );
+                self.recovered_run_finished_at.insert(
+                    IssueId::new(run.issue_id.clone())?,
+                    datetime_to_timestamp_ms(run.updated_at),
                 );
             }
             let mut had_in_flight_run = run_manifest.as_ref().is_some_and(|run| {
@@ -4576,6 +5362,10 @@ impl WorkspaceBackend for RuntimeWorkspaceBackend {
             });
         }
         Ok(recoveries)
+    }
+
+    fn recovered_run_finished_at(&self, issue_id: &IssueId) -> Option<TimestampMs> {
+        self.recovered_run_finished_at.get(issue_id).copied()
     }
 
     async fn recovered_run_started_at(
@@ -5619,6 +6409,7 @@ fn conversation_metadata_from_manifest(
 ) -> ConversationMetadata {
     ConversationMetadata {
         harness_capability: None,
+        execution_profile: None,
         conversation_id: manifest.conversation_id.clone(),
         server_base_url: manifest.server_base_url.clone(),
         transport_target: manifest.transport_target.clone(),
@@ -7507,6 +8298,7 @@ fn dry_run_conversation_metadata(
 ) -> ConversationMetadata {
     ConversationMetadata {
         harness_capability: None,
+        execution_profile: None,
         conversation_id: ConversationId::new(format!(
             "{ROUTE_PREVIEW_CONVERSATION_PREFIX}{}",
             run.worker_id
@@ -7896,7 +8688,8 @@ async fn try_run_codex_stdio_issue(
     fresh_conversation_issue: &str,
 ) -> Result<(WorkerOutcomeRecord, RunStatus), String> {
     let adapter =
-        CodexAppServerAdapter::local_stdio(codex_bin, "opensymphony", env!("CARGO_PKG_VERSION"));
+        CodexAppServerAdapter::local_stdio(codex_bin, "opensymphony", env!("CARGO_PKG_VERSION"))
+            .with_service_tier(route.service_tier);
     let schema_validator = cached_installed_codex_schema_validator(
         codex_schema_validators,
         codex_bin,
@@ -8074,253 +8867,31 @@ async fn try_run_codex_stdio_issue(
     };
     let mut resume_terminal = None;
     let mut recovered_active_turn = false;
-    let (conversation_id, mut manifest, prompt_kind, fresh_conversation) = match existing_manifest {
-        Some(mut manifest) => {
-            let conversation_id = manifest.conversation_id.to_string();
-            let resume = adapter
-                .resume_issue_request(
-                    &mut session,
-                    conversation_id.clone(),
-                    workspace.workspace_path().display().to_string(),
-                    model.clone(),
-                )
-                .map_err(|source| {
-                    codex_lifecycle_error(
-                        issue,
-                        Some(&conversation_id),
-                        "thread/resume request",
-                        source,
-                    )
-                })?;
-            write_codex_request(
-                &mut stdin,
-                &schema_validator,
-                &resume.request,
-                "thread/resume",
-                &stderr_tail,
-            )
-            .await
-            .map_err(|error| {
-                codex_lifecycle_error(
-                    issue,
-                    Some(&conversation_id),
-                    "thread/resume",
-                    with_codex_stderr(error, &stderr_tail),
-                )
-            })?;
-            let resume_response = read_response_line(
-                &mut reader,
-                resume.request.id,
-                updates_tx,
-                &run.worker_id.to_string(),
-                issue,
-                run,
-                &mut read_state,
-            )
-            .await
-            .map_err(|error| {
-                codex_lifecycle_error(
-                    issue,
-                    Some(&conversation_id),
-                    "thread/resume",
-                    with_codex_stderr(error, &stderr_tail),
-                )
-            })?;
-            let resumed_thread_id =
-                codex_thread_id_from_response(&resume_response).map_err(|error| {
-                    codex_lifecycle_error(
-                        issue,
-                        Some(&conversation_id),
-                        "thread/resume response validation",
-                        error,
-                    )
-                })?;
-            if resumed_thread_id != conversation_id {
-                return Err(codex_lifecycle_error(
-                    issue,
-                    Some(&conversation_id),
-                    "thread/resume response validation",
-                    format!("returned thread id `{resumed_thread_id}` instead"),
-                ));
-            }
-            let resume_turn_id = manifest
-                .last_turn_id
-                .clone()
-                .filter(|turn_id| !turn_id.trim().is_empty())
-                .or_else(|| read_state.pending_turn_id.take())
-                .or_else(|| codex_active_turn_id_from_resume_response(&resume_response));
-            resume_terminal = resume_turn_id.as_deref().and_then(|turn_id| {
-                codex_terminal_outcome_from_resume_response(&resume_response, turn_id)
-            });
-            if recovered && let Some(turn_id) = resume_turn_id.as_deref() {
-                recovered_active_turn = true;
-                if manifest.last_turn_id.as_deref() != Some(turn_id) {
-                    persist_codex_turn_id(workspace_manager, workspace, &mut manifest, turn_id)
-                        .await
-                        .map_err(|error| {
-                            codex_lifecycle_error(
-                                issue,
-                                Some(&conversation_id),
-                                "recovered turn id persistence",
-                                error,
-                            )
-                        })?;
-                }
-            }
-            let prompt_kind = if manifest.workflow_prompt_seeded {
-                IssueSessionPromptKind::Continuation
-            } else {
-                IssueSessionPromptKind::Full
-            };
-            (conversation_id, manifest, prompt_kind, false)
-        }
-        None => {
-            let thread_start = adapter
-                .start_issue_thread_request(
-                    &mut session,
-                    workspace.workspace_path().display().to_string(),
-                    model.clone(),
-                    serde_json::json!({
-                        "opensymphonyRoute": {
-                            "harness": &route.harness_kind,
-                            "model": &model,
-                            "modelProfile": &route.model_profile,
-                            "reason": &route.reason,
-                        }
-                    }),
-                )
-                .map_err(|source| {
-                    format!("failed to build Codex thread/start request: {source}")
-                })?;
-            write_codex_request(
-                &mut stdin,
-                &schema_validator,
-                &thread_start.request,
-                "thread/start",
-                &stderr_tail,
-            )
-            .await?;
-            let thread_start_response = read_response_line(
-                &mut reader,
-                thread_start.request.id,
-                updates_tx,
-                &run.worker_id.to_string(),
-                issue,
-                run,
-                &mut read_state,
-            )
-            .await
-            .map_err(|error| with_codex_stderr(error, &stderr_tail))?;
-            let conversation_id = codex_thread_id_from_response(&thread_start_response)
-                .map_err(|error| with_codex_stderr(error, &stderr_tail))?;
-            let manifest = match write_codex_conversation_manifest(
-                workspace_manager,
-                workspace,
-                issue,
-                &conversation_id,
-                route,
-                run_manifest.runtime_envelope.clone(),
-                run_manifest.parent_runtime_envelope.clone(),
-            )
-            .await
-            {
-                Ok(manifest) => manifest,
-                Err(error) => {
-                    let rollback = match adapter
-                        .archive_issue_thread_request(&mut session, conversation_id.clone())
-                    {
-                        Ok(archive) => match write_codex_request(
-                            &mut stdin,
-                            &schema_validator,
-                            &archive.request,
-                            "thread/archive rollback",
-                            &stderr_tail,
-                        )
-                        .await
-                        {
-                            Ok(()) => match read_response_line(
-                                &mut reader,
-                                archive.request.id,
-                                updates_tx,
-                                &run.worker_id.to_string(),
-                                issue,
-                                run,
-                                &mut read_state,
-                            )
-                            .await
-                            {
-                                Ok(_) => "rollback archive accepted".to_string(),
-                                Err(rollback_error) => format!(
-                                    "rollback archive response failed: {}",
-                                    with_codex_stderr(rollback_error, &stderr_tail)
-                                ),
-                            },
-                            Err(rollback_error) => format!(
-                                "rollback archive request failed: {}",
-                                with_codex_stderr(rollback_error, &stderr_tail)
-                            ),
-                        },
-                        Err(rollback_error) => {
-                            format!("rollback archive could not be built: {rollback_error}")
-                        }
-                    };
-                    return Err(codex_lifecycle_error(
-                        issue,
-                        Some(&conversation_id),
-                        "initial manifest persistence",
-                        format!("{error}; {rollback}"),
-                    ));
-                }
-            };
-            if manifest.runtime_envelope.is_some() || manifest.parent_runtime_envelope.is_some() {
-                run_manifest.runtime_envelope = manifest.runtime_envelope.clone();
-                run_manifest.parent_runtime_envelope = manifest.parent_runtime_envelope.clone();
-                workspace_manager
-                    .write_run_manifest(workspace, run_manifest)
-                    .await
-                    .map_err(|error| {
-                        codex_lifecycle_error(
-                            issue,
-                            Some(&conversation_id),
-                            "runtime envelope persistence",
-                            error,
-                        )
-                    })?;
-            }
-            workspace_manager
-                .write_json_artifact_atomically(
-                    workspace,
-                    &pending_conversation_manifest_path(workspace),
-                    &Option::<IssueConversationManifest>::None,
-                )
-                .await
-                .map_err(|error| {
-                    codex_lifecycle_error(
-                        issue,
-                        Some(&conversation_id),
-                        "pending runtime envelope cleanup",
-                        error,
-                    )
-                })?;
-            if let Some(superseded) = superseded_manifest.take() {
-                let archive = adapter
-                    .archive_issue_thread_request(
+    let (conversation_id, mut manifest, prompt_kind, fresh_conversation, profile) =
+        match existing_manifest {
+            Some(mut manifest) => {
+                let conversation_id = manifest.conversation_id.to_string();
+                let resume = adapter
+                    .resume_issue_request(
                         &mut session,
-                        superseded.conversation_id.to_string(),
+                        conversation_id.clone(),
+                        workspace.workspace_path().display().to_string(),
+                        model.clone(),
+                        route.service_tier,
                     )
                     .map_err(|source| {
                         codex_lifecycle_error(
                             issue,
                             Some(&conversation_id),
-                            "superseded thread/archive request",
-                            source.to_string(),
+                            "thread/resume request",
+                            source,
                         )
                     })?;
                 write_codex_request(
                     &mut stdin,
                     &schema_validator,
-                    &archive.request,
-                    "superseded thread/archive",
+                    &resume.request,
+                    "thread/resume",
                     &stderr_tail,
                 )
                 .await
@@ -8328,13 +8899,13 @@ async fn try_run_codex_stdio_issue(
                     codex_lifecycle_error(
                         issue,
                         Some(&conversation_id),
-                        "superseded thread/archive request",
-                        error,
+                        "thread/resume",
+                        with_codex_stderr(error, &stderr_tail),
                     )
                 })?;
-                read_response_line(
+                let resume_response = read_response_line(
                     &mut reader,
-                    archive.request.id,
+                    resume.request.id,
                     updates_tx,
                     &run.worker_id.to_string(),
                     issue,
@@ -8346,37 +8917,284 @@ async fn try_run_codex_stdio_issue(
                     codex_lifecycle_error(
                         issue,
                         Some(&conversation_id),
-                        "superseded thread/archive response",
+                        "thread/resume",
                         with_codex_stderr(error, &stderr_tail),
                     )
                 })?;
-                tracing::info!(
-                    previous_conversation_id = %superseded.conversation_id,
-                    replacement_conversation_id = %conversation_id,
-                    "archived superseded Codex conversation after replacement binding became durable"
-                );
-                if let Err(error) = clear_superseded_harness_manifest(
+                let resumed_thread_id =
+                    codex_thread_id_from_response(&resume_response).map_err(|error| {
+                        codex_lifecycle_error(
+                            issue,
+                            Some(&conversation_id),
+                            "thread/resume response validation",
+                            error,
+                        )
+                    })?;
+                if resumed_thread_id != conversation_id {
+                    return Err(codex_lifecycle_error(
+                        issue,
+                        Some(&conversation_id),
+                        "thread/resume response validation",
+                        format!("returned thread id `{resumed_thread_id}` instead"),
+                    ));
+                }
+                let profile =
+                    codex_execution_profile(route, &resume_response).map_err(|error| {
+                        codex_lifecycle_error(
+                            issue,
+                            Some(&conversation_id),
+                            "service tier verification",
+                            error,
+                        )
+                    })?;
+                let resume_turn_id = manifest
+                    .last_turn_id
+                    .clone()
+                    .filter(|turn_id| !turn_id.trim().is_empty())
+                    .or_else(|| read_state.pending_turn_id.take())
+                    .or_else(|| codex_active_turn_id_from_resume_response(&resume_response));
+                resume_terminal = resume_turn_id.as_deref().and_then(|turn_id| {
+                    codex_terminal_outcome_from_resume_response(&resume_response, turn_id)
+                });
+                if recovered && let Some(turn_id) = resume_turn_id.as_deref() {
+                    recovered_active_turn = true;
+                    if manifest.last_turn_id.as_deref() != Some(turn_id) {
+                        persist_codex_turn_id(workspace_manager, workspace, &mut manifest, turn_id)
+                            .await
+                            .map_err(|error| {
+                                codex_lifecycle_error(
+                                    issue,
+                                    Some(&conversation_id),
+                                    "recovered turn id persistence",
+                                    error,
+                                )
+                            })?;
+                    }
+                }
+                let prompt_kind = if manifest.workflow_prompt_seeded {
+                    IssueSessionPromptKind::Continuation
+                } else {
+                    IssueSessionPromptKind::Full
+                };
+                (conversation_id, manifest, prompt_kind, false, profile)
+            }
+            None => {
+                let thread_start = adapter
+                    .start_issue_thread_request(
+                        &mut session,
+                        workspace.workspace_path().display().to_string(),
+                        model.clone(),
+                        route.service_tier,
+                        serde_json::json!({
+                            "opensymphonyRoute": {
+                                "harness": &route.harness_kind,
+                                "model": &model,
+                                "modelProfile": &route.model_profile,
+                                "reason": &route.reason,
+                            }
+                        }),
+                    )
+                    .map_err(|source| {
+                        format!("failed to build Codex thread/start request: {source}")
+                    })?;
+                write_codex_request(
+                    &mut stdin,
+                    &schema_validator,
+                    &thread_start.request,
+                    "thread/start",
+                    &stderr_tail,
+                )
+                .await?;
+                let thread_start_response = read_response_line(
+                    &mut reader,
+                    thread_start.request.id,
+                    updates_tx,
+                    &run.worker_id.to_string(),
+                    issue,
+                    run,
+                    &mut read_state,
+                )
+                .await
+                .map_err(|error| with_codex_stderr(error, &stderr_tail))?;
+                let conversation_id = codex_thread_id_from_response(&thread_start_response)
+                    .map_err(|error| with_codex_stderr(error, &stderr_tail))?;
+                let profile =
+                    codex_execution_profile(route, &thread_start_response).map_err(|error| {
+                        codex_lifecycle_error(
+                            issue,
+                            Some(&conversation_id),
+                            "service tier verification",
+                            error,
+                        )
+                    })?;
+                let manifest = match write_codex_conversation_manifest(
                     workspace_manager,
                     workspace,
-                    &superseded.conversation_id,
+                    issue,
+                    &conversation_id,
+                    route,
+                    run_manifest.runtime_envelope.clone(),
+                    run_manifest.parent_runtime_envelope.clone(),
                 )
                 .await
                 {
-                    tracing::warn!(
-                        conversation_id = %superseded.conversation_id,
-                        %error,
-                        "failed to clear archived superseded Codex evidence"
-                    );
+                    Ok(manifest) => manifest,
+                    Err(error) => {
+                        let rollback = match adapter
+                            .archive_issue_thread_request(&mut session, conversation_id.clone())
+                        {
+                            Ok(archive) => match write_codex_request(
+                                &mut stdin,
+                                &schema_validator,
+                                &archive.request,
+                                "thread/archive rollback",
+                                &stderr_tail,
+                            )
+                            .await
+                            {
+                                Ok(()) => match read_response_line(
+                                    &mut reader,
+                                    archive.request.id,
+                                    updates_tx,
+                                    &run.worker_id.to_string(),
+                                    issue,
+                                    run,
+                                    &mut read_state,
+                                )
+                                .await
+                                {
+                                    Ok(_) => "rollback archive accepted".to_string(),
+                                    Err(rollback_error) => format!(
+                                        "rollback archive response failed: {}",
+                                        with_codex_stderr(rollback_error, &stderr_tail)
+                                    ),
+                                },
+                                Err(rollback_error) => format!(
+                                    "rollback archive request failed: {}",
+                                    with_codex_stderr(rollback_error, &stderr_tail)
+                                ),
+                            },
+                            Err(rollback_error) => {
+                                format!("rollback archive could not be built: {rollback_error}")
+                            }
+                        };
+                        return Err(codex_lifecycle_error(
+                            issue,
+                            Some(&conversation_id),
+                            "initial manifest persistence",
+                            format!("{error}; {rollback}"),
+                        ));
+                    }
+                };
+                if manifest.runtime_envelope.is_some() || manifest.parent_runtime_envelope.is_some()
+                {
+                    run_manifest.runtime_envelope = manifest.runtime_envelope.clone();
+                    run_manifest.parent_runtime_envelope = manifest.parent_runtime_envelope.clone();
+                    workspace_manager
+                        .write_run_manifest(workspace, run_manifest)
+                        .await
+                        .map_err(|error| {
+                            codex_lifecycle_error(
+                                issue,
+                                Some(&conversation_id),
+                                "runtime envelope persistence",
+                                error,
+                            )
+                        })?;
                 }
+                workspace_manager
+                    .write_json_artifact_atomically(
+                        workspace,
+                        &pending_conversation_manifest_path(workspace),
+                        &Option::<IssueConversationManifest>::None,
+                    )
+                    .await
+                    .map_err(|error| {
+                        codex_lifecycle_error(
+                            issue,
+                            Some(&conversation_id),
+                            "pending runtime envelope cleanup",
+                            error,
+                        )
+                    })?;
+                if let Some(superseded) = superseded_manifest.take() {
+                    let archive = adapter
+                        .archive_issue_thread_request(
+                            &mut session,
+                            superseded.conversation_id.to_string(),
+                        )
+                        .map_err(|source| {
+                            codex_lifecycle_error(
+                                issue,
+                                Some(&conversation_id),
+                                "superseded thread/archive request",
+                                source.to_string(),
+                            )
+                        })?;
+                    write_codex_request(
+                        &mut stdin,
+                        &schema_validator,
+                        &archive.request,
+                        "superseded thread/archive",
+                        &stderr_tail,
+                    )
+                    .await
+                    .map_err(|error| {
+                        codex_lifecycle_error(
+                            issue,
+                            Some(&conversation_id),
+                            "superseded thread/archive request",
+                            error,
+                        )
+                    })?;
+                    read_response_line(
+                        &mut reader,
+                        archive.request.id,
+                        updates_tx,
+                        &run.worker_id.to_string(),
+                        issue,
+                        run,
+                        &mut read_state,
+                    )
+                    .await
+                    .map_err(|error| {
+                        codex_lifecycle_error(
+                            issue,
+                            Some(&conversation_id),
+                            "superseded thread/archive response",
+                            with_codex_stderr(error, &stderr_tail),
+                        )
+                    })?;
+                    tracing::info!(
+                        previous_conversation_id = %superseded.conversation_id,
+                        replacement_conversation_id = %conversation_id,
+                        "archived superseded Codex conversation after replacement binding became durable"
+                    );
+                    if let Err(error) = clear_superseded_harness_manifest(
+                        workspace_manager,
+                        workspace,
+                        &superseded.conversation_id,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            conversation_id = %superseded.conversation_id,
+                            %error,
+                            "failed to clear archived superseded Codex evidence"
+                        );
+                    }
+                }
+                (
+                    conversation_id,
+                    manifest,
+                    IssueSessionPromptKind::Full,
+                    true,
+                    profile,
+                )
             }
-            (
-                conversation_id,
-                manifest,
-                IssueSessionPromptKind::Full,
-                true,
-            )
-        }
-    };
+        };
+    read_state.thread_id = Some(conversation_id.clone());
+    read_state.authorized_tier = Some(route.service_tier);
     if recovered_active_turn {
         let turn_id = manifest
             .last_turn_id
@@ -8408,7 +9226,13 @@ async fn try_run_codex_stdio_issue(
         )?;
         if let Some(sender) = launch_tx.take() {
             let _ = sender.send(LaunchReport::Conversation {
-                conversation: Box::new(codex_conversation_metadata(conversation_id.clone(), route)),
+                conversation: Box::new(codex_conversation_metadata(
+                    conversation_id.clone(),
+                    route,
+                    &manifest,
+                    profile,
+                    fresh_conversation,
+                )),
                 started_at: run_manifest.started_at.map(datetime_to_timestamp_ms),
             });
             if let Some(grants) = fresh_conversation_grants.as_ref() {
@@ -8424,8 +9248,9 @@ async fn try_run_codex_stdio_issue(
             &mut read_state,
             &interrupt_responses,
         )
-        .await
-        .map_err(|error| with_codex_stderr(error, &stderr_tail))?;
+        .await;
+        persist_codex_usage(workspace_manager, workspace, &mut manifest, &read_state).await;
+        let terminal = terminal.map_err(|error| with_codex_stderr(error, &stderr_tail))?;
         let summary = format!(
             "Codex app-server recovery completed with terminal event {:?}",
             terminal.event_kind
@@ -8458,12 +9283,14 @@ async fn try_run_codex_stdio_issue(
             codex_continuation_prompt(issue, run, continuation_prompt, worker_env)
         }
     };
+    let prompt = crate::opensymphony_workspace::with_waiting_contract(prompt);
     let turn_start = adapter
         .start_issue_turn_request(
             &mut session,
             conversation_id.clone(),
             workspace.workspace_path().display().to_string(),
             model,
+            route.service_tier,
             prompt,
         )
         .map_err(|source| format!("failed to build Codex turn/start request: {source}"))?;
@@ -8485,40 +9312,12 @@ async fn try_run_codex_stdio_issue(
         &stderr_tail,
     )
     .await?;
-    let turn_start_response = read_response_line(
-        &mut reader,
-        turn_start.request.id,
-        updates_tx,
-        &run.worker_id.to_string(),
-        issue,
-        run,
-        &mut read_state,
-    )
-    .await
-    .map_err(|error| with_codex_stderr(error, &stderr_tail))?;
-    update_codex_conversation_manifest(
-        workspace_manager,
-        workspace,
-        &mut manifest,
-        prompt_kind,
-        fresh_conversation,
-        route,
-    )
-    .await
-    .map_err(|error| {
-        codex_lifecycle_error(
-            issue,
-            Some(&conversation_id),
-            "turn/start manifest update",
-            with_codex_stderr(error, &stderr_tail),
-        )
-    })?;
-    let turn_id = match codex_turn_id_from_start_response(&turn_start_response)
-        .or_else(|| read_state.pending_turn_id.take())
-    {
-        Some(turn_id) => turn_id,
-        None => read_until_codex_turn_id(
+    // Codex may already be working on the turn, so any failure from here on is
+    // a failed run rather than a failed launch, unless Codex refused the turn.
+    let started = async {
+        let turn_start_response = read_response_line(
             &mut reader,
+            turn_start.request.id,
             updates_tx,
             &run.worker_id.to_string(),
             issue,
@@ -8526,36 +9325,92 @@ async fn try_run_codex_stdio_issue(
             &mut read_state,
         )
         .await
-        .map_err(|error| with_codex_stderr(error, &stderr_tail))?,
-    };
-    persist_codex_turn_id(workspace_manager, workspace, &mut manifest, &turn_id)
-        .await
-        .map_err(|error| {
-            codex_lifecycle_error(
-                issue,
-                Some(&conversation_id),
-                "turn/start turn id persistence",
-                with_codex_stderr(error, &stderr_tail),
-            )
-        })?;
-    if !recovered_active_turn {
-        persist_codex_run_started(
+        .map_err(|error| with_codex_stderr(error, &stderr_tail))?;
+        update_codex_conversation_manifest(
             workspace_manager,
             workspace,
-            run_manifest,
-            &conversation_id,
+            &mut manifest,
             prompt_kind,
+            fresh_conversation,
+            route,
         )
         .await
         .map_err(|error| {
             codex_lifecycle_error(
                 issue,
                 Some(&conversation_id),
-                "run status persistence",
+                "turn/start manifest update",
                 with_codex_stderr(error, &stderr_tail),
             )
         })?;
+        let turn_id = match codex_turn_id_from_start_response(&turn_start_response)
+            .or_else(|| read_state.pending_turn_id.take())
+        {
+            Some(turn_id) => turn_id,
+            None => read_until_codex_turn_id(
+                &mut reader,
+                updates_tx,
+                &run.worker_id.to_string(),
+                issue,
+                run,
+                &mut read_state,
+            )
+            .await
+            .map_err(|error| with_codex_stderr(error, &stderr_tail))?,
+        };
+        persist_codex_turn_id(workspace_manager, workspace, &mut manifest, &turn_id)
+            .await
+            .map_err(|error| {
+                codex_lifecycle_error(
+                    issue,
+                    Some(&conversation_id),
+                    "turn/start turn id persistence",
+                    with_codex_stderr(error, &stderr_tail),
+                )
+            })?;
+        if !recovered_active_turn {
+            persist_codex_run_started(
+                workspace_manager,
+                workspace,
+                run_manifest,
+                &conversation_id,
+                prompt_kind,
+            )
+            .await
+            .map_err(|error| {
+                codex_lifecycle_error(
+                    issue,
+                    Some(&conversation_id),
+                    "run status persistence",
+                    with_codex_stderr(error, &stderr_tail),
+                )
+            })?;
+        }
+        Ok::<_, String>(turn_id)
     }
+    .await;
+    let conversation = codex_conversation_metadata(
+        conversation_id.clone(),
+        route,
+        &manifest,
+        profile,
+        fresh_conversation,
+    );
+    let turn_id = match started {
+        Ok(turn_id) => turn_id,
+        Err(error) => {
+            if !read_state.request_rejected {
+                persist_codex_usage(workspace_manager, workspace, &mut manifest, &read_state).await;
+                if let Some(sender) = launch_tx.take() {
+                    let _ = sender.send(LaunchReport::Conversation {
+                        conversation: Box::new(conversation),
+                        started_at: run_manifest.started_at.map(datetime_to_timestamp_ms),
+                    });
+                }
+            }
+            return Err(error);
+        }
+    };
     let _interrupt_registration = register_codex_interrupt_channel(
         codex_interrupts,
         conversation_id.clone(),
@@ -8571,7 +9426,7 @@ async fn try_run_codex_stdio_issue(
     )?;
     if let Some(sender) = launch_tx.take() {
         let _ = sender.send(LaunchReport::Conversation {
-            conversation: Box::new(codex_conversation_metadata(conversation_id.clone(), route)),
+            conversation: Box::new(conversation),
             started_at: run_manifest.started_at.map(datetime_to_timestamp_ms),
         });
         if let Some(grants) = fresh_conversation_grants.as_ref() {
@@ -8588,8 +9443,9 @@ async fn try_run_codex_stdio_issue(
         &mut read_state,
         &interrupt_responses,
     )
-    .await
-    .map_err(|error| with_codex_stderr(error, &stderr_tail))?;
+    .await;
+    persist_codex_usage(workspace_manager, workspace, &mut manifest, &read_state).await;
+    let terminal = terminal.map_err(|error| with_codex_stderr(error, &stderr_tail))?;
     let summary = format!(
         "Codex app-server route completed with terminal event {:?}",
         terminal.event_kind
@@ -9411,10 +10267,12 @@ async fn read_until_codex_turn_id(
             issue,
             run,
             &mut read_state.activity,
+            read_state.thread_id.as_deref(),
             value,
         ) else {
             continue;
         };
+        read_state.observe(&event)?;
         if read_state.pending_terminal.is_none()
             && let Some(outcome) = codex_terminal_outcome(&event)
         {
@@ -9481,6 +10339,77 @@ struct CodexReadState {
     activity: CodexActivity,
     pending_terminal: Option<CodexTerminalOutcome>,
     pending_turn_id: Option<String>,
+    /// Set once the thread's tier is verified; later changes are checked too.
+    authorized_tier: Option<ServiceTier>,
+    thread_id: Option<String>,
+    usage: Option<CodexTokenUsage>,
+    /// Codex answered the last request with an error.
+    request_rejected: bool,
+}
+
+impl CodexReadState {
+    /// Track usage and refuse to keep running if the tier is raised mid-run.
+    fn observe(&mut self, event: &NormalizedCodexEvent) -> Result<(), String> {
+        let own_thread = event.thread_id.is_none()
+            || self.thread_id.is_none()
+            || event.thread_id == self.thread_id;
+        if own_thread && let Some(usage) = event.token_usage {
+            self.usage = Some(usage);
+        }
+        if event.method == "thread/settings/updated"
+            && let Some(authorized) = self.authorized_tier
+            && let Some(settings) = event.raw.pointer("/params/threadSettings")
+        {
+            verify_codex_service_tier(settings, authorized)
+                .map_err(|error| format!("stopping the Codex run: {error}"))?;
+        }
+        Ok(())
+    }
+}
+
+fn codex_execution_profile(
+    route: &crate::opensymphony_orchestrator::HarnessRouteDecision,
+    response: &serde_json::Value,
+) -> Result<ExecutionProfile, String> {
+    let result = response.get("result").unwrap_or(&serde_json::Value::Null);
+    let effective_service_tier =
+        verify_codex_service_tier(result, route.service_tier).map_err(|error| error.to_string())?;
+    let text = |key: &str| {
+        result
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    Ok(ExecutionProfile {
+        requested_model: route.model.clone(),
+        effective_model: text("model"),
+        requested_service_tier: route.service_tier,
+        effective_service_tier,
+        service_tier_source: route.service_tier_source.clone(),
+        reasoning_effort: text("reasoningEffort"),
+    })
+}
+
+/// Save the thread's cumulative counters, including for interrupted turns.
+async fn persist_codex_usage(
+    workspace_manager: &WorkspaceManager,
+    workspace: &WorkspaceHandle,
+    manifest: &mut IssueConversationManifest,
+    read_state: &CodexReadState,
+) {
+    let Some(usage) = read_state.usage else {
+        return;
+    };
+    manifest.input_tokens = usage.input_tokens;
+    manifest.output_tokens = usage.output_tokens;
+    manifest.cache_read_tokens = usage.cache_read_tokens;
+    manifest.last_token_accumulation_at = Some(chrono::Utc::now());
+    if let Err(error) = workspace_manager
+        .write_json_artifact(workspace, &workspace.conversation_manifest_path(), manifest)
+        .await
+    {
+        tracing::warn!(%error, "failed to persist Codex token usage");
+    }
 }
 
 async fn read_response_line(
@@ -9502,8 +10431,9 @@ async fn read_response_line(
         let value: serde_json::Value = serde_json::from_str(&line)
             .map_err(|source| format!("invalid Codex JSON: {source}"))?;
         if codex_response_id_matches(&value, request_id) {
-            reject_codex_json_rpc_error(request_id, &value)?;
-            return Ok(value);
+            let accepted = reject_codex_json_rpc_error(request_id, &value);
+            read_state.request_rejected = accepted.is_err();
+            return accepted.map(|()| value);
         }
         if let Some(event) = emit_codex_notification(
             updates_tx,
@@ -9511,8 +10441,10 @@ async fn read_response_line(
             issue,
             run,
             &mut read_state.activity,
+            read_state.thread_id.as_deref(),
             value,
         ) {
+            read_state.observe(&event)?;
             capture_codex_turn_id(&event, &mut read_state.pending_turn_id);
             if read_state.pending_terminal.is_none()
                 && let Some(outcome) = codex_terminal_outcome(&event)
@@ -9624,14 +10556,17 @@ async fn read_until_codex_terminal(
             issue,
             run,
             &mut read_state.activity,
+            read_state.thread_id.as_deref(),
             value,
-        ) && let Some(outcome) = codex_terminal_outcome(&event)
-        {
-            if codex_interrupt_response_pending(interrupt_responses) {
-                read_state.pending_terminal.get_or_insert(outcome);
-                continue;
+        ) {
+            read_state.observe(&event)?;
+            if let Some(outcome) = codex_terminal_outcome(&event) {
+                if codex_interrupt_response_pending(interrupt_responses) {
+                    read_state.pending_terminal.get_or_insert(outcome);
+                    continue;
+                }
+                return Ok(outcome);
             }
-            return Ok(outcome);
         }
     }
 }
@@ -9642,6 +10577,7 @@ fn emit_codex_notification(
     issue: &NormalizedIssue,
     run: &crate::opensymphony_domain::RunAttempt,
     activity: &mut CodexActivity,
+    thread_id: Option<&str>,
     value: serde_json::Value,
 ) -> Option<NormalizedCodexEvent> {
     let event = normalize_server_notification(value)?;
@@ -9657,14 +10593,33 @@ fn emit_codex_notification(
         summary: Some(activity.summary(&event)),
         payload: Some(event.raw.clone()),
     });
+    // Counters are cumulative per thread. A helper thread that Codex started
+    // is counted under its own ID, so its total does not replace this one.
+    let helper_thread = event
+        .thread_id
+        .as_deref()
+        .filter(|event_thread| thread_id.is_some_and(|own| own != *event_thread));
     if let Some(usage) = event.token_usage {
-        let _ = updates_tx.send(WorkerUpdate::TokenUsageUpdate {
-            worker_id: worker_id.clone(),
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cache_read_tokens: usage.cache_read_tokens,
-            total_tokens: usage.total_tokens,
-        });
+        let update = match helper_thread {
+            None => Some(WorkerUpdate::TokenUsageUpdate {
+                worker_id: worker_id.clone(),
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cache_read_tokens: usage.cache_read_tokens,
+                total_tokens: usage.total_tokens,
+            }),
+            Some(helper) => ConversationId::new(helper).ok().map(|thread_id| {
+                WorkerUpdate::HelperTokenUsageUpdate {
+                    worker_id: worker_id.clone(),
+                    thread_id,
+                    total: codex_token_counters(usage),
+                    last: event.last_token_usage.map(codex_token_counters),
+                }
+            }),
+        };
+        if let Some(update) = update {
+            let _ = updates_tx.send(update);
+        }
     }
     if let Some(approval) = codex_approval_request_from_event(
         run.worker_id.as_str(),
@@ -9694,6 +10649,15 @@ fn emit_codex_notification(
         });
     }
     Some(event)
+}
+
+fn codex_token_counters(usage: CodexTokenUsage) -> TokenCounters {
+    TokenCounters {
+        input: usage.input_tokens,
+        cache_read: usage.cache_read_tokens,
+        output: usage.output_tokens,
+        total: usage.total_tokens,
+    }
 }
 
 fn codex_terminal_outcome(event: &NormalizedCodexEvent) -> Option<CodexTerminalOutcome> {
@@ -10070,9 +11034,14 @@ async fn persist_codex_run_started(
 fn codex_conversation_metadata(
     conversation_id: String,
     route: &crate::opensymphony_orchestrator::HarnessRouteDecision,
+    manifest: &IssueConversationManifest,
+    profile: ExecutionProfile,
+    fresh_conversation: bool,
 ) -> ConversationMetadata {
+    let summary = format!("{}; {}", route.summary(), profile.summary());
     ConversationMetadata {
         harness_capability: None,
+        execution_profile: Some(Box::new(profile)),
         conversation_id: ConversationId::new(conversation_id)
             .expect("Codex conversation id should not be empty"),
         server_base_url: None,
@@ -10080,18 +11049,18 @@ fn codex_conversation_metadata(
         http_auth_mode: None,
         websocket_auth_mode: None,
         websocket_query_param_name: None,
-        fresh_conversation: true,
+        fresh_conversation,
         runtime_contract_version: Some("codex-app-server-json-rpc-v2".into()),
         stream_state: RuntimeStreamState::Closed,
         last_event_id: None,
         last_event_kind: None,
         last_event_at: None,
-        last_event_summary: Some(route.summary()),
+        last_event_summary: Some(summary),
         recent_activity: Vec::new(),
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_read_tokens: 0,
-        total_tokens: 0,
+        input_tokens: manifest.input_tokens,
+        output_tokens: manifest.output_tokens,
+        cache_read_tokens: manifest.cache_read_tokens,
+        total_tokens: manifest.input_tokens + manifest.output_tokens,
         runtime_seconds: 0,
         next_activity_sequence: 0,
     }
@@ -10188,6 +11157,19 @@ impl WorkerBackend for RuntimeWorkerBackend {
                         !channels.contains_key(run.conversation.conversation_id.as_str())
                     })
             })
+    }
+
+    fn recovered_run_may_be_live(&self, record: &RecoveryRecord) -> bool {
+        // Codex and ACP agents are child processes that end with their pipes.
+        // An OpenHands server can outlive this process.
+        record.harness_kind.as_deref() == Some(OPENHANDS_AGENT_SERVER_KIND)
+    }
+
+    fn launch_may_have_run(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            CliWorkerError::LaunchTimeout(_) | CliWorkerError::LaunchChannelClosed
+        )
     }
 
     async fn start_worker(
@@ -12077,6 +13059,7 @@ mod tests {
             &issue,
             &run,
             &mut CodexActivity::default(),
+            None,
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "item/permissions/requestApproval",
@@ -12143,6 +13126,7 @@ mod tests {
             &issue,
             &run,
             &mut CodexActivity::default(),
+            None,
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "item/commandExecution/outputDelta",
@@ -12202,6 +13186,7 @@ mod tests {
             &issue,
             &run,
             &mut CodexActivity::default(),
+            None,
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "thread/tokenUsage/updated",
@@ -12339,7 +13324,9 @@ mod tests {
             "PWD={}",
             ensured.handle.workspace_path().display()
         )));
-        assert!(log.contains("ARGS=--dangerously-bypass-hook-trust app-server --stdio"));
+        assert!(log.contains(
+            "ARGS=--dangerously-bypass-hook-trust -c service_tier=\"default\" app-server --stdio"
+        ));
         assert!(log.contains("\"method\":\"initialize\""));
         assert!(log.contains("\"method\":\"thread/start\""));
         assert!(log.contains("\"method\":\"turn/start\""));
@@ -12608,6 +13595,819 @@ mod tests {
         let log = fs::read_to_string(&log_path).expect("fake child log should exist");
         assert!(log.contains(r#""method":"thread/resume""#));
         assert!(!log.contains(r#""method":"thread/start""#));
+    }
+
+    /// Run one attempt against a fake Codex that reports `tier` for new and
+    /// resumed threads, and return the outcome with the requests it received.
+    #[cfg(unix)]
+    async fn run_with_reported_tier(
+        root: &Path,
+        attempt: u32,
+        authorized: ServiceTier,
+        reported: &str,
+        mid_run_tier: Option<&str>,
+    ) -> (WorkerOutcomeRecord, LaunchReport, String, WorkspaceHandle) {
+        let workflow = sample_workflow(root, &root.join("workspaces"));
+        let workspace_manager = WorkspaceManager::new(build_workspace_manager_config(&workflow))
+            .expect("workspace manager");
+        let issue = sample_issue();
+        let handle = workspace_manager
+            .ensure(&issue_descriptor(&issue))
+            .await
+            .expect("workspace")
+            .handle;
+        let log_path = root.join(format!("attempt-{attempt}.log"));
+        let fake_codex = root.join("fake-codex-tier");
+        write_fake_codex_child(&fake_codex, &log_path);
+        let settings = mid_run_tier.map_or(String::new(), |tier| {
+            format!(
+                r#"printf '{{"jsonrpc":"2.0","method":"thread/settings/updated","params":{{"threadId":"fake-thread","threadSettings":{{"serviceTier":"{tier}"}}}}}}\n'
+      "#
+            )
+        });
+        let usage = r#"printf '{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"other-thread","turnId":"t","tokenUsage":{"total":{"inputTokens":9,"cachedInputTokens":9,"outputTokens":9,"totalTokens":9}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"fake-thread","turnId":"turn-1","tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":80,"outputTokens":20,"reasoningOutputTokens":15,"totalTokens":120}}}}\n'
+      "#;
+        let completed = r#"printf '{"jsonrpc":"2.0","method":"turn/completed""#;
+        let script = fs::read_to_string(&fake_codex)
+            .expect("script")
+            .replace(
+                r#""serviceTier":"default""#,
+                &format!(r#""serviceTier":{reported}"#),
+            )
+            .replace(completed, &format!("{usage}{settings}{completed}"));
+        write_executable(&fake_codex, &script);
+        let mut route = codex_test_route(false);
+        route.service_tier = authorized;
+        route.service_tier_source = "workflow routing.service_tier".into();
+        let (outcome, _, launch) = run_fake_codex_attempt(
+            &workflow,
+            &workspace_manager,
+            &handle,
+            &issue,
+            &route,
+            &fake_codex,
+            &format!("attempt-{attempt}"),
+            attempt,
+            attempt.checked_sub(1).filter(|retry| *retry > 0),
+        )
+        .await;
+        let log = fs::read_to_string(&log_path).expect("log");
+        (outcome, launch, log, handle)
+    }
+
+    /// The tier can rise before Codex names the turn.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tier_increase_before_the_turn_id_stops_the_run() {
+        let mut child = Command::new("printf")
+            .arg("%s\\n%s\\n")
+            .arg(r#"{"jsonrpc":"2.0","method":"thread/settings/updated","params":{"threadId":"t","threadSettings":{"serviceTier":"ultrafast"}}}"#)
+            .arg(r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"t","turnId":"turn-1"}}"#)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("printf");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout")).lines();
+        let (updates_tx, _updates_rx) = mpsc::unbounded_channel();
+        let mut read_state = CodexReadState {
+            authorized_tier: Some(ServiceTier::Standard),
+            ..Default::default()
+        };
+        let issue = sample_issue();
+        let run = RunAttempt::new(
+            WorkerId::new("worker").expect("worker id"),
+            issue.id.clone(),
+            issue.identifier.clone(),
+            PathBuf::from("/workspace"),
+            TimestampMs::new(1),
+            None,
+            8,
+        );
+        let error = read_until_codex_turn_id(
+            &mut reader,
+            &updates_tx,
+            "worker",
+            &issue,
+            &run,
+            &mut read_state,
+        )
+        .await
+        .expect_err("a dearer tier must stop the run");
+        assert!(error.contains("stopping the Codex run"), "{error}");
+        child.wait().await.expect("printf exits");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_runs_request_and_verify_the_authorized_tier() {
+        for (authorized, id) in [
+            (ServiceTier::Standard, "default"),
+            (ServiceTier::Fast, "priority"),
+            (ServiceTier::Ultrafast, "ultrafast"),
+        ] {
+            let root = TempDir::new().expect("tempdir");
+            let reported = format!("\"{id}\"");
+            for (attempt, method) in [(1, "thread/start"), (2, "thread/resume")] {
+                let (outcome, launch, log, _) =
+                    run_with_reported_tier(root.path(), attempt, authorized, &reported, None).await;
+                assert_eq!(outcome.outcome, WorkerOutcomeKind::Succeeded);
+                assert!(log.contains(&format!("-c service_tier=\"{id}\"")));
+                // Launch settings alone do not change a resumed thread.
+                for method in [method, "turn/start"] {
+                    let request = log
+                        .lines()
+                        .find(|line| line.contains(&format!("\"method\":\"{method}\"")))
+                        .expect("request");
+                    assert!(
+                        request.contains(&format!("\"serviceTier\":\"{id}\"")),
+                        "{request}"
+                    );
+                }
+                let LaunchReport::Conversation { conversation, .. } = launch else {
+                    panic!("run should launch");
+                };
+                let profile = conversation.execution_profile.expect("profile");
+                assert_eq!(profile.requested_service_tier, authorized);
+                assert_eq!(profile.effective_service_tier, authorized);
+                assert_eq!(profile.effective_model.as_deref(), Some("fake-model"));
+                assert_eq!(profile.reasoning_effort.as_deref(), Some("high"));
+                assert_eq!(profile.service_tier_source, "workflow routing.service_tier");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_never_starts_a_turn_on_an_unauthorized_or_unconfirmed_tier() {
+        for (authorized, reported) in [
+            (ServiceTier::Standard, "\"ultrafast\""),
+            (ServiceTier::Standard, "\"priority\""),
+            (ServiceTier::Fast, "\"ultrafast\""),
+            (ServiceTier::Standard, "\"flex-next\""),
+            // Codex answers null when the model does not support the tier.
+            (ServiceTier::Ultrafast, "null"),
+            (ServiceTier::Standard, "null"),
+        ] {
+            let root = TempDir::new().expect("tempdir");
+            let (outcome, launch, log, _) =
+                run_with_reported_tier(root.path(), 1, authorized, reported, None).await;
+            assert_eq!(outcome.outcome, WorkerOutcomeKind::Failed);
+            assert!(!log.contains("\"method\":\"turn/start\""), "{reported}");
+            assert!(
+                matches!(&launch, LaunchReport::Failed(detail)
+                    if detail.contains("service tier") && detail.contains("no turn was started")),
+                "{launch:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_refuses_a_resumed_thread_that_stays_on_a_dearer_tier() {
+        let root = TempDir::new().expect("tempdir");
+        let (outcome, ..) = run_with_reported_tier(
+            root.path(),
+            1,
+            ServiceTier::Ultrafast,
+            "\"ultrafast\"",
+            None,
+        )
+        .await;
+        assert_eq!(outcome.outcome, WorkerOutcomeKind::Succeeded);
+        // The project returned to Standard but the thread did not follow.
+        let (outcome, _, log, _) =
+            run_with_reported_tier(root.path(), 2, ServiceTier::Standard, "\"ultrafast\"", None)
+                .await;
+        assert_eq!(outcome.outcome, WorkerOutcomeKind::Failed);
+        assert!(log.contains("\"method\":\"thread/resume\""));
+        assert!(!log.contains("\"method\":\"turn/start\""));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_usage_is_persisted_for_completed_and_stopped_runs() {
+        // Raising the tier mid-run stops the run but keeps its usage.
+        for (mid_run_tier, expected) in [
+            (None, WorkerOutcomeKind::Succeeded),
+            (Some("default"), WorkerOutcomeKind::Succeeded),
+            (Some("ultrafast"), WorkerOutcomeKind::Failed),
+        ] {
+            let root = TempDir::new().expect("tempdir");
+            let (outcome, _, _, handle) = run_with_reported_tier(
+                root.path(),
+                1,
+                ServiceTier::Standard,
+                "\"default\"",
+                mid_run_tier,
+            )
+            .await;
+            assert_eq!(outcome.outcome, expected, "{mid_run_tier:?}");
+            let manifest: IssueConversationManifest = serde_json::from_str(
+                &fs::read_to_string(handle.conversation_manifest_path()).expect("manifest"),
+            )
+            .expect("manifest should decode");
+            // Cached input is part of input and reasoning is part of output,
+            // and another thread's counters are kept apart.
+            assert_eq!(
+                (
+                    manifest.input_tokens,
+                    manifest.cache_read_tokens,
+                    manifest.output_tokens
+                ),
+                (100, 80, 20)
+            );
+        }
+    }
+
+    /// A failure after Codex accepted the turn is a run that spent tokens.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_failures_after_turn_start_are_runs_and_refusals_are_not() {
+        let raised = r#"printf '{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"fake-thread","turnId":"t","tokenUsage":{"total":{"inputTokens":7,"cachedInputTokens":0,"outputTokens":3,"totalTokens":10}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"thread/settings/updated","params":{"threadId":"fake-thread","threadSettings":{"serviceTier":"ultrafast"}}}\n'
+      "#;
+        let refused = r#"printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-1,"message":"busy"}}\n' "$id"
+      "#;
+        for (injected, launched) in [(raised, true), (refused, false)] {
+            let root = TempDir::new().expect("tempdir");
+            let workflow = sample_workflow(root.path(), &root.path().join("workspaces"));
+            let manager = WorkspaceManager::new(build_workspace_manager_config(&workflow))
+                .expect("workspace manager");
+            let issue = sample_issue();
+            let handle = manager
+                .ensure(&issue_descriptor(&issue))
+                .await
+                .expect("workspace")
+                .handle;
+            let fake_codex = root.path().join("fake-codex");
+            write_fake_codex_child(&fake_codex, &root.path().join("log"));
+            let case = r#"*'"method":"turn/start"'*)
+      "#;
+            let script = fs::read_to_string(&fake_codex).expect("script");
+            assert!(script.contains(case), "{script}");
+            write_executable(
+                &fake_codex,
+                &script.replace(case, &format!("{case}{injected}")),
+            );
+            let (outcome, _, launch) = run_fake_codex_attempt(
+                &workflow,
+                &manager,
+                &handle,
+                &issue,
+                &codex_test_route(false),
+                &fake_codex,
+                "attempt-1",
+                1,
+                None,
+            )
+            .await;
+            assert_eq!(outcome.outcome, WorkerOutcomeKind::Failed);
+            assert_eq!(
+                matches!(launch, LaunchReport::Conversation { .. }),
+                launched,
+                "{launch:?}"
+            );
+            let manifest: IssueConversationManifest = serde_json::from_str(
+                &fs::read_to_string(handle.conversation_manifest_path()).expect("manifest"),
+            )
+            .expect("manifest should decode");
+            assert_eq!(manifest.input_tokens, if launched { 7 } else { 0 });
+        }
+    }
+
+    fn github_test_repository() -> CheckoutRepository {
+        serde_json::from_value(serde_json::json!({
+            "provider": "github",
+            "remote_locator": "https://github.com/acme/repo",
+            "remote": "origin",
+            "target_branch": "main",
+            "credential_kind": "none",
+            "instructions_path": "AGENTS.md",
+            "review_profile": "default"
+        }))
+        .expect("repository")
+    }
+
+    #[tokio::test]
+    async fn github_lookups_are_conditional_and_retry_a_failed_login() {
+        use axum::{
+            http::{HeaderMap, StatusCode, header},
+            response::IntoResponse,
+            routing::get,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&requests);
+        let app = axum::Router::new()
+            .route(
+                "/user",
+                get(move || {
+                    let request = served.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if request == 0 {
+                            StatusCode::BAD_GATEWAY.into_response()
+                        } else {
+                            r#"{"login":"worker"}"#.into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/items",
+                get(|headers: HeaderMap| async move {
+                    if headers.contains_key(header::IF_NONE_MATCH) {
+                        StatusCode::NOT_MODIFIED.into_response()
+                    } else {
+                        ([(header::ETAG, "\"v1\"")], "[1,2]").into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let root = format!("http://{}", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let directory = TempDir::new().expect("tempdir");
+        let workflow = sample_workflow(directory.path(), &directory.path().join("workspaces"));
+        let mut tracker = build_tracker_backend(&workflow, BTreeMap::new(), None).expect("tracker");
+        tracker.github_token = Some("test-token".to_owned());
+        let repository = github_test_repository();
+        assert!(tracker.github_own_login(&root, &repository).await.is_err());
+        for _ in 0..2 {
+            let login = tracker.github_own_login(&root, &repository).await;
+            assert_eq!(login.expect("login").as_deref(), Some("worker"));
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "a success is cached");
+        for _ in 0..2 {
+            let items = tracker
+                .github_get_json::<Vec<u64>>(&format!("{root}/items"), &repository)
+                .await;
+            assert_eq!(items.expect("items"), [1, 2]);
+        }
+        server.abort();
+    }
+
+    /// A token without access to checks must not hide a person's review.
+    #[tokio::test]
+    async fn a_refused_endpoint_leaves_the_other_events() {
+        use axum::{Router, http::StatusCode, routing::get};
+        let pull = r#"{"number":7,"html_url":"https://github.com/acme/repo/pull/7","state":"open","created_at":"2026-01-01T00:00:00Z","head":{"sha":"abc","ref":"f"},"base":{"ref":"main","repo":{"id":1,"full_name":"acme/repo"}}}"#;
+        let review = r#"[{"id":1,"state":"CHANGES_REQUESTED","submitted_at":"2026-01-01T00:00:00Z","commit_id":"abc","user":{"login":"reviewer","type":"User"}}]"#;
+        let serve = |checks: StatusCode| {
+            let repo = "/repos/acme/repo";
+            Router::new()
+                .route("/user", get(|| async { r#"{"login":"worker"}"# }))
+                .route(&format!("{repo}/pulls/7"), get(move || async move { pull }))
+                .route(
+                    &format!("{repo}/pulls/7/reviews"),
+                    get(move || async move { review }),
+                )
+                .route(
+                    &format!("{repo}/commits/abc/check-runs"),
+                    get(move || async move { (checks, "refused") }),
+                )
+                .route(
+                    &format!("{repo}/commits/abc/status"),
+                    get(|| async {
+                        r#"{"total_count":1,"statuses":[{"id":3,"context":"lint","state":"success"}]}"#
+                    }),
+                )
+                .fallback(|| async { "[]" })
+        };
+        for (status, checks) in [
+            (
+                StatusCode::FORBIDDEN,
+                Watch::Unwatchable("GitHub did not allow reading the check runs".to_owned()),
+            ),
+            (StatusCode::BAD_GATEWAY, Watch::Unknown),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let root = format!("http://{}", listener.local_addr().expect("address"));
+            let app = serve(status);
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let directory = TempDir::new().expect("tempdir");
+            let workflow = sample_workflow(directory.path(), &directory.path().join("workspaces"));
+            let mut tracker =
+                build_tracker_backend(&workflow, BTreeMap::new(), None).expect("tracker");
+            tracker.github_token = Some("test-token".to_owned());
+            let api = (root, "acme".to_owned(), "repo".to_owned());
+            let observed = tracker
+                .github_pull_request_events(&api, 7, &github_test_repository())
+                .await;
+            // The passing status alone does not prove that all checks passed.
+            let kinds = observed.events.iter().map(|event| event.kind);
+            assert_eq!(
+                kinds.collect::<Vec<_>>(),
+                [ExternalEventKind::HumanFeedback]
+            );
+            assert_eq!(
+                (observed.checks, observed.reviews),
+                (checks, Watch::Watched)
+            );
+            assert_eq!(observed.backoff, None);
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn waits_without_a_watchable_pull_request_say_why() {
+        let directory = TempDir::new().expect("tempdir");
+        let workflow = sample_workflow(directory.path(), &directory.path().join("workspaces"));
+        let tracker = |repository: Option<CheckoutRepository>| {
+            let checkouts = repository
+                .map(|repository| ("repo".to_owned(), repository))
+                .into_iter()
+                .collect();
+            build_tracker_backend(&workflow, checkouts, None).expect("tracker")
+        };
+        let activity = |url: &str| IssueActivity {
+            edits: Vec::new(),
+            comments: Vec::new(),
+            pr_urls: vec![url.to_owned()],
+        };
+        let mut issue = sample_issue();
+        issue.pr_url = None;
+        issue.pr_urls = Vec::new();
+        let linked = activity("https://github.com/acme/repo/pull/7");
+        let legacy = tracker(None);
+        assert_eq!(
+            legacy.observable_pull_requests(&issue, &linked).err(),
+            Some("no repository checkout is configured for this issue")
+        );
+        let github = tracker(Some(github_test_repository()));
+        let (_, _, numbers) = github
+            .observable_pull_requests(&issue, &linked)
+            .expect("observable");
+        assert_eq!(numbers, BTreeSet::from([7]));
+        let elsewhere = activity("https://github.com/acme/other/pull/7");
+        assert_eq!(
+            github.observable_pull_requests(&issue, &elsewhere).err(),
+            Some("no pull request of this repository is linked in Linear")
+        );
+        let gitlab = tracker(Some(CheckoutRepository {
+            provider: "gitlab".to_owned(),
+            ..github_test_repository()
+        }));
+        assert_eq!(
+            gitlab.observable_pull_requests(&issue, &linked).err(),
+            Some("the repository is not on GitHub")
+        );
+    }
+
+    #[test]
+    fn a_check_that_never_finishes_does_not_hide_the_others() {
+        let at = |value: &str| github_event_time(value).expect("time");
+        let run = |id, conclusion: Option<&str>, completed: &str| GitHubCheckRun {
+            id,
+            status: if conclusion.is_some() {
+                "completed"
+            } else {
+                "in_progress"
+            }
+            .to_owned(),
+            conclusion: conclusion.map(str::to_owned),
+            completed_at: conclusion.map(|_| completed.to_owned()),
+            ..Default::default()
+        };
+        let stuck = [GitHubCommitStatus {
+            id: 9,
+            context: "optional".to_owned(),
+            state: "pending".to_owned(),
+            created_at: None,
+            updated_at: Some("2026-01-01T00:00:00Z".to_owned()),
+        }];
+        let (early, late) = (at("2026-01-01T05:59:00Z"), at("2026-01-01T06:00:00Z"));
+        let failed = [
+            run(1, Some("failure"), "2026-01-01T00:10:00Z"),
+            run(2, Some("failure"), "2026-01-01T00:20:00Z"),
+        ];
+        let first = github_check_event(7, "head", &failed[..1], &stuck, true, early).0;
+        let first = first.expect("a failure counts at once");
+        assert_eq!(first.kind, ExternalEventKind::ChecksFailed);
+        let second = github_check_event(7, "head", &failed, &stuck, true, early).0;
+        assert_eq!(second, Some(first), "later failures add no event yet");
+
+        let passed = [run(1, Some("success"), "2026-01-01T00:10:00Z")];
+        assert_eq!(
+            github_check_event(7, "head", &passed, &stuck, true, early),
+            (None, Watch::Watched)
+        );
+        let (event, watch) = github_check_event(7, "head", &passed, &stuck, true, late);
+        let event = event.expect("the stuck check no longer counts");
+        assert_eq!(event.kind, ExternalEventKind::ChecksPassed);
+        assert_eq!((event.at, watch), (Some(late), Watch::Watched));
+
+        assert!(matches!(
+            github_check_event(7, "head", &[], &stuck, true, late),
+            (None, Watch::Unwatchable(_))
+        ));
+        assert!(matches!(
+            github_check_event(7, "head", &[], &[], true, late),
+            (None, Watch::Unwatchable(_))
+        ));
+        assert_eq!(
+            github_check_event(7, "head", &passed, &[], false, late).0,
+            None,
+            "a pass is not guessed from partial results"
+        );
+        assert_eq!(
+            github_check_event(7, "head", &[], &[], false, late),
+            (None, Watch::Unknown),
+            "unread checks are not missing checks"
+        );
+    }
+
+    /// The final result of a failed run is newer than its first failure.
+    #[test]
+    fn a_failed_run_ends_with_its_last_check() {
+        let at = |value: &str| github_event_time(value).expect("time");
+        let run = |id, conclusion: &str, completed: &str| GitHubCheckRun {
+            id,
+            status: "completed".to_owned(),
+            conclusion: Some(conclusion.to_owned()),
+            completed_at: Some(completed.to_owned()),
+            ..Default::default()
+        };
+        let runs = [
+            run(1, "failure", "2026-01-01T10:00:00Z"),
+            run(2, "success", "2026-01-01T10:10:00Z"),
+        ];
+        let now = at("2026-01-01T11:00:00Z");
+        let event = github_check_event(7, "head", &runs, &[], true, now).0;
+        let event = event.expect("event");
+        assert_eq!(event.at, Some(at("2026-01-01T10:10:00Z")));
+
+        // A check added later changes the result, whether it passes or hangs.
+        let passed_later = run(3, "success", "2026-01-01T10:20:00Z");
+        let abandoned = GitHubCheckRun {
+            id: 3,
+            status: "queued".to_owned(),
+            started_at: Some("2026-01-01T00:00:00Z".to_owned()),
+            ..Default::default()
+        };
+        let mut runs = Vec::from(runs);
+        for added in [passed_later, abandoned] {
+            runs.truncate(2);
+            runs.push(added);
+            let later = github_check_event(7, "head", &runs, &[], true, now).0;
+            let later = later.expect("event");
+            assert_eq!(later.kind, ExternalEventKind::ChecksFailed);
+            assert_ne!(later.id, event.id);
+        }
+    }
+
+    #[test]
+    fn a_check_without_a_start_time_expires_after_it_was_first_seen() {
+        let at = |value: &str| github_event_time(value).expect("time");
+        let queued = || GitHubCheckRun {
+            id: 2,
+            status: "queued".to_owned(),
+            ..Default::default()
+        };
+        let passed = GitHubCheckRun {
+            id: 1,
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+            completed_at: Some("2026-01-01T00:00:00Z".to_owned()),
+            ..Default::default()
+        };
+        let mut seen = HashMap::new();
+        let mut runs = [passed, queued()];
+        let mut observe = |now: TimestampMs| {
+            runs[1] = queued();
+            remember_pending_checks(&mut seen, &mut runs, now);
+            github_check_event(7, "head", &runs, &[], true, now).0
+        };
+        assert_eq!(observe(at("2026-01-01T00:00:00Z")), None);
+        assert_eq!(observe(at("2026-01-01T05:59:00Z")), None);
+        let event = observe(at("2026-01-01T06:00:00Z")).expect("the others passed");
+        assert_eq!(event.kind, ExternalEventKind::ChecksPassed);
+
+        runs[1].status = "completed".to_owned();
+        remember_pending_checks(&mut seen, &mut runs, at("2026-01-01T07:00:00Z"));
+        assert!(seen.is_empty(), "finished checks are forgotten");
+    }
+
+    #[test]
+    fn helper_thread_usage_is_reported_under_its_own_thread() {
+        let issue = sample_issue();
+        let run = RunAttempt::new(
+            WorkerId::new("worker").expect("worker id"),
+            issue.id.clone(),
+            issue.identifier.clone(),
+            PathBuf::from("/workspace"),
+            TimestampMs::new(1),
+            None,
+            8,
+        );
+        let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
+        let counts = |input: u64| {
+            serde_json::json!({
+                "inputTokens": input, "cachedInputTokens": 1, "outputTokens": 2,
+                "reasoningOutputTokens": 0, "totalTokens": input + 2
+            })
+        };
+        emit_codex_notification(
+            &updates_tx,
+            "worker",
+            &issue,
+            &run,
+            &mut CodexActivity::default(),
+            Some("own"),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": "helper",
+                    "turnId": "t",
+                    "tokenUsage": { "total": counts(50), "last": counts(10) }
+                }
+            }),
+        );
+        let updates = std::iter::from_fn(|| updates_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            !updates
+                .iter()
+                .any(|update| matches!(update, WorkerUpdate::TokenUsageUpdate { .. })),
+            "the worker's own total must not change"
+        );
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            WorkerUpdate::HelperTokenUsageUpdate { thread_id, total, last: Some(last), .. }
+                if thread_id.as_str() == "helper" && total.total == 52 && last.total == 12
+        )));
+    }
+
+    /// The scheduler keeps going while a checkout is being read.
+    #[tokio::test]
+    async fn fingerprints_are_collected_without_waiting() {
+        let directory = TempDir::new().expect("tempdir");
+        let workflow = sample_workflow(directory.path(), &directory.path().join("workspaces"));
+        let manager = WorkspaceManager::new(build_workspace_manager_config(&workflow))
+            .expect("workspace manager");
+        let mut backend = RuntimeWorkspaceBackend::new(Arc::new(manager), &workflow);
+        let workspace = crate::opensymphony_domain::WorkspaceRecord {
+            path: directory.path().join("checkout"),
+            workspace_key: WorkspaceKey::new("checkout").expect("key"),
+            created_now: false,
+            created_at: None,
+            updated_at: None,
+            last_seen_tracker_refresh_at: None,
+        };
+        fs::create_dir(&workspace.path).expect("directory");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&workspace.path)
+            .status()
+            .expect("git");
+        assert!(init.success());
+        let token = TimestampMs::new(1);
+        assert_eq!(
+            backend.poll_progress_fingerprint(&workspace, token),
+            Poll::Pending
+        );
+        let collected = timeout(Duration::from_secs(20), async {
+            loop {
+                match backend.poll_progress_fingerprint(&workspace, token) {
+                    Poll::Ready(fingerprint) => return fingerprint,
+                    Poll::Pending => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        })
+        .await
+        .expect("fingerprint");
+        assert!(collected.is_some());
+        assert!(backend.progress_fingerprints.is_empty());
+    }
+
+    #[test]
+    fn github_observation_backs_off_within_bounds() {
+        for (retry_after, expected) in [
+            (None, 60),
+            (Some(5), 60),
+            (Some(900), 900),
+            (Some(9_999), 3_600),
+        ] {
+            assert_eq!(
+                github_observation_backoff(retry_after.map(Duration::from_secs)),
+                Duration::from_secs(expected)
+            );
+        }
+        let status = |code: u16, body: &str| LinearError::HttpStatus {
+            status: reqwest::StatusCode::from_u16(code).expect("status"),
+            body: body.to_owned(),
+            retry_after: None,
+        };
+        assert!(github_identity_refused(&status(403, "not accessible")));
+        assert!(!github_identity_refused(&status(
+            403,
+            "rate limit exceeded"
+        )));
+        assert!(!github_identity_refused(&status(502, "")));
+    }
+
+    #[test]
+    fn pull_request_activity_becomes_stable_events() {
+        let user = |login: &str, kind: &str| {
+            Some(GitHubReviewUser {
+                login: Some(login.to_owned()),
+                kind: Some(kind.to_owned()),
+            })
+        };
+        let comment = |id, login, kind, updated: &str| GitHubIssueComment {
+            id,
+            body: String::new(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: Some(updated.to_owned()),
+            user: user(login, kind),
+        };
+        let events = |updated: &str| {
+            github_feedback_events(
+                7,
+                &[],
+                &[
+                    comment(1, "reviewer", "User", updated),
+                    comment(2, "ci[bot]", "Bot", updated),
+                    comment(3, "Worker", "User", updated),
+                ],
+                &[comment(1, "reviewer", "User", updated)],
+                &["worker".to_owned()],
+            )
+        };
+        let (first, edited) = (
+            events("2026-01-01T00:00:00Z"),
+            events("2026-01-02T00:00:00Z"),
+        );
+        assert_eq!(first, events("2026-01-01T00:00:00Z"));
+        assert_ne!(first[0].id, edited[0].id, "a person's edit is new");
+        assert_eq!(first[1].id, edited[1].id, "a bot's refresh is not");
+        assert_eq!(first[0].kind, ExternalEventKind::HumanFeedback);
+        assert_eq!(first[1].kind, ExternalEventKind::BotComment);
+        assert!(!first[0].worker_identity && first[2].worker_identity);
+        assert_eq!(first[3].kind, ExternalEventKind::HumanFeedback);
+        assert_ne!(first[3].id, first[0].id, "an inline reply is its own event");
+
+        let summary = GitHubIssueComment {
+            body: format!("{CODEX_REVIEW_SUMMARY}\nRunning"),
+            ..comment(
+                4,
+                "chatgpt-codex-connector[bot]",
+                "Bot",
+                "2026-01-01T00:00:00Z",
+            )
+        };
+        assert_eq!(github_feedback_events(7, &[], &[summary], &[], &[]), []);
+        let reaction = |id, content: &str, login: &str| GitHubReaction {
+            id,
+            content: content.to_owned(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            user: user(login, "User"),
+        };
+        let approvals = codex_approval_events(
+            7,
+            &[
+                reaction(1, "eyes", "chatgpt-codex-connector[bot]"),
+                reaction(2, "+1", "reviewer"),
+                reaction(3, "+1", "chatgpt-codex-connector[bot]"),
+            ],
+        );
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].id, "github:7:reaction:3");
+        assert_eq!(approvals[0].kind, ExternalEventKind::BotComment);
+
+        let check = |id, status: &str, conclusion: &str| GitHubCheckRun {
+            id,
+            status: status.to_owned(),
+            conclusion: Some(conclusion.to_owned()),
+            completed_at: Some("2026-01-01T00:00:00Z".to_owned()),
+            ..Default::default()
+        };
+        let now = github_event_time("2026-01-01T01:00:00Z").expect("time");
+        let result =
+            |checks: &[GitHubCheckRun]| github_check_event(7, "head", checks, &[], true, now).0;
+        assert_eq!(result(&[]), None);
+        assert_eq!(
+            result(&[check(1, "completed", "success"), check(2, "queued", "")]),
+            None,
+            "a pass needs every check"
+        );
+        let passed = result(&[check(1, "completed", "success")]).expect("result");
+        assert_eq!(passed.kind, ExternalEventKind::ChecksPassed);
+        let unchanged = result(&[check(1, "completed", "success")]).expect("result");
+        assert_eq!(passed.id, unchanged.id);
+        let later_job = result(&[
+            check(1, "completed", "success"),
+            check(2, "completed", "success"),
+        ])
+        .expect("result");
+        assert_ne!(passed.id, later_job.id, "a job added later passed too");
+        let failed = result(&[check(1, "completed", "failure")]).expect("result");
+        assert_eq!(failed.kind, ExternalEventKind::ChecksFailed);
+        let rerun = result(&[check(9, "completed", "failure")]).expect("result");
+        assert_ne!(failed.id, rerun.id);
     }
 
     #[cfg(unix)]
@@ -14921,6 +16721,8 @@ mod tests {
                     harness_profile: None,
                     model: None,
                     model_profile: None,
+                    service_tier: Default::default(),
+                    service_tier_source: String::new(),
                     reason: "test default route".into(),
                     dry_run: false,
                     user_override: false,
@@ -15932,6 +17734,8 @@ Run the scheduler.
             harness_profile: None,
             model: None,
             model_profile: None,
+            service_tier: Default::default(),
+            service_tier_source: String::new(),
             reason: "test default route".into(),
             dry_run: false,
             user_override: false,
@@ -16068,6 +17872,7 @@ Run the scheduler.
     fn latest_reviews_break_equal_timestamp_ties_with_review_id() {
         let reviewer = Some(GitHubReviewUser {
             login: Some("reviewer".to_owned()),
+            kind: None,
         });
         let reviews = vec![
             GitHubPullRequestReview {
@@ -16112,6 +17917,7 @@ Run the scheduler.
     fn human_inline_feedback_is_preserved_for_the_current_head() {
         let reviewer = Some(GitHubReviewUser {
             login: Some("reviewer".to_owned()),
+            kind: None,
         });
         let reviews = vec![GitHubPullRequestReview {
             id: 23,
@@ -16156,6 +17962,7 @@ Run the scheduler.
                             original_commit: None,
                             author: Some(GitHubReviewUser {
                                 login: Some("chatgpt-codex-connector[bot]".to_owned()),
+                                kind: None,
                             }),
                         },
                         GitHubReviewThreadComment {
@@ -16212,6 +18019,7 @@ Run the scheduler.
     fn codex_feedback_uses_the_originating_thread_comment() {
         let connector = Some(GitHubReviewUser {
             login: Some("chatgpt-codex-connector[bot]".to_owned()),
+            kind: None,
         });
         let threads = vec![GitHubReviewThread {
             id: "human-thread-with-codex-reply".to_owned(),
@@ -16229,6 +18037,7 @@ Run the scheduler.
                         original_commit: None,
                         author: Some(GitHubReviewUser {
                             login: Some("reviewer".to_owned()),
+                            kind: None,
                         }),
                     },
                     GitHubReviewThreadComment {
@@ -16278,12 +18087,14 @@ Run the scheduler.
     fn codex_review_requires_a_completed_clean_scan_for_the_current_head() {
         let connector = Some(GitHubReviewUser {
             login: Some("chatgpt-codex-connector[bot]".to_owned()),
+            kind: None,
         });
         let comments = vec![GitHubIssueComment {
             id: 1,
             body: "<!-- codex-pull-request-review-summary -->\n| ✅ **Completed** | `abcdef1` |"
                 .to_owned(),
             created_at: "2026-09-12T22:14:35Z".to_owned(),
+            updated_at: None,
             user: connector.clone(),
         }];
         assert_eq!(
@@ -16350,8 +18161,10 @@ Run the scheduler.
             body: "<!-- codex-pull-request-review-summary -->\n| ✅ **Completed** | `abcdef1` |"
                 .to_owned(),
             created_at: "2026-09-13T05:40:44Z".to_owned(),
+            updated_at: None,
             user: Some(GitHubReviewUser {
                 login: Some("chatgpt-codex-connector[bot]".to_owned()),
+                kind: None,
             }),
         }];
         let mut threads = vec![GitHubReviewThread {
@@ -16371,6 +18184,7 @@ Run the scheduler.
                     }),
                     author: Some(GitHubReviewUser {
                         login: Some("reviewer".to_owned()),
+                        kind: None,
                     }),
                 }],
             },
@@ -16406,6 +18220,7 @@ Run the scheduler.
                     original_commit: None,
                     author: Some(GitHubReviewUser {
                         login: Some("reviewer".to_owned()),
+                        kind: None,
                     }),
                 }],
             },
@@ -16465,26 +18280,31 @@ Run the scheduler.
     fn codex_review_request_replay_uses_comment_boundary_and_second_precision_fallback() {
         let orchestrator = Some(GitHubReviewUser {
             login: Some("opensymphony-operator".to_owned()),
+            kind: None,
         });
         let comments = vec![
             GitHubIssueComment {
                 id: 40,
                 body: "@codex review".to_owned(),
                 created_at: "1970-01-01T00:00:01Z".to_owned(),
+                updated_at: None,
                 user: orchestrator.clone(),
             },
             GitHubIssueComment {
                 id: 42,
                 body: "@codex review".to_owned(),
                 created_at: "1970-01-01T00:00:01Z".to_owned(),
+                updated_at: None,
                 user: orchestrator,
             },
             GitHubIssueComment {
                 id: 43,
                 body: "@codex review".to_owned(),
                 created_at: "1970-01-01T00:00:02Z".to_owned(),
+                updated_at: None,
                 user: Some(GitHubReviewUser {
                     login: Some("other-collaborator".to_owned()),
+                    kind: None,
                 }),
             },
         ];
@@ -17031,6 +18851,8 @@ Run the scheduler.
             harness_profile: None,
             model: None,
             model_profile: Some("codex-chatgpt-local-keychain".into()),
+            service_tier: Default::default(),
+            service_tier_source: String::new(),
             reason: "test codex route".into(),
             dry_run,
             user_override: false,
@@ -17141,10 +18963,10 @@ while IFS= read -r line; do
       ;;
     *'"method":"thread/start"'*)
       {thread_start_setup}
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"fake-thread"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serviceTier":"default","model":"fake-model","reasoningEffort":"high","thread":{{"id":"fake-thread"}}}}}}\n' "$id"
       ;;
     *'"method":"thread/resume"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"fake-thread"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serviceTier":"default","model":"fake-model","reasoningEffort":"high","thread":{{"id":"fake-thread"}}}}}}\n' "$id"
       ;;
     *'"method":"thread/list"'*)
       if printf '%s' "$line" | grep -q '"archived":true'; then
@@ -17204,7 +19026,7 @@ while IFS= read -r line; do
       fi
       ;;
     *'"method":"thread/resume"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"fake-thread"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serviceTier":"default","model":"fake-model","reasoningEffort":"high","thread":{{"id":"fake-thread"}}}}}}\n' "$id"
       printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"fake-thread","turn":{{"id":"turn-1","status":"interrupted"}}}}}}\n'
       ;;
     *'"method":"turn/start"'*)
@@ -17254,7 +19076,7 @@ while IFS= read -r line; do
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
       ;;
     *'"method":"thread/resume"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"fake-thread","turns":[{{"id":"turn-1","status":"completed"}}]}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serviceTier":"default","model":"fake-model","reasoningEffort":"high","thread":{{"id":"fake-thread","turns":[{{"id":"turn-1","status":"completed"}}]}}}}}}\n' "$id"
       ;;
     *'"method":"turn/start"'*)
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"turn-2","items":[],"status":"inProgress"}}}}}}\n' "$id"
@@ -17340,7 +19162,7 @@ while IFS= read -r line; do
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
       ;;
     *'"method":"thread/start"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"fake-thread"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serviceTier":"default","model":"fake-model","reasoningEffort":"high","thread":{{"id":"fake-thread"}}}}}}\n' "$id"
       ;;
     *'"method":"turn/start"'*)
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"turn-1","items":[],"status":"inProgress"}}}}}}\n' "$id"
@@ -17384,7 +19206,7 @@ while IFS= read -r line; do
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
       ;;
     *'"method":"thread/start"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"fake-thread"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serviceTier":"default","model":"fake-model","reasoningEffort":"high","thread":{{"id":"fake-thread"}}}}}}\n' "$id"
       ;;
     *'"method":"turn/start"'*)
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"turn-1","items":[],"status":"inProgress"}}}}}}\n' "$id"
@@ -17428,7 +19250,7 @@ while IFS= read -r line; do
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
       ;;
     *'"method":"thread/start"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"fake-thread"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serviceTier":"default","model":"fake-model","reasoningEffort":"high","thread":{{"id":"fake-thread"}}}}}}\n' "$id"
       ;;
     *'"method":"turn/start"'*)
       printf '{{"jsonrpc":"2.0","method":"turn/started","params":{{"threadId":"fake-thread","turnId":"turn-pre-response"}}}}\n'
@@ -17470,7 +19292,7 @@ while IFS= read -r line; do
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
       ;;
     *'"method":"thread/start"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"fake-thread"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serviceTier":"default","model":"fake-model","reasoningEffort":"high","thread":{{"id":"fake-thread"}}}}}}\n' "$id"
       ;;
     *'"method":"turn/start"'*)
       printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"fake-thread","turnId":"turn-1"}}}}\n'
@@ -17683,6 +19505,8 @@ exit 64
                 harness_profile: Some(profile.into()),
                 model: None,
                 model_profile: None,
+                service_tier: Default::default(),
+                service_tier_source: String::new(),
                 reason: "ACP integration test".into(),
                 dry_run: false,
                 user_override: false,

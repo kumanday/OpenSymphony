@@ -540,6 +540,9 @@ fn task_graph_node_roundtrips() {
 fn run_detail_roundtrips() {
     let run = RunDetail {
         harness_capability: None,
+        execution_profile: None,
+        wait: None,
+        issue_usage: None,
         schema_version: SchemaVersion::v1(),
         run_id: "run-1".into(),
         issue_id: "issue-1".into(),

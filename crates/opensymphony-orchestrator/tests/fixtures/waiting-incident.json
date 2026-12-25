@@ -1,0 +1,17 @@
+{
+  "description": "Synthetic timeline modelled on one pilot issue that alternated between active work and waiting. Contains no recorded content.",
+  "tokens_per_run": 500000,
+  "end_minute": 180,
+  "steps": [
+    { "minute": 0, "state": "In Progress", "work": true },
+    { "minute": 5, "state": "Human Review" },
+    { "minute": 40, "state": "In Progress", "work": true, "then_wait": "external" },
+    { "minute": 43, "state": "Human Review" },
+    { "minute": 80, "event": "human_feedback", "work": true, "then_wait": "checks" },
+    { "minute": 90, "event": "checks_passed", "work": true, "then_wait": "review" },
+    { "minute": 120, "restart": true },
+    { "minute": 130, "event": "review_finding", "work": true },
+    { "minute": 150, "restart": true, "stale_continuation": true },
+    { "minute": 170, "state": "Done" }
+  ]
+}

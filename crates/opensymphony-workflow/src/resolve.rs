@@ -3,6 +3,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use crate::opensymphony_domain::ServiceTier;
 use crate::opensymphony_gateway_schema::capability::HarnessKind;
 use url::{Host, Url};
 
@@ -10,7 +11,8 @@ use super::{
     error::WorkflowConfigError,
     model::{
         AgentConfig, AgentFrontMatter, DEFAULT_HOOK_TIMEOUT_MS, DEFAULT_LINEAR_ENDPOINT,
-        DEFAULT_MAX_CONCURRENT_AGENTS, DEFAULT_MAX_RETRY_BACKOFF_MS, DEFAULT_MAX_TURNS,
+        DEFAULT_MAX_CONCURRENT_AGENTS, DEFAULT_MAX_CONSECUTIVE_FAILURES,
+        DEFAULT_MAX_NO_PROGRESS_CONTINUATIONS, DEFAULT_MAX_RETRY_BACKOFF_MS, DEFAULT_MAX_TURNS,
         DEFAULT_OPENHANDS_AGENT_KIND, DEFAULT_OPENHANDS_AGENT_TOOLS, DEFAULT_OPENHANDS_AUTH_MODE,
         DEFAULT_OPENHANDS_BASE_URL, DEFAULT_OPENHANDS_CONDENSER_KEEP_FIRST,
         DEFAULT_OPENHANDS_CONDENSER_MAX_SIZE, DEFAULT_OPENHANDS_CONFIRMATION_POLICY_KIND,
@@ -20,7 +22,8 @@ use super::{
         DEFAULT_OPENHANDS_READY_TIMEOUT_MS, DEFAULT_OPENHANDS_RECONNECT_INITIAL_MS,
         DEFAULT_OPENHANDS_RECONNECT_MAX_MS, DEFAULT_OPENHANDS_STARTUP_TIMEOUT_MS,
         DEFAULT_POLL_INTERVAL_MS, DEFAULT_ROUTING_HARNESS, DEFAULT_ROUTING_HARNESS_ENV,
-        DEFAULT_ROUTING_MODEL_ENV, DEFAULT_ROUTING_MODEL_PROFILE_ENV, DEFAULT_STALL_TIMEOUT_MS,
+        DEFAULT_ROUTING_MODEL_ENV, DEFAULT_ROUTING_MODEL_PROFILE_ENV,
+        DEFAULT_ROUTING_SERVICE_TIER_ENV, DEFAULT_STALL_TIMEOUT_MS, DEFAULT_WAITING_STATES,
         DEFAULT_WORKSPACE_ROOT, Environment, HooksConfig, HooksFrontMatter, IntegerLike,
         OPENHANDS_LLM_CREDENTIAL_MODE_API_KEY, OPENHANDS_LLM_CREDENTIAL_MODE_OPENAI_SUBSCRIPTION,
         OpenHandsConfig, OpenHandsConfirmationPolicy, OpenHandsConfirmationPolicyFrontMatter,
@@ -179,6 +182,7 @@ fn resolve_tracker<E: Environment>(
             tracker.active_states.as_deref(),
             "tracker.active_states",
         )?,
+        waiting_states: resolve_waiting_states(tracker.waiting_states.as_deref())?,
         terminal_states: resolve_state_list(
             tracker.terminal_states.as_deref(),
             "tracker.terminal_states",
@@ -280,6 +284,26 @@ fn resolve_agent(agent: &AgentFrontMatter) -> Result<AgentConfig, WorkflowConfig
         max_concurrent_agents_by_state: resolve_state_limits(
             agent.max_concurrent_agents_by_state.as_ref(),
         )?,
+        max_no_progress_continuations: resolve_run_limit(
+            agent.max_no_progress_continuations.as_ref(),
+            "agent.max_no_progress_continuations",
+            DEFAULT_MAX_NO_PROGRESS_CONTINUATIONS,
+        )?,
+        max_consecutive_failures: resolve_run_limit(
+            agent.max_consecutive_failures.as_ref(),
+            "agent.max_consecutive_failures",
+            DEFAULT_MAX_CONSECUTIVE_FAILURES,
+        )?,
+        max_runs_per_issue: agent
+            .max_runs_per_issue
+            .as_ref()
+            .map(|value| resolve_positive_u64(Some(value), "agent.max_runs_per_issue", 0))
+            .transpose()?,
+        max_tokens_per_issue: agent
+            .max_tokens_per_issue
+            .as_ref()
+            .map(|value| resolve_positive_u64(Some(value), "agent.max_tokens_per_issue", 0))
+            .transpose()?,
     })
 }
 
@@ -350,6 +374,14 @@ fn resolve_routing<E: Environment>(
         routing.harness_profile.clone()
     };
 
+    let (service_tier, service_tier_source) = resolve_service_tier(routing, env)?;
+    if service_tier != ServiceTier::Standard && harness != HarnessKind::CodexAppServer.as_str() {
+        return Err(WorkflowConfigError::InvalidField {
+            field: "routing.service_tier",
+            message: format!("`{service_tier}` is only supported by the codex_app_server harness"),
+        });
+    }
+
     Ok(RoutingConfig {
         harness,
         harness_profile,
@@ -361,8 +393,82 @@ fn resolve_routing<E: Environment>(
         harness_from_env,
         model_from_env,
         model_profile_from_env,
+        service_tier,
+        service_tier_source,
         dry_run: false,
     })
+}
+
+/// Resolve the tier and prove the project authorized it. An unset tier is
+/// always Standard, and an environment override can only pick a tier the
+/// project configuration already allows.
+fn resolve_service_tier<E: Environment>(
+    routing: &RoutingFrontMatter,
+    env: &E,
+) -> Result<(ServiceTier, String), WorkflowConfigError> {
+    let parse = |value: &str, field: &'static str| {
+        ServiceTier::parse(value).ok_or_else(|| WorkflowConfigError::InvalidField {
+            field,
+            message: format!("`{value}` must be {}", ServiceTier::SUPPORTED),
+        })
+    };
+    let tier_env = resolve_string_or_default(
+        routing.service_tier_env.as_deref(),
+        env,
+        "routing.service_tier_env",
+        DEFAULT_ROUTING_SERVICE_TIER_ENV,
+    )?;
+    validate_env_name(&tier_env, "routing.service_tier_env")?;
+
+    let configured = routing
+        .service_tier
+        .as_deref()
+        .map(|value| parse(value, "routing.service_tier"))
+        .transpose()?;
+    let allowed = match routing.allowed_service_tiers.as_deref() {
+        Some([]) => {
+            return Err(WorkflowConfigError::InvalidField {
+                field: "routing.allowed_service_tiers",
+                message: "must contain at least one tier".to_owned(),
+            });
+        }
+        Some(tiers) => tiers
+            .iter()
+            .map(|value| parse(value, "routing.allowed_service_tiers"))
+            .collect::<Result<BTreeSet<_>, _>>()?,
+        None => [ServiceTier::Standard]
+            .into_iter()
+            .chain(configured)
+            .collect(),
+    };
+
+    let (tier, field, source) =
+        if let Some(value) = env.get(&tier_env).and_then(normalize_optional_owned) {
+            (
+                parse(&value, "routing.service_tier_env")?,
+                "routing.service_tier_env",
+                format!("environment {tier_env}"),
+            )
+        } else if let Some(tier) = configured {
+            (
+                tier,
+                "routing.service_tier",
+                "workflow routing.service_tier".to_owned(),
+            )
+        } else {
+            (
+                ServiceTier::Standard,
+                "routing.service_tier",
+                "OpenSymphony default".to_owned(),
+            )
+        };
+    if !allowed.contains(&tier) {
+        return Err(WorkflowConfigError::InvalidField {
+            field,
+            message: format!("`{tier}` is not authorized by routing.allowed_service_tiers"),
+        });
+    }
+    Ok((tier, source))
 }
 
 fn validate_harness_kind(value: &str, field: &'static str) -> Result<(), WorkflowConfigError> {
@@ -411,6 +517,30 @@ fn resolve_stall_timeout(
     } else {
         Ok(Some(parsed as u64))
     }
+}
+
+/// An explicit empty list opts out: every active state may run a model.
+fn resolve_waiting_states(raw: Option<&[String]>) -> Result<Vec<String>, WorkflowConfigError> {
+    match raw {
+        None => Ok(DEFAULT_WAITING_STATES
+            .iter()
+            .map(|state| (*state).to_owned())
+            .collect()),
+        Some([]) => Ok(Vec::new()),
+        Some(states) => resolve_state_list(Some(states), "tracker.waiting_states"),
+    }
+}
+
+fn resolve_run_limit(
+    raw: Option<&IntegerLike>,
+    field: &'static str,
+    default: u32,
+) -> Result<u32, WorkflowConfigError> {
+    let value = resolve_positive_u64(raw, field, u64::from(default))?;
+    u32::try_from(value).map_err(|_| WorkflowConfigError::InvalidField {
+        field,
+        message: format!("must not exceed {}", u32::MAX),
+    })
 }
 
 fn resolve_state_list(

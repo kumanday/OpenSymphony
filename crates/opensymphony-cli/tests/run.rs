@@ -1045,7 +1045,7 @@ fn write_merging_supersede_project_files(
     std::fs::write(
         project_root.join("WORKFLOW.md"),
         format!(
-            "---\ntracker:\n  kind: linear\n  endpoint: {linear_base_url}\n  project_slug: test-project\n  active_states:\n    - In Progress\n    - Human Review\n    - Merging\n  terminal_states:\n    - Done\nworkspace:\n  root: ./var/workspaces\npolling:\n  interval_ms: 50\nopenhands:\n  transport:\n    base_url: {openhands_base_url}\n    session_api_key_env: OPENHANDS_API_KEY\n---\n\n# Test Workflow\n\nRun the scheduler.\n"
+            "---\ntracker:\n  kind: linear\n  endpoint: {linear_base_url}\n  project_slug: test-project\n  active_states:\n    - In Progress\n    - Human Review\n    - Merging\n  waiting_states: []\n  terminal_states:\n    - Done\nworkspace:\n  root: ./var/workspaces\npolling:\n  interval_ms: 50\nopenhands:\n  transport:\n    base_url: {openhands_base_url}\n    session_api_key_env: OPENHANDS_API_KEY\n---\n\n# Test Workflow\n\nRun the scheduler.\n"
         ),
     )
     .expect("workflow should be written");
@@ -1066,7 +1066,7 @@ fn write_codex_merging_supersede_project_files(
     std::fs::write(
         project_root.join("WORKFLOW.md"),
         format!(
-            "---\ntracker:\n  kind: linear\n  endpoint: {linear_base_url}\n  project_slug: test-project\n  active_states:\n    - In Progress\n    - Human Review\n    - Merging\n  terminal_states:\n    - Done\nworkspace:\n  root: ./var/workspaces\npolling:\n  interval_ms: 50\nrouting:\n  harness: codex_app_server\n  model: gpt-5-codex-test\n  model_profile: codex-chatgpt-local-keychain\nopenhands:\n  transport:\n    base_url: http://127.0.0.1:9\n    session_api_key_env: OPENHANDS_API_KEY\n---\n\n# Test Workflow\n\nRun the scheduler.\n"
+            "---\ntracker:\n  kind: linear\n  endpoint: {linear_base_url}\n  project_slug: test-project\n  active_states:\n    - In Progress\n    - Human Review\n    - Merging\n  waiting_states: []\n  terminal_states:\n    - Done\nworkspace:\n  root: ./var/workspaces\npolling:\n  interval_ms: 50\nrouting:\n  harness: codex_app_server\n  model: gpt-5-codex-test\n  model_profile: codex-chatgpt-local-keychain\nopenhands:\n  transport:\n    base_url: http://127.0.0.1:9\n    session_api_key_env: OPENHANDS_API_KEY\n---\n\n# Test Workflow\n\nRun the scheduler.\n"
         ),
     )
     .expect("workflow should be written");
@@ -1485,7 +1485,7 @@ while IFS= read -r line; do
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
       ;;
     *'"method":"thread/start"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"fake-thread"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serviceTier":"default","thread":{{"id":"fake-thread"}}}}}}\n' "$id"
       ;;
     *'"method":"turn/start"'*)
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"turn-1","items":[],"status":"inProgress"}}}}}}\n' "$id"

@@ -14,6 +14,7 @@ import type {
   ApprovalRequest,
   OperatorInteraction,
   RunAction,
+  IssueWait,
   RunDetail,
   RunEvent,
   RunEventPage,
@@ -411,6 +412,17 @@ export function renderOpenSymphonyApp(
 ): OpenSymphonyAppHandle {
   return new OpenSymphonyApp(options);
 }
+
+const WAIT_LABELS: Record<IssueWait["reason"], string> = {
+  human: "Waiting for human feedback",
+  checks: "Waiting for checks",
+  review: "Waiting for review",
+  external_dependency: "Waiting for an external dependency",
+  scheduled_time: "Waiting for a scheduled time",
+  no_progress: "Runs made no progress",
+  repeated_failures: "Runs failed repeatedly",
+  budget_exhausted: "Issue budget used up",
+};
 
 class OpenSymphonyApp implements OpenSymphonyAppHandle {
   private options: OpenSymphonyAppOptions;
@@ -4199,7 +4211,12 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     const cleanupBlockers = operator?.cleanup?.blockers ?? [];
     const descendantRepositories = operator?.parent?.descendant_repositories ?? [];
     const checkoutHandles = operator?.parent?.checkout_handles ?? [];
+    const profile = run.execution_profile;
     const runMeta = [
+      run.wait ? `<div class="os-run-meta-row" data-testid="run-wait"><span>Parked</span><strong>${escapeHtml(WAIT_LABELS[run.wait.reason] ?? run.wait.reason)}</strong>${run.wait.detail ? `<em>${escapeHtml(run.wait.detail)}</em>` : ""}${run.wait.wake_at ? `<small>until ${escapeHtml(new Date(run.wait.wake_at).toLocaleString())}</small>` : ""}</div>` : "",
+      profile ? `<div class="os-run-meta-row" data-testid="run-model"><span>Model</span><code>${escapeHtml(profile.effective_model ?? profile.requested_model ?? "harness default")}</code>${profile.reasoning_effort ? `<small>effort: ${escapeHtml(profile.reasoning_effort)}</small>` : ""}</div>` : "",
+      profile ? `<div class="os-run-meta-row" data-testid="run-service-tier"><span>Service tier</span>${profile.effective_service_tier === "standard" ? "<strong>Standard</strong>" : `<strong class="os-cancel-failed">${escapeHtml(profile.effective_service_tier.toUpperCase())} - higher cost</strong>`}<small>requested ${escapeHtml(profile.requested_service_tier)}, set by ${escapeHtml(profile.service_tier_source)}</small></div>` : "",
+      run.issue_usage ? `<div class="os-run-meta-row" data-testid="run-issue-usage"><span>Issue total</span><strong>${formatNumber(run.issue_usage.model_runs)} runs, ${formatNumber(run.issue_usage.total_tokens)} tokens</strong><small>${formatNumber(run.issue_usage.cache_read_tokens)} of ${formatNumber(run.issue_usage.input_tokens)} input tokens from cache</small></div>` : "",
       operator?.routing_mode ? `<div class="os-run-meta-row" data-testid="run-routing"><span>Routing</span><strong>${escapeHtml(operator.routing_mode)}</strong>${operator.active_project_set?.length ? `<small>${escapeHtml(operator.active_project_set.join(", "))}</small>` : ""}</div>` : "",
       operator?.linear_project ? `<div class="os-run-meta-row" data-testid="run-project"><span>Linear project</span><code>${escapeHtml(operator.linear_project)}</code></div>` : "",
       run.branch_name ? `<div class="os-run-meta-row" data-testid="run-branch"><span>Branch</span><code>${escapeHtml(run.branch_name)}</code></div>` : "",

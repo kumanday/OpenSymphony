@@ -80,8 +80,16 @@ The server process is launched with hook trust bypass as a Codex CLI argument;
 this is not prompt text and not a `turn/start` JSON field:
 
 ```bash
-codex --dangerously-bypass-hook-trust app-server --stdio
+codex --dangerously-bypass-hook-trust -c service_tier="default" app-server --stdio
 ```
+
+`service_tier` carries the tier the project authorized: `default` for Standard,
+`priority` for Fast or `ultrafast`. `thread/start`, `thread/resume` and
+`turn/start` repeat it as `serviceTier`, because a resumed thread ignores the
+launch setting and keeps its saved tier. The `thread/start` and `thread/resume`
+responses must confirm a tier no dearer than the authorized one before
+`turn/start` is sent. See
+[Waiting, service tiers and usage limits](waiting-and-service-tiers.md).
 
 The run then creates the Codex thread with the selected working directory,
 selected model when present, `approvalPolicy: "never"`, and the installed

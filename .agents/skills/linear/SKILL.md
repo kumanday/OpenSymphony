@@ -58,8 +58,8 @@ python3 .agents/skills/linear/scripts/linear_graphql.py \
 
 ## Common workflows
 
-- Review feedback polling:
-  - When a workflow asks for PR feedback, review polling, rework feedback, or a
+- Review feedback:
+  - When a workflow asks for PR feedback, rework feedback, or a
     final merge-readiness sweep, read latest Linear issue comments first with
     `.agents/skills/linear/queries/issue_comments.graphql`.
   - Treat unresolved, actionable operator comments on the Linear issue as

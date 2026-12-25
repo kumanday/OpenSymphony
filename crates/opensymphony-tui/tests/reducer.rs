@@ -59,6 +59,9 @@ fn fixture_with_identifiers(sequence: u64, identifiers: &[String]) -> SnapshotEn
                 .map(|(index, identifier)| IssueSnapshot {
                     operator_interactions: Vec::new(),
                     harness_capability: None,
+                    execution_profile: None,
+                    wait: None,
+                    issue_usage: None,
                     identifier: identifier.clone(),
                     title: format!("Issue {identifier}"),
                     tracker_state: "In Progress".to_owned(),
@@ -126,6 +129,9 @@ fn reordered_fixture(sequence: u64, identifiers: &[&str]) -> SnapshotEnvelope {
         .map(|(index, identifier)| IssueSnapshot {
             operator_interactions: Vec::new(),
             harness_capability: None,
+            execution_profile: None,
+            wait: None,
+            issue_usage: None,
             identifier: (*identifier).to_owned(),
             title: format!("Issue {index}"),
             tracker_state: "In Progress".to_owned(),

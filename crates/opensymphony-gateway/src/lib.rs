@@ -5143,6 +5143,9 @@ async fn get_run_detail(
                 StatusCode::NOT_FOUND,
                 Json(RunDetail {
                     harness_capability: None,
+                    execution_profile: None,
+                    wait: None,
+                    issue_usage: None,
                     schema_version: SchemaVersion::v1(),
                     run_id,
                     issue_id: String::new(),
@@ -5291,6 +5294,9 @@ async fn get_run_detail(
         StatusCode::OK,
         Json(RunDetail {
             harness_capability: issue.harness_capability.clone(),
+            execution_profile: issue.execution_profile.clone(),
+            wait: issue.wait.clone(),
+            issue_usage: issue.issue_usage.clone(),
             schema_version: SchemaVersion::v1(),
             run_id: issue.identifier.clone(),
             issue_id: issue.identifier.clone(),
@@ -7159,6 +7165,9 @@ exit 2
         ControlPlaneIssueSnapshot {
             operator_interactions: Vec::new(),
             harness_capability: None,
+            execution_profile: None,
+            wait: None,
+            issue_usage: None,
             identifier: "COE-414".into(),
             title: "Test issue".into(),
             tracker_state: "in_progress".into(),

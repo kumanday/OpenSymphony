@@ -93,6 +93,15 @@ pub struct ControlPlaneIssueSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_capability:
         Option<crate::opensymphony_gateway_schema::capability::HarnessRunCapability>,
+    /// Model, service tier and effort of the latest run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_profile: Option<Box<super::ExecutionProfile>>,
+    /// Why the issue is parked without model inference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<super::IssueWait>,
+    /// Durable totals across every run of the issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_usage: Option<super::IssueUsage>,
     pub identifier: String,
     pub title: String,
     pub tracker_state: String,

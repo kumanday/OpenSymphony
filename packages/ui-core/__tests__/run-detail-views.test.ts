@@ -104,6 +104,21 @@ const runDetail: RunDetail = {
   input_tokens: 100,
   output_tokens: 50,
   cache_read_tokens: 25,
+  execution_profile: {
+    effective_model: "gpt-test",
+    requested_service_tier: "ultrafast",
+    effective_service_tier: "ultrafast",
+    service_tier_source: "workflow routing.service_tier",
+    reasoning_effort: "high",
+  },
+  wait: { reason: "checks", detail: "CI is running", since: 1, tracker_state: "in progress" },
+  issue_usage: {
+    model_runs: 3,
+    input_tokens: 900,
+    cache_read_tokens: 700,
+    output_tokens: 100,
+    total_tokens: 1000,
+  },
   runtime_seconds: 30,
   branch_name: "feat/coe-414-run-detail",
   pr_url: "https://github.com/kumanday/OpenSymphony/pull/414",
@@ -391,6 +406,12 @@ describe("Run detail views", () => {
     expect(metricText).toContain("Cache25");
     expect(metricText).toContain("Output50");
     expect(metricText).toContain("Total150");
+    const meta = (id: string) => root.querySelector(`[data-testid='${id}']`)?.textContent;
+    expect(meta("run-wait")).toContain("Waiting for checksCI is running");
+    expect(meta("run-model")).toContain("gpt-testeffort: high");
+    expect(meta("run-service-tier")).toContain("ULTRAFAST - higher cost");
+    expect(meta("run-service-tier")).toContain("workflow routing.service_tier");
+    expect(meta("run-issue-usage")).toContain("3 runs, 1K tokens");
     expect(root.querySelector("[data-testid='run-branch']")?.textContent).toContain("feat/coe-414-run-detail");
     const pr = root.querySelector("a[href='https://github.com/kumanday/OpenSymphony/pull/414']") as HTMLAnchorElement;
     expect(pr).not.toBeNull();
