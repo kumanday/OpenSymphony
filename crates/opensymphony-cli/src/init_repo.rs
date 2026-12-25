@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use super::memory_init_summary::record_memory_init_changes;
+use super::{memory_init_summary::record_memory_init_changes, update_repo};
 use crate::opensymphony_memory::ensure_memory_initialized;
 use clap::{Args, ValueEnum};
 use reqwest::{Client, StatusCode, Url};
@@ -890,6 +890,26 @@ where
         }
     }
 
+    let provider_recorded = review_provider == ReviewProviderArg::None
+        || !skipped.iter().any(|path| path == "WORKFLOW.md")
+        || workflow_records_review_provider(&target_repo, review_provider)?;
+    let gate = (review_provider != ReviewProviderArg::None && provider_recorded)
+        .then(|| update_repo::switch_review_gate(&target_repo, review_provider));
+    if let Some(Ok(report)) = &gate {
+        for path in &report.written {
+            for unchanged_group in [&mut skipped, &mut unchanged] {
+                unchanged_group.retain(|existing| existing != path);
+            }
+            if !created
+                .iter()
+                .chain(&overwritten)
+                .any(|existing| existing == path)
+            {
+                updated.push((*path).to_string());
+            }
+        }
+    }
+
     record_memory_init_changes(
         &ensure_memory_initialized(&target_repo, None)?,
         &target_repo,
@@ -929,11 +949,23 @@ where
     if review_provider == ReviewProviderArg::Claude {
         handle_claude_review_setup(ui, env_lookup, &target_repo, &git_remote, &args)?;
     }
-    let kept_workflow = skipped.iter().any(|path| path == "WORKFLOW.md");
-    if review_provider != ReviewProviderArg::None
-        && kept_workflow
-        && !workflow_records_review_provider(&target_repo, review_provider)?
-    {
+    match gate {
+        Some(Ok(report)) => {
+            if let Some(note) = report.note(review_provider) {
+                ui.blank_line()?;
+                ui.line(note)?;
+            }
+        }
+        Some(Err(error)) => {
+            ui.blank_line()?;
+            ui.line(format!(
+                "Warning: the installed review gate was not updated for `{}`. {error}",
+                review_provider.as_str()
+            ))?;
+        }
+        None => {}
+    }
+    if !provider_recorded {
         // Agents follow WORKFLOW.md, so its provider and the enabled workflow must change together.
         let provider = review_provider.as_str();
         ui.blank_line()?;

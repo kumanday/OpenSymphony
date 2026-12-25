@@ -1,4 +1,6 @@
 name: claude-code-review
+# The review gate matches this title to the pull request and its target branch.
+run-name: "Claude Code review #${{ github.event.pull_request.number }} into ${{ github.event.pull_request.base.ref }}"
 
 # Installed by `opensymphony init --review-provider claude` and
 # `opensymphony update --code-review claude`. Setup and switching:
@@ -135,6 +137,7 @@ jobs:
 
       # Post from the workflow so the reviewed commit and result are always recorded.
       - name: Post the review summary
+        id: summary
         if: steps.auth.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -159,3 +162,9 @@ jobs:
             "\n\n\(.summary | redact)"
           ' <<<"$RESULT" > "$RUNNER_TEMP/claude-review.md"
           gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/claude-review.md"
+          echo "findings=$(jq -r .findings <<<"$RESULT")" >> "$GITHUB_OUTPUT"
+
+      # The review gate reads these two step results. Keep their names.
+      - name: Confirm a clean review
+        if: steps.summary.outputs.findings == '0'
+        run: echo "No unresolved findings at $HEAD_SHA."

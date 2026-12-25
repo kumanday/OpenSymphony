@@ -240,8 +240,9 @@ workflow state manually.
 
 For [review-gated squash merges](review-gated-auto-merge.md), verify the
 default branch policy, develop ruleset and repository variable independently.
-Follow the rollback sequence in that guide before changing target branch or
-review provider. The offline installer leaves GitHub settings untouched.
+`opensymphony update --code-review codex` and `--code-review claude` switch an
+installed gate together with the provider. Follow the rollback sequence in that
+guide before changing the target branch or choosing `openhands` or `none`. The offline installer leaves GitHub settings untouched.
 
 The v4 memory engine uses the LadybugDB library pinned by the workspace.
 Read the [upgrade guide](graph-upgrade.md) before starting an existing

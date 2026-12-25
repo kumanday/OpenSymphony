@@ -12,13 +12,20 @@ CHECK = "code-review-clean"
 ACTIONS_APP = 15368
 CODEX_APP = 1144995
 CODEX_BOT = 199175422
-PENDING = "awaiting Codex review"
+CLAUDE_WORKFLOW = "claude-code-review.yml"
+CLAUDE_JOB = "claude-review"
+# Step results come from the run itself. Any workflow can post a comment as github-actions[bot].
+CLAUDE_POSTED = "Post the review summary"
+CLAUDE_CLEAN = "Confirm a clean review"
+PROVIDERS = {"codex": "Codex", "claude": "Claude"}
+PENDING = "awaiting review"
 SUMMARY = "<!-- codex-pull-request-review-summary -->"
 STATE = re.compile(r"<!-- codex-review-state:v1 (.+) -->")
 PROTECTED = (
     ".github/",
     ".agents/skills/",
     "crates/opensymphony-cli/src/auto_merge.",
+    "crates/opensymphony-cli/src/claude_",
     "crates/opensymphony-cli/src/update_repo.rs",
     "WORKFLOW.md",
     "config.yaml",
@@ -75,24 +82,65 @@ def unique_fields(items):
     return result
 
 
-def review(pr, comments):
-    """Return a reason to withhold success and the timestamp of a verified review."""
-    if any(
-        pr[key]["pageInfo"]["hasNextPage"] is not False
-        for key in ("comments", "reviews", "latestReviews", "reviewThreads", "labels")
-    ):
-        return "incomplete evidence", None
-    if any(t["isResolved"] is not True for t in pr["reviewThreads"]["nodes"]):
-        return "unresolved thread", None
-    if pr["reviewDecision"] == "CHANGES_REQUESTED" or any(
-        r["state"] == "CHANGES_REQUESTED" for r in pr["latestReviews"]["nodes"]
-    ):
-        return "changes requested", None
+def claude_review(base, number, pr):
+    """Read the latest Claude scan of this head from its workflow run."""
+    head = pr["headRefOid"]
+    # A pull_request run uses the workflow file as merged with the PR, so the PR must not change it.
+    files = api(f"{base}/pulls/{number}/files?per_page=100", pages=True)
+    if len(files) != pr["changedFiles"]:
+        return "incomplete diff", None
+    path = f".github/workflows/{CLAUDE_WORKFLOW}"
+    if any(path in (f["filename"], f.get("previous_filename")) for f in files):
+        return "PR changes the review workflow", None
+    requests = [
+        e["createdAt"] for e in pr["timelineItems"]["nodes"] if e["label"]["name"].lower() == "review-this"
+    ]
+    if len(requests) > 7:
+        return "scan limit", None
 
-    if {(str(c["id"]), c["updated_at"]) for c in comments} != {
-        (c["fullDatabaseId"], c["updatedAt"]) for c in pr["comments"]["nodes"]
-    }:
-        return "comments changed while checking", None
+    query = f"head_sha={head}&event=pull_request&per_page=100"
+    found = api(f"{base}/actions/workflows/{CLAUDE_WORKFLOW}/runs?{query}")
+    if found["total_count"] != len(found["workflow_runs"]):
+        return "incomplete evidence", None
+    # The title binds a run to one PR and target. Runs for drafts and other labels are skipped.
+    title = f"Claude Code review #{number} into {pr['baseRefName']}"
+    scans = [
+        r
+        for r in found["workflow_runs"]
+        if r["display_title"] == title and r["head_sha"] == head and r["conclusion"] != "skipped"
+    ]
+    if not scans:
+        return PENDING, None
+    scan = max(scans, key=lambda r: (r["run_started_at"], r["id"]))
+    if scan["status"] != "completed":
+        return PENDING, None
+    jobs = [
+        j
+        for j in api(f"{base}/actions/runs/{scan['id']}/jobs?per_page=100")["jobs"]
+        if j["name"] == CLAUDE_JOB
+    ]
+    if len(jobs) != 1 or jobs[0]["head_sha"] != head:
+        return "review failed or unknown", None
+    when = jobs[0]["completed_at"]
+    if any(requested > when for requested in requests):
+        return PENDING, None
+    results = {
+        name: [s["conclusion"] for s in jobs[0]["steps"] if s["name"] == name]
+        for name in (CLAUDE_POSTED, CLAUDE_CLEAN)
+    }
+    if (
+        scan["conclusion"] != "success"
+        or jobs[0]["conclusion"] != "success"
+        or results[CLAUDE_POSTED] != ["success"]
+    ):
+        return "review failed or unknown", None
+    if results[CLAUDE_CLEAN] != ["success"]:
+        return "review findings", None
+    return None, when
+
+
+def codex_review(pr, comments):
+    """Read the structured summary that the Codex App maintains."""
     summaries = [c for c in comments if c["user"]["id"] == CODEX_BOT and c["body"].startswith(SUMMARY)]
     if not summaries:
         return PENDING, None
@@ -133,6 +181,30 @@ def review(pr, comments):
         return "malformed review", None
 
     return None, node["updatedAt"]
+
+
+def review(provider, base, number, pr, comments):
+    """Return a reason to withhold success and the timestamp of a verified review."""
+    if any(
+        pr[key]["pageInfo"]["hasNextPage"] is not False
+        for key in ("comments", "reviews", "latestReviews", "reviewThreads", "labels")
+    ):
+        return "incomplete evidence", None
+    if any(t["isResolved"] is not True for t in pr["reviewThreads"]["nodes"]):
+        return "unresolved thread", None
+    if pr["reviewDecision"] == "CHANGES_REQUESTED" or any(
+        r["state"] == "CHANGES_REQUESTED" for r in pr["latestReviews"]["nodes"]
+    ):
+        return "changes requested", None
+
+    if {(str(c["id"]), c["updated_at"]) for c in comments} != {
+        (c["fullDatabaseId"], c["updatedAt"]) for c in pr["comments"]["nodes"]
+    }:
+        return "comments changed while checking", None
+
+    if provider == "claude":
+        return claude_review(base, number, pr)
+    return codex_review(pr, comments)
 
 
 def protected(rules, required):
@@ -208,7 +280,7 @@ def eligibility(pr, comments, files, when):
     return None
 
 
-def publish(base, number, head, runs, reason):
+def publish(base, number, head, runs, reason, provider):
     key = f"opensymphony:{number}"
     existing = next(
         (
@@ -222,7 +294,7 @@ def publish(base, number, head, runs, reason):
         None,
     )
     verdict = "failure" if reason else "success"
-    title = reason or "Clean Codex review on the current commit"
+    title = reason or f"Clean {PROVIDERS[provider]} review on the current commit"
     payload = {"status": "completed", "conclusion": verdict, "output": {"title": title, "summary": title}}
     if reason == PENDING:
         if existing and existing["status"] == "in_progress":
@@ -238,7 +310,7 @@ def publish(base, number, head, runs, reason):
         api(f"{base}/check-runs", "POST", dict(payload, name=CHECK, head_sha=head, external_id=key))
 
 
-def reconcile(repo, number, required, apply):
+def reconcile(repo, number, required, apply, provider="codex"):
     owner, name = repo.split("/")
     base = f"repos/{repo}"
 
@@ -266,7 +338,7 @@ def reconcile(repo, number, required, apply):
     comments_url = f"{base}/issues/{number}/comments?per_page=100"
     checks_url = f"{base}/commits/{head}/check-runs?per_page=100&filter=latest"
     comments = api(comments_url, pages=True)
-    reason, when = review(pr, comments)
+    reason, when = review(provider, base, number, pr, comments)
     runs = api(checks_url)
     if not apply:
         return {
@@ -277,7 +349,7 @@ def reconcile(repo, number, required, apply):
         }
     if runs["total_count"] != len(runs["check_runs"]):
         return "incomplete checks"
-    publish(base, number, head, runs["check_runs"], reason)
+    publish(base, number, head, runs["check_runs"], reason, provider)
     if reason:
         return reason
     blocked = status(pr, number, runs["check_runs"], required)
@@ -301,9 +373,9 @@ def reconcile(repo, number, required, apply):
     current = snapshot()
     if not current or current["headRefOid"] != head or current["baseRefOid"] != pr["baseRefOid"]:
         return "changed revision"
-    reason, when = review(current, comments)
+    reason, when = review(provider, base, number, current, comments)
     if reason:
-        publish(base, number, head, runs["check_runs"], reason)
+        publish(base, number, head, runs["check_runs"], reason, provider)
         return reason
     blocked = eligibility(current, comments, files, when)
     if blocked:
@@ -314,6 +386,13 @@ def reconcile(repo, number, required, apply):
     if merged["merged"] is not True:
         raise ValueError("merge rejected")
     return "merged"
+
+
+def marker(prompt, key):
+    values = [line.strip() for line in prompt if line.strip().startswith(key)]
+    if len(values) != 1 or not (found := re.fullmatch(re.escape(key) + r" `([^`]+)`", values[0])):
+        raise ValueError(f"WORKFLOW.md needs exactly one '{key}' marker")
+    return found.group(1)
 
 
 def main():
@@ -328,7 +407,6 @@ def main():
     if args.apply:
         if policy["mode"] == "manual":
             return 0
-        prompt = Path("WORKFLOW.md").read_text().splitlines()
         if (
             policy["mode"] != "review-gated"
             or set(policy) != {"mode", "required_checks"}
@@ -338,12 +416,14 @@ def main():
             or any(not isinstance(c, str) or not c or c != c.strip() or c == CHECK for c in required)
             or os.environ.get("GITHUB_ACTIONS") != "true"
             or args.pr is not None
-            or any(
-                [line.strip() for line in prompt if line.strip().startswith(key)] != [key + value]
-                for key, value in (("Target branch:", " `develop`"), ("Active review provider:", " `codex`"))
-            )
         ):
-            raise ValueError("invalid policy, workflow markers or execution environment")
+            raise ValueError("invalid policy or execution environment")
+    prompt = Path("WORKFLOW.md").read_text().splitlines()
+    if args.apply and marker(prompt, "Target branch:") != "develop":
+        raise ValueError("the gate only merges into develop")
+    provider = marker(prompt, "Active review provider:")
+    if provider not in PROVIDERS:
+        raise ValueError(f"the gate cannot verify reviews from '{provider}'")
     repo = os.environ["GITHUB_REPOSITORY"]
     numbers = (
         [args.pr]
@@ -355,7 +435,7 @@ def main():
     failed = False
     for number in numbers:
         try:
-            print(number, json.dumps(reconcile(repo, number, required, args.apply)))
+            print(number, json.dumps(reconcile(repo, number, required, args.apply, provider)))
         except (subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
             print(number, "could not verify gate evidence", file=sys.stderr)
             failed = True

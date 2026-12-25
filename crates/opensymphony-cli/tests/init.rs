@@ -1039,6 +1039,42 @@ async fn init_leaves_review_workflows_alone_when_a_kept_workflow_names_another_p
 }
 
 #[tokio::test]
+async fn init_updates_an_installed_review_gate_for_the_selected_provider() {
+    let server = TemplateServer::start().await;
+    let repo = TempDir::new().expect("temp repo should exist");
+    init_git_repo(repo.path(), "https://github.com/example/demo.git");
+    fs::create_dir_all(repo.path().join(".github")).expect("github dir should exist");
+    fs::write(
+        repo.path().join(".github/opensymphony-auto-merge.json"),
+        r#"{"mode":"review-gated","required_checks":["ci"]}"#,
+    )
+    .expect("policy should write");
+
+    let mut child = spawn_init_child(
+        repo.path(),
+        server.base_url(),
+        &["--non-interactive", "--review-provider", "claude"],
+    );
+    write_stdin(&mut child, "").await;
+    let output = child
+        .wait_with_output()
+        .await
+        .expect("init command should finish");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(output.status.success(), "init failed: {stdout}");
+    assert!(
+        stdout.contains("The review gate will verify `claude` reviews"),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join(".github/scripts/review_gate.py"))
+            .expect("gate script should be installed"),
+        include_str!("../../../.github/scripts/review_gate.py")
+    );
+}
+
+#[tokio::test]
 async fn init_rejects_openhands_flags_with_codex_provider() {
     let server = TemplateServer::start().await;
     let repo = TempDir::new().expect("temp repo should exist");

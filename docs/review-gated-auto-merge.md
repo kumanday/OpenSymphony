@@ -2,13 +2,16 @@
 
 Manual approval is the default. An operator can let GitHub squash eligible
 same-repository PRs into `develop`. The workflow checks CI and the latest
-Codex review against the same commit. It leaves `main`, release promotion,
+review from the active provider against the same commit. The provider can be
+`codex` or `claude`. The workflow leaves `main`, release promotion,
 forks, drafts and changes to enforcement for maintainers.
 
 ## Install locally
 
 For a new checkout, run `opensymphony init --target-branch develop --review-provider codex`
-and complete [Codex review setup](codex-code-review-setup.md). For an existing
+and complete [Codex review setup](codex-code-review-setup.md). To use Claude,
+pass `--review-provider claude` and complete
+[Claude Code review setup](claude-code-review-setup.md). For an existing
 checkout, check the target and provider in `WORKFLOW.md`. Refresh the shared
 push and land skills with `opensymphony update` after saving local edits.
 Keep any repository-specific rules in `AGENTS.md`.
@@ -34,12 +37,37 @@ gate assets. To upgrade a customized script or workflow, preserve it separately,
 inspect the bundled version and reconcile the changes before committing.
 The installer leaves GitHub permissions, rules and variables unchanged.
 
+## Switch the review provider
+
+The gate reads the active provider from `WORKFLOW.md` on the default branch, so
+one command switches both:
+
+```bash
+opensymphony update --code-review claude
+```
+
+With a `review-gated` policy, the command also replaces gate files from an
+earlier OpenSymphony release. `init` does the same when it records a provider.
+The check name, the policy and the ruleset stay the same.
+
+- For `claude`, the command stops before changing anything if you customized the
+  gate script, the gate workflow or the parts of the Claude workflow that the
+  gate reads. Move the customized file aside and run it again.
+- `openhands` and `none` have no evidence that the gate can verify. The command
+  warns you. `code-review-clean` stops updating, and PRs that require it stay
+  blocked until you choose another provider or [roll back](#roll-back).
+
+`gh` enables and disables the review workflows at once, but the gate changes only
+when the files reach the default branch. Merge them soon after switching. That PR
+changes enforcement, so a maintainer must merge it. The old gate still judges it
+by the old provider. If that review is unavailable, use the ruleset bypass.
+
 ## Activate deliberately
 
 1. Review and land the files through the normal manual process. The trusted
    copy belongs on the repository's **default branch**, including when that
    requires a separate manual promotion from `develop`. Confirm that branch
-   selects `review-gated`, `develop` and `codex`. Protect it and every promotion
+   selects `review-gated`, `develop` and `codex` or `claude`. Protect it and every promotion
    branch independently with human approval. Allow squash merges. Leave native
    auto-merge off and cancel any existing enrollment.
 2. Create `human-review`, `do-not-merge`, `symphony` and `symphony-ready` labels.
@@ -90,8 +118,8 @@ The second command initiates a live reconciliation of **all** open
 
 ## Worked example for a project with one CI job
 
-Start in an initialized checkout. This example targets `develop`, uses the
-Codex integration and has one GitHub Actions job called `workspace`. Find
+Start in an initialized checkout. This example targets `develop`, uses
+Codex or Claude review and has one GitHub Actions job called `workspace`. Find
 the actual check names on a recent PR before choosing the flags.
 
 ```bash
@@ -167,29 +195,37 @@ The script reports a stale review for #267. Both PRs are already merged.
 
 ## How the workflow decides
 
-The workflow runs on issue-comment events, completion of the `ci` workflow,
-manual dispatch on the default branch and a 15-minute schedule. The schedule
+The workflow runs on issue-comment events, completion of the `ci` and
+`claude-code-review` workflows, manual dispatch on the default branch and a 15-minute schedule. The schedule
 also picks up label changes and projects with differently named CI workflows.
 Each run reads the trusted default branch at the event SHA and verifies it
-is still current. It uses the job token with read access to issues and PRs,
+is still current. It uses the job token with read access to Actions, issues and PRs,
 write access to [checks](https://docs.github.com/en/rest/checks/runs)
 and contents for the squash. It reads PR metadata through GitHub APIs.
 It never checks out a proposed branch or runs its code or artifacts.
 
-- `code-review-clean` requires the Codex App (1144995), bot (199175422)
+- With `codex`, `code-review-clean` requires the Codex App (1144995), bot (199175422)
   and verified editor for an edited summary. The single structured
   `codex-review-state:v1` entry must mark code review completed on the full
   head SHA with both finding flags false. Unresolved threads, requested
   changes, hidden summaries, malformed data and stale commits block success.
   A missing or running scan stays pending. Reactions, arbitrary comments
   and a successful job that skipped its review step give no clearance.
+- With `claude`, the gate reads the latest `claude-code-review` run for the full
+  head SHA and requires the run title to name this PR and target branch. The
+  `claude-review` job must succeed, including its `Post the review summary` and
+  `Confirm a clean review` steps. The second step runs only when Claude returned
+  zero findings. Comments give no clearance, because any workflow can post as
+  `github-actions[bot]`. A missing, running or newly requested scan stays
+  pending. A PR that changes `claude-code-review.yml` cannot get a clean result.
+  More than seven `review-this` requests exceed the scan limit.
 - The gate requires successful completed checks for the head, an active
   ruleset and a clean GitHub merge state. It checks both paths of renames.
   Changes under `.github/`, shared skills, workflow and agent instructions
   (including nested `AGENTS.md` files),
   project config and the gate installer stay manual. Dependabot follows the
   same rules. A human comment or nonempty review summary submitted or edited at
-  or after the Codex result pauses automation. Resume after a fresh review
+  or after the review result pauses automation. Resume after a fresh review
   of a remediated commit or hand off to a maintainer.
   Use a hold label for durable intervention. A human may merge manually
   under normal protections or use an authorized exception when a fork,

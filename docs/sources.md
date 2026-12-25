@@ -193,7 +193,10 @@ changing the pin.
 
 Before changing the pin, check that a `labeled` event with a prompt still runs,
 that `github_token` still bypasses the Claude GitHub App, and that
-`--json-schema` still sets the `structured_output` output.
+`--json-schema` still sets the `structured_output` output. When the bundled
+workflow, `review_gate.py` or `review-gated-auto-merge.yml` changes, add the
+SHA-256 of the last released version to `earlier` in
+`crates/opensymphony-cli/src/auto_merge.rs`, so installed copies can be upgraded.
 
 ### OpenHands sandboxing
 

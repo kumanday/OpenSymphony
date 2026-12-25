@@ -52,7 +52,7 @@ pub struct UpdateArgs {
         help = "Install v4 memory and handoff instructions in WORKFLOW.md only, offline")]
     memory_directives: bool,
     #[arg(long, value_enum, value_name = "MODE", conflicts_with_all = ["target_branch", "code_review"],
-        help = "Install the Codex squash gate for develop or disable it locally, offline")]
+        help = "Install the review-gated squash for develop (codex or claude reviews) or disable it locally, offline")]
     auto_merge: Option<auto_merge::Mode>,
     #[arg(
         long,
@@ -292,6 +292,12 @@ fn update_workflow_settings(
     let patched =
         patch_workflow_settings(&workflow, args.target_branch.as_ref(), args.code_review)?;
 
+    // Plan the gate first, so a conflict stops the switch before anything changes.
+    let gate = args
+        .code_review
+        .map(|provider| auto_merge::plan_switch(current_dir, provider))
+        .transpose()?;
+
     if patched == workflow {
         println!("WORKFLOW.md already matches requested settings.");
     } else {
@@ -300,10 +306,73 @@ fn update_workflow_settings(
     }
 
     if let Some(code_review) = args.code_review {
+        if let Some(gate) = gate {
+            let changed = apply_gate_switch(current_dir, gate)?;
+            for path in &changed.written {
+                println!("Updated {path} for the review gate.");
+            }
+            if let Some(note) = changed.note(code_review) {
+                println!("{note}");
+            }
+        }
         sync_review_workflows(current_dir, code_review)?;
     }
 
     Ok(())
+}
+
+pub(crate) struct GateSwitchReport {
+    pub(crate) written: Vec<&'static str>,
+    state: GateState,
+}
+
+#[derive(PartialEq)]
+enum GateState {
+    Inactive,
+    Ready,
+    Unsupported,
+}
+
+impl GateSwitchReport {
+    pub(crate) fn note(&self, provider: ReviewProviderArg) -> Option<String> {
+        let name = provider.as_str();
+        match self.state {
+            GateState::Inactive => None,
+            GateState::Ready => Some(format!(
+                "The review gate will verify `{name}` reviews once these changes reach the default branch."
+            )),
+            GateState::Unsupported => Some(format!(
+                "Warning: the installed review gate verifies only codex and claude reviews. With `{name}`, `code-review-clean` stops updating, so PRs that require it stay blocked. Choose codex or claude, or return to manual landing: https://github.com/kumanday/OpenSymphony/blob/main/docs/review-gated-auto-merge.md#roll-back"
+            )),
+        }
+    }
+}
+
+/// Let `init` move an installed review gate to the provider it just recorded.
+pub(crate) fn switch_review_gate(
+    root: &Path,
+    provider: ReviewProviderArg,
+) -> Result<GateSwitchReport, String> {
+    auto_merge::plan_switch(root, provider)
+        .and_then(|gate| apply_gate_switch(root, gate))
+        .map_err(|error| error.to_string())
+}
+
+fn apply_gate_switch(
+    root: &Path,
+    gate: auto_merge::GateSwitch,
+) -> Result<GateSwitchReport, UpdateCommandError> {
+    let (state, files) = match gate {
+        auto_merge::GateSwitch::Inactive => (GateState::Inactive, Vec::new()),
+        auto_merge::GateSwitch::Unsupported => (GateState::Unsupported, Vec::new()),
+        auto_merge::GateSwitch::Ready(files) => (GateState::Ready, files),
+    };
+    let mut written = Vec::new();
+    for (path, contents) in files {
+        write_file(&root.join(path), contents)?;
+        written.push(path);
+    }
+    Ok(GateSwitchReport { written, state })
 }
 
 fn sync_review_workflows(
@@ -396,6 +465,7 @@ fn patch_workflow_settings(
         patched = patch_review_provider_marker(patched, code_review)?.workflow;
         if code_review == ReviewProviderArg::Claude {
             patched = init_repo::ensure_claude_review_guidance(patched);
+            patched = auto_merge::provider_neutral_guidance(patched);
         }
     }
 

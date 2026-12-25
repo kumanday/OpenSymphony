@@ -338,7 +338,7 @@ the one-time `cargo +stable` recovery command is documented in
 The offline [review gate](review-gated-auto-merge.md) uses
 `.github/opensymphony-auto-merge.json`. Its default mode is `manual`.
 Use `opensymphony update --auto-merge review-gated --required-check rust --dry-run`
-to preview installation for a Codex project targeting `develop`. Repeat
+to preview installation for a Codex or Claude project targeting `develop`. Repeat
 `--required-check` for every required CI job. Activation also requires a
 protected branch and a separate Actions variable.
 
@@ -436,7 +436,9 @@ or repair that workflow when the file is missing. Switching with
 to disable an existing OpenHands or Claude review workflow. `--code-review claude`
 also adds the Claude instructions to `WORKFLOW.md`, installs
 `.github/workflows/claude-code-review.yml` when it is missing and prints the
-remaining setup steps. If `gh` is unavailable,
+remaining setup steps. If a review gate is installed, switching between Codex and
+Claude [switches the gate too](review-gated-auto-merge.md#switch-the-review-provider).
+If `gh` is unavailable,
 unauthorized, or cannot access Actions, `update` warns and leaves the workflow
 state unchanged; verify or adjust it manually.
 

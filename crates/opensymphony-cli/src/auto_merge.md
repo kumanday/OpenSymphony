@@ -4,7 +4,7 @@ Manual approval is the default. This section takes precedence over manual waitin
 instructions only when the trusted default branch enables `review-gated` in
 `.github/opensymphony-auto-merge.json`, the repository switch
 `OPENSYMPHONY_AUTO_MERGE` is true, and this ready same-repository PR targets
-`develop` with Codex review. Keep promotion and enforcement changes manual.
+`develop` with a review from the active provider. Keep promotion and enforcement changes manual.
 
 - Open managed PRs with the `symphony` label. Only add `symphony-ready` after
   validation, green required CI, a successful `code-review-clean` for this
