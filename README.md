@@ -71,7 +71,9 @@ Check the Linear project, clone URL, and hooks in `WORKFLOW.md`. Review
 in `.opensymphony/memory/memory.yaml`. If you already have `AGENTS.md`, the
 wizard saves its suggestions in `AGENTS-example.md`. If you select the
 [OpenHands PR review plugin](https://github.com/OpenHands/extensions/tree/main/plugins/pr-review),
-the wizard can also configure GitHub Actions through `gh`. Commit and push
+the wizard can also configure GitHub Actions through `gh`. To review PRs with a
+Claude subscription, select `claude` and follow the
+[Claude Code review setup](docs/claude-code-review-setup.md). Commit and push
 the reviewed files so new issue checkouts receive them.
 
 ### Common environment
@@ -277,9 +279,9 @@ To target `main` and use Codex review in an existing project, run the following.
 opensymphony update --target-branch main --code-review codex
 ```
 
-`--code-review` accepts `openhands`, `codex`, or `none`. If the OpenHands
-review workflow exists, the CLI uses `gh` to enable it for OpenHands or
-disable it for the other choices. See [configuration](docs/configuration.md)
+`--code-review` accepts `openhands`, `codex`, `claude`, or `none`. The CLI uses
+`gh` to enable the selected provider's existing review workflow and disable the
+others. For `claude`, it also installs the workflow if it is missing. See [configuration](docs/configuration.md)
 for review setup and permissions.
 
 Projects using Codex review can opt into [automatic squash merges to

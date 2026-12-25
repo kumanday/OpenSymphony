@@ -130,8 +130,9 @@ echo "Follow WORKFLOW.md for monitoring and merge reconciliation."
 ## Review Handling
 
 This repo uses an automated AI review provider configured under
-`Automated AI PR review` in `WORKFLOW.md`: either the OpenHands PR Review
-plugin (GitHub Actions) or Codex code review (Codex GitHub integration).
+`Automated AI PR review` in `WORKFLOW.md`: the OpenHands PR Review
+plugin (GitHub Actions), Codex code review (Codex GitHub integration) or Claude
+Code review (GitHub Actions).
 Reviews post as inline comments on specific lines of code.
 
 Before inspecting GitHub review comments, fetch the latest Linear issue comments
@@ -142,7 +143,7 @@ has no new GitHub comments.
 ### AI Review Comments
 
 AI reviews are posted by GitHub Actions with `openhands-review` as the job
-name (openhands provider) or by the Codex connector bot
+name (openhands provider), with `claude-review` (claude provider) or by the Codex connector bot
 (`chatgpt-codex-connector`, codex provider). They are advisory only and do not
 count as required approvals.
 
@@ -159,7 +160,7 @@ To address AI review feedback:
 6. After scan 8, use exact-commit local review for later fixes or merge-conflict
    resolution and never request a ninth automated scan.
 
-For an explicit OpenHands re-trigger, remove any existing `review-this` label
+For an explicit OpenHands or Claude re-trigger, remove any existing `review-this` label
 and add it again. For Codex, post a comment that is exactly `@codex review`.
 
 Never ask the review bot to make code changes. In particular, never mention

@@ -194,6 +194,10 @@ fails before applying the template.
 When `--ai-review-secret-env` is used, the named environment variable must be
 present and non-empty; init fails rather than setting a blank GitHub secret.
 
+To scaffold Claude Code review instead, pass `--review-provider claude`. It accepts
+`--configure-github`, `--ai-review-secret-env` and `--skip-ai-review-secret`. See
+[Claude Code review setup](claude-code-review-setup.md).
+
 For already-initialized repositories, `opensymphony update` is the fast
 maintenance path:
 
@@ -228,7 +232,9 @@ reinstall, template skill refresh, and memory bootstrap. `--code-review
 openhands` records the marker and attempts to enable an existing
 `.github/workflows/ai-pr-review.yml` through `gh workflow` but does not install
 or repair a missing workflow file; `codex` and `none` record the marker and
-attempt to disable an existing OpenHands review workflow. If `gh` is
+attempt to disable an existing OpenHands or Claude review workflow. `claude`
+installs its [review workflow](claude-code-review-setup.md) when the file is
+missing, or enables the existing one, and disables the OpenHands workflow. If `gh` is
 unavailable, unauthorized, or cannot access Actions, verify or adjust the
 workflow state manually.
 

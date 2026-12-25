@@ -7,7 +7,8 @@ workflow.
 > code review as the PR review provider — no GitHub Actions workflow, no
 > per-token API key, and a separate code-review usage pool. See
 > [codex-code-review-setup.md](codex-code-review-setup.md), including
-> instructions for switching an existing repo between providers.
+> instructions for switching an existing repo between providers. To use a Claude
+> subscription, see [claude-code-review-setup.md](claude-code-review-setup.md).
 
 `opensymphony init` now tries to configure the GitHub Actions variables and
 label automatically when `gh` is installed and can access the target repository.

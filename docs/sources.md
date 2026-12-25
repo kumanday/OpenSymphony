@@ -182,6 +182,19 @@ pin must remain compatible with the SDK's current project-skill loading API.
 Re-validate the action import path and repository skill loading behavior before
 changing the pin.
 
+### Claude Code review workflow
+
+- Bundled workflow:
+  `crates/opensymphony-cli/src/claude_code_review.yml`
+- Action repository:
+  `https://github.com/anthropics/claude-code-action`
+- Action pin (v1.0.298):
+  `bbf0250c9672175517039bce8e01e0ec1dfc7b23`
+
+Before changing the pin, check that a `labeled` event with a prompt still runs,
+that `github_token` still bypasses the Claude GitHub App, and that
+`--json-schema` still sets the `structured_output` output.
+
 ### OpenHands sandboxing
 
 - Process sandbox:

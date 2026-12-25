@@ -46,6 +46,16 @@ const LEGACY_WORKFLOW_TARGET_REMOTE_REF: &str = "origin/main";
 const CODEX_CODE_REVIEW_SETUP_GUIDE_URL: &str =
     "https://github.com/kumanday/OpenSymphony/blob/main/docs/codex-code-review-setup.md";
 const CODEX_CODE_REVIEW_DOCS_URL: &str = "https://developers.openai.com/codex/integrations/github";
+const CLAUDE_CODE_REVIEW_SETUP_GUIDE_URL: &str =
+    "https://github.com/kumanday/OpenSymphony/blob/main/docs/claude-code-review-setup.md";
+const CLAUDE_CODE_ACTION_DOCS_URL: &str = "https://code.claude.com/docs/en/github-actions";
+const CLAUDE_REVIEW_SECRET_NAME: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+pub(crate) const CLAUDE_REVIEW_WORKFLOW_PATH: &str = ".github/workflows/claude-code-review.yml";
+pub(crate) const OPENHANDS_REVIEW_WORKFLOW_PATH: &str = ".github/workflows/ai-pr-review.yml";
+/// Bundled with the CLI so `init` and `update --code-review claude` install the same file.
+pub(crate) const CLAUDE_REVIEW_WORKFLOW: &str = include_str!("claude_code_review.yml");
+const CLAUDE_REVIEW_GUIDANCE: &str = include_str!("claude_review.md");
+const CLAUDE_REVIEW_GUIDANCE_HEADING: &str = "### Claude Code review";
 
 #[derive(Debug, Args, Clone, Default)]
 pub struct InitArgs {
@@ -58,7 +68,7 @@ pub struct InitArgs {
         long,
         value_enum,
         value_name = "PROVIDER",
-        help = "Automated PR review provider: openhands (GitHub Actions plugin, pay-per-token), codex (Codex code review via ChatGPT subscription), or none"
+        help = "Automated PR review provider: openhands (GitHub Actions plugin, pay-per-token), codex (Codex code review via ChatGPT subscription), claude (Claude Code review via GitHub Actions with a Claude subscription), or none"
     )]
     review_provider: Option<ReviewProviderArg>,
     #[arg(
@@ -180,6 +190,7 @@ impl AiReviewProviderKindArg {
 pub(crate) enum ReviewProviderArg {
     Openhands,
     Codex,
+    Claude,
     None,
 }
 
@@ -188,6 +199,7 @@ impl ReviewProviderArg {
         match self {
             Self::Openhands => "openhands",
             Self::Codex => "codex",
+            Self::Claude => "claude",
             Self::None => "none",
         }
     }
@@ -282,6 +294,16 @@ impl InitArgs {
         {
             return Err(InitCommandError::InvalidArgument(
                 "OpenHands review flags (--ai-pr-review, --configure-github, --ai-review-*) can only be used with --review-provider openhands"
+                    .to_string(),
+            ));
+        }
+        if self.review_provider == Some(ReviewProviderArg::Claude)
+            && (self.ai_pr_review
+                || self.ai_review_config_plan_from_flags().requested_by_flags
+                || self.reuse_llm_api_key_for_ai_review_secret)
+        {
+            return Err(InitCommandError::InvalidArgument(
+                "--review-provider claude accepts only --configure-github, --ai-review-secret-env, and --skip-ai-review-secret; the other AI review flags need --review-provider openhands"
                     .to_string(),
             ));
         }
@@ -749,6 +771,13 @@ where
     if review_provider != ReviewProviderArg::None {
         fetched_assets.extend(generated_ai_review_assets());
     }
+    if review_provider == ReviewProviderArg::Claude {
+        fetched_assets.push(FetchedAsset {
+            path: CLAUDE_REVIEW_WORKFLOW_PATH.to_string(),
+            kind: AssetKind::Standard,
+            contents: CLAUDE_REVIEW_WORKFLOW.to_string(),
+        });
+    }
     let mut planned_assets = plan_assets(&target_repo, fetched_assets)?;
     resolve_conflicts(&mut planned_assets, ui, &args)?;
 
@@ -766,6 +795,12 @@ where
     } else {
         TargetBranch::default()
     };
+
+    let selected_workflow_existed = review_workflow_path(review_provider).is_some_and(|path| {
+        planned_assets
+            .iter()
+            .any(|planned| planned.asset.path == path && planned.existing.is_some())
+    });
 
     let git_remote = detect_git_remote_url(&target_repo);
     match &git_remote {
@@ -890,6 +925,30 @@ where
     }
     if review_provider == ReviewProviderArg::Codex {
         handle_codex_review_setup(ui, &git_remote)?;
+    }
+    if review_provider == ReviewProviderArg::Claude {
+        handle_claude_review_setup(ui, env_lookup, &target_repo, &git_remote, &args)?;
+    }
+    let kept_workflow = skipped.iter().any(|path| path == "WORKFLOW.md");
+    if review_provider != ReviewProviderArg::None
+        && kept_workflow
+        && !workflow_records_review_provider(&target_repo, review_provider)?
+    {
+        // Agents follow WORKFLOW.md, so its provider and the enabled workflow must change together.
+        let provider = review_provider.as_str();
+        ui.blank_line()?;
+        ui.line(format!(
+            "You kept `WORKFLOW.md`, which does not name `{provider}` as the active review provider, so `init` left the review workflows on GitHub as they were. To switch both, run:\nopensymphony update --code-review {provider}"
+        ))?;
+    } else {
+        sync_review_workflows(
+            ui,
+            &target_repo,
+            &git_remote,
+            review_provider,
+            selected_workflow_existed,
+            &args,
+        )?;
     }
 
     prompt_for_missing_llm_env(env_lookup, ui, &args)?;
@@ -1640,16 +1699,21 @@ where
     ui.line(
         "  openhands - OpenHands PR Review plugin via GitHub Actions. Pay-per-token with your own LLM API key.",
     )?;
+    ui.line(
+        "  claude    - Claude Code review via GitHub Actions. Uses your Claude subscription's normal usage plus GitHub Actions minutes.",
+    )?;
     ui.line("  none      - skip automated PR review for now.")?;
     loop {
-        let response = ui.prompt("Review provider [codex/openhands/none] (default none): ")?;
+        let response =
+            ui.prompt("Review provider [codex/openhands/claude/none] (default none): ")?;
         match response.trim().to_ascii_lowercase().as_str() {
             "" | "none" | "skip" | "n" | "no" => return Ok(ReviewProviderArg::None),
             "codex" => return Ok(ReviewProviderArg::Codex),
+            "claude" | "claude-code" => return Ok(ReviewProviderArg::Claude),
             // `y`/`yes` preserved from the previous yes/no OpenHands prompt.
             "openhands" | "y" | "yes" => return Ok(ReviewProviderArg::Openhands),
             _ => {
-                ui.line("Please answer with `codex`, `openhands`, or `none`.")?;
+                ui.line("Please answer with `codex`, `openhands`, `claude`, or `none`.")?;
             }
         }
     }
@@ -1834,6 +1898,9 @@ fn customize_workflow(
     );
     customized = customized.replace(WORKFLOW_TARGET_BRANCH_PLACEHOLDER, target_branch.local());
     customized = ensure_target_branch_marker(customized, target_branch);
+    if review_provider == ReviewProviderArg::Claude {
+        customized = ensure_claude_review_guidance(customized);
+    }
     replace_legacy_target_remote_refs(customized, target_branch)
 }
 
@@ -1876,6 +1943,31 @@ fn ensure_target_branch_marker(mut workflow: String, target_branch: &TargetBranc
     workflow
 }
 
+/// Add the Claude re-review instructions to the managed review section once.
+/// Expects LF line endings.
+pub(crate) fn ensure_claude_review_guidance(mut workflow: String) -> String {
+    if workflow
+        .lines()
+        .any(|line| line.trim() == CLAUDE_REVIEW_GUIDANCE_HEADING)
+    {
+        return workflow;
+    }
+
+    let Some(section) = workflow.find(WORKFLOW_AUTOMATED_REVIEW_HEADING) else {
+        return format!("{}\n\n{CLAUDE_REVIEW_GUIDANCE}", workflow.trim_end());
+    };
+    let body = section + WORKFLOW_AUTOMATED_REVIEW_HEADING.len();
+    if let Some(next_heading) = workflow[body..].find("\n## ") {
+        workflow.insert_str(
+            body + next_heading + 1,
+            &format!("{CLAUDE_REVIEW_GUIDANCE}\n"),
+        );
+        workflow
+    } else {
+        format!("{}\n\n{CLAUDE_REVIEW_GUIDANCE}", workflow.trim_end())
+    }
+}
+
 fn comparable_text(value: &str) -> String {
     value.replace("\r\n", "\n").trim_end().to_owned()
 }
@@ -1900,7 +1992,7 @@ triggers:
 
 # Custom Code Review Guide
 
-Automated PR review reads this guidance: the OpenHands PR Review plugin loads it via the `/codereview` trigger, and Codex code review reaches it through the `## Review guidelines` section in `AGENTS.md`. Keep the `triggers` frontmatter: it scopes this content to review conversations so implementation agents do not carry it in context. Replace this starter content with repository-specific expectations.
+Automated PR review reads this guidance: the OpenHands PR Review plugin loads it via the `/codereview` trigger, Codex code review reaches it through the `## Review guidelines` section in `AGENTS.md`, and the Claude Code review workflow reads it from the PR base commit. Keep the `triggers` frontmatter: it scopes this content to review conversations so implementation agents do not carry it in context. Replace this starter content with repository-specific expectations.
 
 **This is a durable, shared document.** Never add PR-specific or ticket-specific content here — no "already resolved, do not re-flag" lists, no per-PR evidence dumps. Respond to review feedback in the PR's review threads instead. Only add guidance that applies to all future reviews.
 
@@ -2079,6 +2171,254 @@ where
     ui.line(format!("Setup guide: {CODEX_CODE_REVIEW_SETUP_GUIDE_URL}"))?;
     ui.line(format!("Codex docs: {CODEX_CODE_REVIEW_DOCS_URL}"))?;
     Ok(())
+}
+
+fn handle_claude_review_setup<R, W, E>(
+    ui: &mut PromptUi<R, W>,
+    env_lookup: &E,
+    target_repo: &Path,
+    git_remote: &GitRemoteDetection,
+    args: &InitArgs,
+) -> Result<(), InitCommandError>
+where
+    R: BufRead,
+    W: Write,
+    E: EnvLookup,
+{
+    ui.blank_line()?;
+    ui.line(format!(
+        "Claude Code review selected. `{CLAUDE_REVIEW_WORKFLOW_PATH}` runs on GitHub Actions and draws from your Claude subscription's normal usage, shared with your other Claude Code sessions."
+    ))?;
+
+    let repo_slug = git_remote_url(git_remote).and_then(github_repo_slug_from_remote);
+    let status = repo_slug
+        .as_deref()
+        .map(|slug| check_gh_repo_automation(target_repo, slug));
+    let mut label_ready = false;
+    let mut secret_ready = false;
+    match (repo_slug.as_deref(), status) {
+        (Some(slug), Some(GhRepoAutomationStatus::Ready)) => {
+            let configure_github = args.configure_github
+                || (!args.non_interactive
+                    && prompt_yes_no(
+                        ui,
+                        &format!(
+                            "Create the `{AI_REVIEW_LABEL_NAME}` label and optionally set the `{CLAUDE_REVIEW_SECRET_NAME}` secret for `{slug}` now with `gh`? [Y/n]: "
+                        ),
+                        true,
+                    )?);
+            if configure_github {
+                let token = resolve_claude_review_token(ui, env_lookup, args)?;
+                match ensure_review_label(target_repo, slug) {
+                    Ok(()) => label_ready = true,
+                    Err(error) => ui.line(format!("Could not create the label: {error}"))?,
+                }
+                if let Some(token) = token {
+                    match run_gh_secret_set(
+                        target_repo,
+                        slug,
+                        CLAUDE_REVIEW_SECRET_NAME,
+                        token.trim(),
+                    ) {
+                        Ok(()) => secret_ready = true,
+                        Err(error) => ui.line(format!("Could not set the secret: {error}"))?,
+                    }
+                }
+                if label_ready {
+                    ui.line(format!("- label: `{AI_REVIEW_LABEL_NAME}` ensured"))?;
+                }
+                if secret_ready {
+                    ui.line(format!("- secret: `{CLAUDE_REVIEW_SECRET_NAME}` updated"))?;
+                }
+            } else {
+                ui.line("Skipped GitHub automation for now.")?;
+            }
+        }
+        (_, Some(GhRepoAutomationStatus::MissingCli)) => {
+            ui.line("GitHub automation was skipped because `gh` is not available on `PATH`.")?;
+        }
+        (_, Some(GhRepoAutomationStatus::RepoAccessUnavailable { details })) => {
+            ui.line(format!(
+                "GitHub automation was skipped because `gh` could not access the repository. {details}"
+            ))?;
+        }
+        _ => {
+            ui.line(
+                "GitHub automation was skipped because the detected git remote is missing or is not a GitHub repository URL.",
+            )?;
+        }
+    }
+
+    for line in claude_review_setup_steps(repo_slug.as_deref(), label_ready, secret_ready) {
+        ui.line(line)?;
+    }
+    Ok(())
+}
+
+fn review_workflow_path(provider: ReviewProviderArg) -> Option<&'static str> {
+    match provider {
+        ReviewProviderArg::Openhands => Some(OPENHANDS_REVIEW_WORKFLOW_PATH),
+        ReviewProviderArg::Claude => Some(CLAUDE_REVIEW_WORKFLOW_PATH),
+        ReviewProviderArg::Codex | ReviewProviderArg::None => None,
+    }
+}
+
+fn workflow_records_review_provider(
+    target_repo: &Path,
+    provider: ReviewProviderArg,
+) -> Result<bool, InitCommandError> {
+    let path = target_repo.join("WORKFLOW.md");
+    let workflow =
+        fs::read_to_string(&path).map_err(|source| InitCommandError::ReadFile { path, source })?;
+    let marker = format!("Active review provider: `{}`", provider.as_str());
+    Ok(workflow.lines().any(|line| line.trim() == marker))
+}
+
+/// Both review workflows react to new PRs and to the `review-this` label, so only the
+/// selected provider's workflow may stay enabled. An earlier switch may have disabled
+/// the selected one, so enable it again if it was already in the repository.
+fn sync_review_workflows<R, W>(
+    ui: &mut PromptUi<R, W>,
+    target_repo: &Path,
+    git_remote: &GitRemoteDetection,
+    review_provider: ReviewProviderArg,
+    selected_workflow_existed: bool,
+    args: &InitArgs,
+) -> Result<(), InitCommandError>
+where
+    R: BufRead,
+    W: Write,
+{
+    if review_provider == ReviewProviderArg::None {
+        return Ok(());
+    }
+    let repo_slug = git_remote_url(git_remote).and_then(github_repo_slug_from_remote);
+    for provider in [ReviewProviderArg::Openhands, ReviewProviderArg::Claude] {
+        let Some(path) = review_workflow_path(provider) else {
+            continue;
+        };
+        let name = provider.as_str();
+        let (action, label, reason) = if provider == review_provider {
+            if !selected_workflow_existed {
+                continue;
+            }
+            (
+                "enable",
+                "Enable",
+                format!(
+                    "`{path}` was already in this repository. If it is disabled on GitHub, `{name}` reviews do not run."
+                ),
+            )
+        } else {
+            if !target_repo.join(path).is_file() {
+                continue;
+            }
+            (
+                "disable",
+                "Disable",
+                format!(
+                    "`{path}` from the `{name}` review provider is still in this repository. While it is enabled on GitHub, PRs also get its reviews."
+                ),
+            )
+        };
+        let file = path.rsplit('/').next().unwrap_or(path);
+        ui.blank_line()?;
+        ui.line(reason)?;
+        if let Some(slug) = repo_slug.as_deref()
+            && matches!(
+                check_gh_repo_automation(target_repo, slug),
+                GhRepoAutomationStatus::Ready
+            )
+            && (args.configure_github
+                || (!args.non_interactive
+                    && prompt_yes_no(
+                        ui,
+                        &format!("{label} `{file}` for `{slug}` now with `gh`? [Y/n]: "),
+                        true,
+                    )?))
+        {
+            match run_gh_command_checked(target_repo, &["workflow", action, file, "-R", slug]) {
+                Ok(()) => {
+                    ui.line(format!("- workflow: `{file}` {action}d"))?;
+                    continue;
+                }
+                Err(error) => ui.line(format!("Could not {action} the workflow: {error}"))?,
+            }
+        }
+        let repo_flag = repo_slug
+            .as_deref()
+            .map(|slug| format!(" -R {slug}"))
+            .unwrap_or_default();
+        ui.line(format!(
+            "{label} it with:\ngh workflow {action} {file}{repo_flag}"
+        ))?;
+    }
+    Ok(())
+}
+
+fn resolve_claude_review_token<R, W, E>(
+    ui: &mut PromptUi<R, W>,
+    env_lookup: &E,
+    args: &InitArgs,
+) -> Result<Option<String>, InitCommandError>
+where
+    R: BufRead,
+    W: Write,
+    E: EnvLookup,
+{
+    if let Some(name) = trimmed_non_empty(args.ai_review_secret_env.as_deref()) {
+        return require_non_empty_env(env_lookup, &name, "--ai-review-secret-env").map(Some);
+    }
+    if args.skip_ai_review_secret || args.non_interactive {
+        return Ok(None);
+    }
+    let Some(token) = env_lookup
+        .get(CLAUDE_REVIEW_SECRET_NAME)
+        .filter(|token| !token.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let reuse = prompt_yes_no(
+        ui,
+        &format!(
+            "Save the current `{CLAUDE_REVIEW_SECRET_NAME}` value as a GitHub Actions secret? [Y/n]: "
+        ),
+        true,
+    )?;
+    Ok(reuse.then_some(token))
+}
+
+/// Remaining manual steps, shared by `init` and `update --code-review claude`.
+pub(crate) fn claude_review_setup_steps(
+    repo_slug: Option<&str>,
+    label_ready: bool,
+    secret_ready: bool,
+) -> Vec<String> {
+    let repo_flag = repo_slug
+        .map(|slug| format!(" -R {slug}"))
+        .unwrap_or_default();
+    let mut lines = vec!["Finish the Claude Code review setup:".to_string()];
+    if !secret_ready {
+        lines.push(
+            "- Run `claude setup-token` with the Claude subscription that should fund reviews, then save the token:"
+                .to_string(),
+        );
+        lines.push(format!(
+            "gh secret set {CLAUDE_REVIEW_SECRET_NAME}{repo_flag}"
+        ));
+    }
+    if !label_ready {
+        lines.push(format!(
+            "- Create the re-review label:\ngh label create {AI_REVIEW_LABEL_NAME}{repo_flag} --description {} --color d73a4a --force",
+            shell_single_quote(AI_REVIEW_LABEL_DESCRIPTION)
+        ));
+    }
+    lines.push(format!(
+        "- Commit and merge `{CLAUDE_REVIEW_WORKFLOW_PATH}` before opening story PRs."
+    ));
+    lines.push(format!("Setup guide: {CLAUDE_CODE_REVIEW_SETUP_GUIDE_URL}"));
+    lines.push(format!("Claude docs: {CLAUDE_CODE_ACTION_DOCS_URL}"));
+    lines
 }
 
 fn resolve_ai_review_secret<R, W, E>(
@@ -2300,21 +2640,7 @@ fn configure_ai_review_with_gh(
             config.require_evidence_value(),
         ],
     )?;
-    run_gh_command_checked(
-        target_repo,
-        &[
-            "label",
-            "create",
-            AI_REVIEW_LABEL_NAME,
-            "-R",
-            repo_slug,
-            "--description",
-            AI_REVIEW_LABEL_DESCRIPTION,
-            "--color",
-            "d73a4a",
-            "--force",
-        ],
-    )?;
+    ensure_review_label(target_repo, repo_slug)?;
 
     let secret_updated = if let Some(secret_value) = secret_value {
         run_gh_secret_set(
@@ -2329,6 +2655,24 @@ fn configure_ai_review_with_gh(
     };
 
     Ok(AiReviewGhAutomationResult { secret_updated })
+}
+
+fn ensure_review_label(target_repo: &Path, repo_slug: &str) -> Result<(), String> {
+    run_gh_command_checked(
+        target_repo,
+        &[
+            "label",
+            "create",
+            AI_REVIEW_LABEL_NAME,
+            "-R",
+            repo_slug,
+            "--description",
+            AI_REVIEW_LABEL_DESCRIPTION,
+            "--color",
+            "d73a4a",
+            "--force",
+        ],
+    )
 }
 
 fn print_ai_review_cli_fallback<R, W>(
@@ -2523,9 +2867,9 @@ mod tests {
         AiReviewConfig, AiReviewProviderKindArg, DEFAULT_AI_REVIEW_MODEL_ID, DEFAULT_LLM_BASE_URL,
         DEFAULT_LLM_MODEL, DEFAULT_TEMPLATE_FETCH_TIMEOUT_MS, GitRemoteDetection, InitArgs,
         InitCommandError, PromptUi, ReviewProviderArg, TargetBranch, comparable_text,
-        custom_codereview_guide_contents, customize_workflow, git_remote_url,
-        github_repo_slug_from_remote, normalize_github_repo_slug, prompt_ai_review_config,
-        prompt_for_missing_llm_env, prompt_review_provider, prompt_yes_no,
+        custom_codereview_guide_contents, customize_workflow, ensure_claude_review_guidance,
+        git_remote_url, github_repo_slug_from_remote, normalize_github_repo_slug,
+        prompt_ai_review_config, prompt_for_missing_llm_env, prompt_review_provider, prompt_yes_no,
         resolve_ai_review_secret, select_remote_name, shell_single_quote,
         template_fetch_timeout_from_env,
     };
@@ -3086,6 +3430,7 @@ Pull skill: merged origin/main clean, HEAD now <short-sha>.
         for (input, expected) in [
             (&b"codex\n"[..], ReviewProviderArg::Codex),
             (&b"openhands\n"[..], ReviewProviderArg::Openhands),
+            (&b"claude\n"[..], ReviewProviderArg::Claude),
             (&b"none\n"[..], ReviewProviderArg::None),
             (&b"\n"[..], ReviewProviderArg::None),
             // Legacy answers from the previous yes/no OpenHands prompt.
@@ -3108,7 +3453,7 @@ Pull skill: merged origin/main clean, HEAD now <short-sha>.
 
         assert_eq!(provider, ReviewProviderArg::Codex);
         let rendered = String::from_utf8(output).expect("prompt output should be utf-8");
-        assert!(rendered.contains("Please answer with `codex`, `openhands`, or `none`."));
+        assert!(rendered.contains("Please answer with `codex`, `openhands`, `claude`, or `none`."));
     }
 
     #[test]
@@ -3126,6 +3471,56 @@ Pull skill: merged origin/main clean, HEAD now <short-sha>.
             InitCommandError::InvalidArgument(message)
                 if message.contains("--review-provider openhands")
         ));
+    }
+
+    #[test]
+    fn init_args_limit_claude_provider_to_shared_github_flags() {
+        let shared = InitArgs {
+            review_provider: Some(ReviewProviderArg::Claude),
+            configure_github: true,
+            ai_review_secret_env: Some("CLAUDE_CODE_OAUTH_TOKEN".to_string()),
+            ..InitArgs::default()
+        };
+        shared.validate().expect("shared flags should be accepted");
+
+        for args in [
+            InitArgs {
+                ai_pr_review: true,
+                ..shared.clone()
+            },
+            InitArgs {
+                ai_review_model_id: Some("model".to_string()),
+                ..shared.clone()
+            },
+            InitArgs {
+                ai_review_secret_env: None,
+                reuse_llm_api_key_for_ai_review_secret: true,
+                ..shared.clone()
+            },
+        ] {
+            assert!(matches!(
+                args.validate(),
+                Err(InitCommandError::InvalidArgument(message))
+                    if message.contains("--review-provider claude accepts only")
+            ));
+        }
+    }
+
+    #[test]
+    fn claude_review_guidance_stays_in_the_review_section_and_is_idempotent() {
+        let workflow =
+            "## Automated AI PR review\n\nActive review provider: `claude`\n\n## Next\n\nBody\n";
+        let updated = ensure_claude_review_guidance(workflow.to_string());
+
+        let guidance = updated
+            .find("### Claude Code review")
+            .expect("guidance should be inserted");
+        assert!(updated[..guidance].contains("Active review provider: `claude`"));
+        assert!(updated[guidance..].ends_with("\n\n## Next\n\nBody\n"));
+        assert_eq!(ensure_claude_review_guidance(updated.clone()), updated);
+
+        let bare = ensure_claude_review_guidance("# Workflow".to_string());
+        assert!(bare.starts_with("# Workflow\n\n### Claude Code review\n"));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 # Codex Code Review - Setup and Switching Guide
 
-OpenSymphony supports two automated PR review providers:
+OpenSymphony also supports
+[Claude Code review](claude-code-review-setup.md) with a Claude subscription.
+This guide compares the OpenHands and Codex providers:
 
 | | OpenHands PR Review plugin | Codex code review |
 |---|---|---|
@@ -13,7 +15,7 @@ OpenSymphony supports two automated PR review providers:
 
 The active provider is recorded in the target repo's `WORKFLOW.md` under
 `## Automated AI PR review` (`Active review provider:`), set by
-`opensymphony init --review-provider <openhands|codex|none>` or the matching
+`opensymphony init --review-provider <openhands|codex|claude|none>` or the matching
 interactive prompt.
 
 With either provider the review loop is intentionally iterative: the initial

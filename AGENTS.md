@@ -373,8 +373,8 @@ When changing the pinned OpenHands assumptions, update `docs/sources.md`.
 
 This repository uses an automated AI PR review system. The active provider is
 recorded under `Automated AI PR review` in `WORKFLOW.md`: the OpenHands PR
-Review plugin or Codex code review (see
-`docs/codex-code-review-setup.md`).
+Review plugin, Codex code review (see `docs/codex-code-review-setup.md`) or
+Claude Code review (see `docs/claude-code-review-setup.md`).
 
 ### How it works
 
@@ -384,6 +384,10 @@ Review plugin or Codex code review (see
 - Codex provider: the Codex GitHub integration reviews PRs on open and on an
   exact `@codex review` comment, applying the `## Review guidelines` guidance
   in the closest `AGENTS.md`
+- Claude provider: `.github/workflows/claude-code-review.yml`, installed in
+  target repositories by `init` or `update --code-review claude`, reviews PRs
+  on open and on the `review-this` label with a Claude subscription token. Its
+  source is `crates/opensymphony-cli/src/claude_code_review.yml`
 - Every PR receives one clean full-PR scan for the current head and at most eight
   scans total when automated review is active. Stop on a clean no-issues or 👍
   result for that head. A new head after CI or review remediation needs
@@ -419,7 +423,7 @@ Substantive PRs should include an `Evidence` section showing:
 
 ### Triggering review
 
-With the OpenHands provider, the AI review runs automatically on:
+With the OpenHands or Claude provider, the AI review runs automatically on:
 - PR opened (non-draft, same-repo)
 - PR marked ready for review
 - `review-this` label added

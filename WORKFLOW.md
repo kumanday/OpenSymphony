@@ -264,20 +264,25 @@ Target branch: `develop`
 
 Active review provider: `codex`
 
-<!-- Set by `opensymphony init`; valid values: `openhands`, `codex`, `none`.
+<!-- Set by `opensymphony init`; valid values: `openhands`, `codex`, `claude`,
+     `none`.
      openhands = OpenHands PR Review plugin via GitHub Actions (pay-per-token,
                  uses the AI_REVIEW_API_KEY repository secret).
      codex     = Codex code review via the Codex GitHub integration (included
                  with a ChatGPT subscription; GitHub-triggered reviews draw
                  from a separate code-review usage pool, so they never compete
                  with implementation runs for quota).
+     claude    = Claude Code review via GitHub Actions (uses a Claude
+                 subscription's normal usage and the CLAUDE_CODE_OAUTH_TOKEN
+                 repository secret). Setup:
+                 https://github.com/kumanday/OpenSymphony/blob/main/docs/claude-code-review-setup.md
      To switch providers later, edit the value above and follow
      https://github.com/kumanday/OpenSymphony/blob/main/docs/codex-code-review-setup.md -->
 
-Both providers post standard GitHub reviews with inline comments. Every PR gets
+Every provider posts inline comments on the PR. Every PR gets
 at least one and at most eight completed full-PR scans when a provider is active:
 the automatic scan at PR creation, then only the re-triggers needed after the
-head changes after review, CI remediation or conflict resolution. Treat findings from either
+head changes after review, CI remediation or conflict resolution. Treat findings from every
 provider identically under the PR feedback sweep protocol below.
 
 Track completed scans in the single workpad with scan number, reviewed head SHA,
@@ -301,11 +306,12 @@ matches the active provider:
 - `codex`: post a top-level PR comment whose entire body is exactly
   `@codex review` (`gh pr comment <pr> --body '@codex review'`). Codex reacts
   with 👀 and posts a fresh review.
+- `claude`: use the same `review-this` label steps as `openhands`.
 - `none`: skip re-trigger steps; only human and CI feedback apply.
 
-Never re-trigger at PR creation time for either provider: the initial review
+Never re-trigger at PR creation time for any provider: the initial review
 runs automatically when the PR is opened (`pull_request.opened` for
-`openhands`, automatic reviews for `codex`).
+`openhands` and `claude`, automatic reviews for `codex`).
 
 Codex guardrails (mandatory whenever the active provider is `codex`):
 
@@ -318,8 +324,30 @@ Codex guardrails (mandatory whenever the active provider is `codex`):
   review bot only reviews.
 
 AI review comments are posted by `github-actions[bot]` (openhands, job name
-`openhands-review`) or by the Codex connector bot (`chatgpt-codex-connector`).
-Treat both as actionable AI feedback in the sweep protocol.
+`openhands-review`, or claude, job name `claude-review`) or by the Codex
+connector bot (`chatgpt-codex-connector`).
+Treat all of them as actionable AI feedback in the sweep protocol.
+
+### Claude Code review
+
+Apply this section when the active review provider is `claude`. The
+`.github/workflows/claude-code-review.yml` workflow reviews each PR with a
+Claude subscription. The review ledger and the eight-scan limit also apply.
+
+- The first scan starts when a ready PR opens. Do not trigger it yourself.
+- To re-trigger AI review, remove any existing `review-this` label and add it
+  again (`gh pr edit <pr> --remove-label review-this`, then
+  `gh pr edit <pr> --add-label review-this`). Ignore a missing-label error on
+  removal.
+- `github-actions[bot]` posts inline findings and a `## Claude Code review`
+  summary comment that names the reviewed commit. A summary for the current
+  head with `Result: no issues found` is a clean scan. Treat every other
+  finding as actionable feedback in the PR sweep.
+- If the `claude-review` job fails, or succeeds without a summary for the
+  current head, the scan is incomplete. Read the job log. Report a missing
+  token or an exhausted subscription limit as a blocker.
+- Never ask Claude to change code through GitHub. Implement fixes in this
+  workspace.
 
 ## Review-gated auto-merge
 
@@ -587,7 +615,7 @@ For major rework:
 - Never mention `@codex` in any comment except the exact re-trigger phrase `@codex review`, and only when the active review provider is `codex`.
 - Never exceed eight completed automated full-PR scans for one PR. After scan 8,
   review later remediation or merge-conflict commits locally by exact commit.
-- Never ask a review bot (Codex or OpenHands) to implement, fix, or push changes; implement all fixes in this workspace through the normal flow.
+- Never ask a review bot (Codex, OpenHands or Claude) to implement, fix, or push changes; implement all fixes in this workspace through the normal flow.
 - Do not move to `Human Review` unless the `Completion bar before Human Review` is satisfied.
 - **Never merge or allow merge of a PR with outstanding critical feedback or failing checks.** This includes not moving to `Merging` if feedback sweep shows unresolved comments.
 - In `Human Review`, do not make changes; wait and poll.

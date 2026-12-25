@@ -84,6 +84,7 @@ fn init_help_explains_non_interactive_automation_flags() {
         "--linear-project-slug",
         "--conflict-policy",
         "--review-provider",
+        "claude (Claude Code review via GitHub Actions",
         "--ai-pr-review",
         "--configure-github",
         "--commit-and-push",
@@ -185,6 +186,7 @@ fn update_help_explains_self_update_and_skill_refresh() {
         "Usage: opensymphony update",
         "--target-branch <BRANCH>",
         "--code-review <PROVIDER>",
+        "claude (installs its workflow when missing)",
         "--auto-merge <MODE>",
         "--required-check <NAME>",
     ] {

@@ -10,8 +10,9 @@ triggers:
 # Custom Code Review Guide
 
 Automated PR review reads this guidance: the OpenHands PR Review plugin loads
-it via the `/codereview` trigger, and Codex code review reaches it through the
-`## Review guidelines` section in `AGENTS.md`.
+it via the `/codereview` trigger, Codex code review reaches it through the
+`## Review guidelines` section in `AGENTS.md`, and the Claude Code review
+workflow reads it from the PR base commit.
 
 **This is a durable, shared document.** Never add PR-specific or
 ticket-specific content here — no "already resolved, do not re-flag" lists, no
