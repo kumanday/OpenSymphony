@@ -49,8 +49,13 @@ need to install the Claude GitHub App.
    `## Claude Code review` comment that names the reviewed commit.
 
 If the repository has a review workflow from another provider, `init` offers to
-disable it through `gh` or prints the command. With `--configure-github` it
-disables the workflow without asking.
+disable it through `gh` or prints the command. If the Claude workflow was already
+in the repository, `init` offers to enable it the same way. With
+`--configure-github` it makes both changes without asking.
+
+If you keep a `WORKFLOW.md` that names another provider, `init` leaves both
+workflows unchanged on GitHub. Run `opensymphony update --code-review claude` to
+switch `WORKFLOW.md` and the workflows together.
 
 `init` can do steps 3 and 4 when `gh` has access to the repository. It offers to
 save the token when `CLAUDE_CODE_OAUTH_TOKEN` is set in your shell. For scripts,

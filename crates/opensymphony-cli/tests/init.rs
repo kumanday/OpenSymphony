@@ -927,6 +927,118 @@ async fn init_prints_disable_command_for_a_replaced_review_workflow() {
 }
 
 #[tokio::test]
+async fn init_enables_the_selected_review_workflow_when_switching_back() {
+    let server = TemplateServer::start().await;
+    for (provider, selected, replaced) in [
+        ("openhands", "ai-pr-review.yml", "claude-code-review.yml"),
+        ("claude", "claude-code-review.yml", "ai-pr-review.yml"),
+    ] {
+        let repo = TempDir::new().expect("temp repo should exist");
+        let gh_log = repo.path().join("gh.log");
+        init_git_repo(repo.path(), "https://github.com/example/demo.git");
+        let workflows = repo.path().join(".github/workflows");
+        fs::create_dir_all(&workflows).expect("workflow dir should exist");
+        for file in [selected, replaced] {
+            fs::write(workflows.join(file), "name: existing\n").expect("workflow should write");
+        }
+
+        let mut child = spawn_init_child_with_env(
+            repo.path(),
+            server.base_url(),
+            &[
+                "--non-interactive",
+                "--review-provider",
+                provider,
+                "--configure-github",
+                "--skip-ai-review-secret",
+                "--conflict-policy",
+                "skip",
+            ],
+            &[
+                ("OPENSYMPHONY_TEST_GH_MODE", "success"),
+                (
+                    "OPENSYMPHONY_TEST_GH_LOG",
+                    gh_log.to_str().expect("gh log path should be valid"),
+                ),
+            ],
+        );
+        write_stdin(&mut child, "").await;
+        let output = child
+            .wait_with_output()
+            .await
+            .expect("init command should finish");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let gh_log = fs::read_to_string(&gh_log).expect("gh log should exist");
+
+        assert!(output.status.success(), "{provider} init failed: {stdout}");
+        assert!(gh_log.contains(&format!("gh workflow enable {selected} -R example/demo")));
+        assert!(gh_log.contains(&format!("gh workflow disable {replaced} -R example/demo")));
+        assert_eq!(gh_log.matches("gh workflow").count(), 2, "{gh_log}");
+    }
+}
+
+#[tokio::test]
+async fn init_leaves_review_workflows_alone_when_a_kept_workflow_names_another_provider() {
+    let server = TemplateServer::start().await;
+    for (recorded, switches) in [("openhands", false), ("claude", true)] {
+        let repo = TempDir::new().expect("temp repo should exist");
+        let gh_log = repo.path().join("gh.log");
+        init_git_repo(repo.path(), "https://github.com/example/demo.git");
+        let workflows = repo.path().join(".github/workflows");
+        fs::create_dir_all(&workflows).expect("workflow dir should exist");
+        fs::write(workflows.join("ai-pr-review.yml"), "name: openhands\n")
+            .expect("workflow should write");
+        let kept = format!(
+            "# Custom\n\n## Automated AI PR review\n\nActive review provider: `{recorded}`\n"
+        );
+        fs::write(repo.path().join("WORKFLOW.md"), &kept).expect("WORKFLOW.md should write");
+
+        let mut child = spawn_init_child_with_env(
+            repo.path(),
+            server.base_url(),
+            &[
+                "--non-interactive",
+                "--review-provider",
+                "claude",
+                "--configure-github",
+                "--skip-ai-review-secret",
+                "--conflict-policy",
+                "skip",
+            ],
+            &[
+                ("OPENSYMPHONY_TEST_GH_MODE", "success"),
+                (
+                    "OPENSYMPHONY_TEST_GH_LOG",
+                    gh_log.to_str().expect("gh log path should be valid"),
+                ),
+            ],
+        );
+        write_stdin(&mut child, "").await;
+        let output = child
+            .wait_with_output()
+            .await
+            .expect("init command should finish");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let gh_log = fs::read_to_string(&gh_log).expect("gh log should exist");
+
+        assert!(output.status.success(), "init failed: {stdout}");
+        assert_eq!(
+            fs::read_to_string(repo.path().join("WORKFLOW.md")).expect("WORKFLOW.md should read"),
+            kept
+        );
+        assert_eq!(
+            gh_log.contains("gh workflow disable ai-pr-review.yml"),
+            switches
+        );
+        assert_eq!(
+            stdout.contains("opensymphony update --code-review claude"),
+            !switches,
+            "{stdout}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn init_rejects_openhands_flags_with_codex_provider() {
     let server = TemplateServer::start().await;
     let repo = TempDir::new().expect("temp repo should exist");

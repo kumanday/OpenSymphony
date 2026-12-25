@@ -796,6 +796,12 @@ where
         TargetBranch::default()
     };
 
+    let selected_workflow_existed = review_workflow_path(review_provider).is_some_and(|path| {
+        planned_assets
+            .iter()
+            .any(|planned| planned.asset.path == path && planned.existing.is_some())
+    });
+
     let git_remote = detect_git_remote_url(&target_repo);
     match &git_remote {
         GitRemoteDetection::Selected { remote_name, url } => {
@@ -923,7 +929,27 @@ where
     if review_provider == ReviewProviderArg::Claude {
         handle_claude_review_setup(ui, env_lookup, &target_repo, &git_remote, &args)?;
     }
-    disable_replaced_review_workflow(ui, &target_repo, &git_remote, review_provider, &args)?;
+    let kept_workflow = skipped.iter().any(|path| path == "WORKFLOW.md");
+    if review_provider != ReviewProviderArg::None
+        && kept_workflow
+        && !workflow_records_review_provider(&target_repo, review_provider)?
+    {
+        // Agents follow WORKFLOW.md, so its provider and the enabled workflow must change together.
+        let provider = review_provider.as_str();
+        ui.blank_line()?;
+        ui.line(format!(
+            "You kept `WORKFLOW.md`, which does not name `{provider}` as the active review provider, so `init` left the review workflows on GitHub as they were. To switch both, run:\nopensymphony update --code-review {provider}"
+        ))?;
+    } else {
+        sync_review_workflows(
+            ui,
+            &target_repo,
+            &git_remote,
+            review_provider,
+            selected_workflow_existed,
+            &args,
+        )?;
+    }
 
     prompt_for_missing_llm_env(env_lookup, ui, &args)?;
 
@@ -2229,13 +2255,34 @@ where
     Ok(())
 }
 
+fn review_workflow_path(provider: ReviewProviderArg) -> Option<&'static str> {
+    match provider {
+        ReviewProviderArg::Openhands => Some(OPENHANDS_REVIEW_WORKFLOW_PATH),
+        ReviewProviderArg::Claude => Some(CLAUDE_REVIEW_WORKFLOW_PATH),
+        ReviewProviderArg::Codex | ReviewProviderArg::None => None,
+    }
+}
+
+fn workflow_records_review_provider(
+    target_repo: &Path,
+    provider: ReviewProviderArg,
+) -> Result<bool, InitCommandError> {
+    let path = target_repo.join("WORKFLOW.md");
+    let workflow =
+        fs::read_to_string(&path).map_err(|source| InitCommandError::ReadFile { path, source })?;
+    let marker = format!("Active review provider: `{}`", provider.as_str());
+    Ok(workflow.lines().any(|line| line.trim() == marker))
+}
+
 /// Both review workflows react to new PRs and to the `review-this` label, so only the
-/// selected provider's workflow may stay enabled.
-fn disable_replaced_review_workflow<R, W>(
+/// selected provider's workflow may stay enabled. An earlier switch may have disabled
+/// the selected one, so enable it again if it was already in the repository.
+fn sync_review_workflows<R, W>(
     ui: &mut PromptUi<R, W>,
     target_repo: &Path,
     git_remote: &GitRemoteDetection,
     review_provider: ReviewProviderArg,
+    selected_workflow_existed: bool,
     args: &InitArgs,
 ) -> Result<(), InitCommandError>
 where
@@ -2246,19 +2293,37 @@ where
         return Ok(());
     }
     let repo_slug = git_remote_url(git_remote).and_then(github_repo_slug_from_remote);
-    for (provider, path) in [
-        (ReviewProviderArg::Openhands, OPENHANDS_REVIEW_WORKFLOW_PATH),
-        (ReviewProviderArg::Claude, CLAUDE_REVIEW_WORKFLOW_PATH),
-    ] {
-        if provider == review_provider || !target_repo.join(path).is_file() {
+    for provider in [ReviewProviderArg::Openhands, ReviewProviderArg::Claude] {
+        let Some(path) = review_workflow_path(provider) else {
             continue;
-        }
+        };
+        let name = provider.as_str();
+        let (action, label, reason) = if provider == review_provider {
+            if !selected_workflow_existed {
+                continue;
+            }
+            (
+                "enable",
+                "Enable",
+                format!(
+                    "`{path}` was already in this repository. If it is disabled on GitHub, `{name}` reviews do not run."
+                ),
+            )
+        } else {
+            if !target_repo.join(path).is_file() {
+                continue;
+            }
+            (
+                "disable",
+                "Disable",
+                format!(
+                    "`{path}` from the `{name}` review provider is still in this repository. While it is enabled on GitHub, PRs also get its reviews."
+                ),
+            )
+        };
         let file = path.rsplit('/').next().unwrap_or(path);
         ui.blank_line()?;
-        ui.line(format!(
-            "`{path}` from the `{}` review provider is still in this repository. While it is enabled on GitHub, PRs also get its reviews.",
-            provider.as_str()
-        ))?;
+        ui.line(reason)?;
         if let Some(slug) = repo_slug.as_deref()
             && matches!(
                 check_gh_repo_automation(target_repo, slug),
@@ -2268,16 +2333,16 @@ where
                 || (!args.non_interactive
                     && prompt_yes_no(
                         ui,
-                        &format!("Disable `{file}` for `{slug}` now with `gh`? [Y/n]: "),
+                        &format!("{label} `{file}` for `{slug}` now with `gh`? [Y/n]: "),
                         true,
                     )?))
         {
-            match run_gh_command_checked(target_repo, &["workflow", "disable", file, "-R", slug]) {
+            match run_gh_command_checked(target_repo, &["workflow", action, file, "-R", slug]) {
                 Ok(()) => {
-                    ui.line(format!("- workflow: `{file}` disabled"))?;
+                    ui.line(format!("- workflow: `{file}` {action}d"))?;
                     continue;
                 }
-                Err(error) => ui.line(format!("Could not disable the workflow: {error}"))?,
+                Err(error) => ui.line(format!("Could not {action} the workflow: {error}"))?,
             }
         }
         let repo_flag = repo_slug
@@ -2285,7 +2350,7 @@ where
             .map(|slug| format!(" -R {slug}"))
             .unwrap_or_default();
         ui.line(format!(
-            "Disable it with:\ngh workflow disable {file}{repo_flag}"
+            "{label} it with:\ngh workflow {action} {file}{repo_flag}"
         ))?;
     }
     Ok(())
