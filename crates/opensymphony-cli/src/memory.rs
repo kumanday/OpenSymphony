@@ -1136,7 +1136,8 @@ fn apply_terminal_capture_bindings(
 pub(crate) async fn auto_capture_terminal(
     repo_root: &Path,
     workflow_path: &Path,
-    resolved_workflow: Option<&ResolvedWorkflow>,
+    resolved_workflow: &ResolvedWorkflow,
+    client: &LinearClient,
     identifiers: &[String],
     capture_bindings: Option<&BTreeMap<String, TerminalCaptureBinding>>,
     conversation_store: Option<&OpenHandsConversationStorePaths>,
@@ -1158,11 +1159,7 @@ pub(crate) async fn auto_capture_terminal(
         .cloned()
         .map(Ok)
         .unwrap_or_else(|| load_memory_config(repo_root, None))?;
-    let client = match resolved_workflow {
-        Some(workflow) => linear_client_from_resolved_workflow(workflow)?,
-        None => linear_client_from_workflow(repo_root, Some(workflow_path))?,
-    };
-    let mut source = load_linear_source_from_client(&client, &identifiers).await?;
+    let mut source = load_linear_source_from_client(client, &identifiers).await?;
     if let Some(bindings) = capture_bindings {
         apply_terminal_capture_bindings(&mut source, bindings);
     }
@@ -1180,6 +1177,7 @@ pub(crate) async fn auto_capture_terminal(
                 repo_root,
                 workflow_path,
                 resolved_workflow,
+                client,
                 &group,
                 capture_bindings,
                 conversation_store,
@@ -1303,7 +1301,7 @@ pub(crate) async fn auto_capture_terminal(
         match plan_archive(&evolved_config, &issue_keys, false, None, true, false) {
             Ok(archive_plan) => {
                 warnings.extend(archive_plan.warnings.clone());
-                match archive_in_linear_with_client(&client, &archive_plan).await {
+                match archive_in_linear_with_client(client, &archive_plan).await {
                     Ok(archive_report) => {
                         archive_completed =
                             archive_plan.warnings.is_empty() && archive_report.failures.is_empty();
@@ -1321,7 +1319,7 @@ pub(crate) async fn auto_capture_terminal(
                                 Some(workflow_path),
                                 conversation_store,
                                 &archive_report.archived,
-                                resolved_workflow,
+                                Some(resolved_workflow),
                             )
                             .await
                             {
@@ -1361,7 +1359,7 @@ pub(crate) async fn auto_capture_terminal(
         ));
     }
     if !warnings.is_empty()
-        && let Err(error) = update_linear_memory_status(&client, &issue_keys, &warnings).await
+        && let Err(error) = update_linear_memory_status(client, &issue_keys, &warnings).await
     {
         warnings.push(format!("failed to update Linear memory status: {error}"));
         if let Err(error) = record_auto_memory_status(&evolved_config, &issue_keys, &warnings) {
@@ -9274,13 +9272,6 @@ async fn archive_in_linear_with_client(
         }
     }
     Ok(report)
-}
-
-fn linear_client_from_workflow(
-    repo_root: &Path,
-    workflow_path: Option<&Path>,
-) -> Result<LinearClient, MemoryError> {
-    linear_client_from_workflow_with_config(repo_root, workflow_path, None)
 }
 
 fn linear_client_from_workflow_with_config(

@@ -1124,6 +1124,7 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
         runtime.repository_routing.clone(),
         oauth.clone(),
     )?;
+    let capture_client = tracker.capture_client();
     if runtime.repository_checkouts.is_none() && runtime.repository_routing.is_none() {
         tracker.discover_legacy_watch(&runtime.target_repo).await;
     }
@@ -1605,7 +1606,8 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
                                     super::memory::auto_capture_terminal(
                                         &runtime.target_repo,
                                         &runtime.workflow_path,
-                                        Some(&runtime.workflow),
+                                        &runtime.workflow,
+                                        &capture_client,
                                         &auto_capture_candidates,
                                         Some(&capture_bindings),
                                         runtime.openhands_conversation_store.as_ref(),

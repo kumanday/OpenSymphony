@@ -26,6 +26,13 @@ struct TokenResponse {
 }
 
 impl LinearOAuth {
+    #[cfg(test)]
+    pub(crate) async fn test_session(endpoint: String) -> Self {
+        Self::connect("id".into(), "secret".into(), endpoint)
+            .await
+            .expect("test session")
+    }
+
     pub(crate) async fn new(client_id: String, secret: String) -> Result<Self, String> {
         Self::connect(client_id, secret, TOKEN_ENDPOINT.to_owned()).await
     }

@@ -2,64 +2,27 @@ fn discover_github_prs(
     repo_root: &Path,
     issue_key: &str,
 ) -> Result<(Vec<PullRequestEvidence>, Vec<String>), String> {
-    let output = Command::new("gh")
-        .args([
-            "pr",
-            "list",
-            "--state",
-            "all",
-            "--search",
-            issue_key,
-            "--json",
-            "number,title,url,headRefName,mergedAt,body,mergeCommit",
-        ])
-        .current_dir(repo_root)
-        .output()
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                "GitHub PR discovery failed: gh CLI was not found in PATH; install GitHub CLI or rerun with --no-github".to_string()
-            } else {
-                format!("GitHub PR discovery failed: failed to run gh: {error}")
-            }
-        })?;
-    if !output.status.success() {
-        return Err(format!(
-            "GitHub PR discovery failed: gh exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+    // GitHub text search omits branch-only references. Bound the extra
+    // request and inspect only branch names when text search has no match.
+    let mut values = list_prs(repo_root, &["--search", issue_key])?;
+    values.retain(|value| {
+        ["title", "body"].iter().any(|field| {
+            value
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|text| contains_issue_key(text, issue_key))
+        }) || branch_matches(value, issue_key)
+    });
+    if values.is_empty() {
+        values = list_prs(repo_root, &["--limit", "100"])?;
+        values.retain(|value| branch_matches(value, issue_key));
     }
-    let values =
-        serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout).map_err(|error| {
-            format!("GitHub PR discovery failed: failed to parse gh JSON: {error}")
-        })?;
     let mut prs = Vec::new();
     let mut warnings = Vec::new();
     for value in values {
         let Some(number) = value.get("number").and_then(serde_json::Value::as_u64) else {
             continue;
         };
-        if !contains_issue_key(
-            value
-                .get("title")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default(),
-            issue_key,
-        ) && !contains_issue_key(
-            value
-                .get("body")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default(),
-            issue_key,
-        ) && !contains_issue_key(
-            value
-                .get("headRefName")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default(),
-            issue_key,
-        ) {
-            continue;
-        }
         let merge_sha = value
             .get("mergeCommit")
             .and_then(|commit| commit.get("oid"))
@@ -246,4 +209,54 @@ fn github_array<'a>(
                 "GitHub PR enrichment for PR #{pr_number} returned unexpected JSON: `{field}` was missing or not an array"
             )
         })
+}
+
+fn branch_matches(value: &serde_json::Value, key: &str) -> bool {
+    value
+        .get("headRefName")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|branch| {
+            branch
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .any(|part| {
+                    part.as_bytes()
+                        .get(..key.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(key.as_bytes()))
+                        && matches!(part.as_bytes().get(key.len()), None | Some(b'-'))
+                })
+        })
+}
+
+fn list_prs(repo_root: &Path, filter: &[&str]) -> Result<Vec<serde_json::Value>, String> {
+    let output = Command::new("gh")
+        .args([
+            "pr",
+            "list",
+            "--state",
+            "all",
+        ])
+        .args(filter)
+        .args([
+            "--json",
+            "number,title,url,headRefName,mergedAt,body,mergeCommit",
+        ])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                "GitHub PR discovery failed: gh CLI was not found in PATH; install GitHub CLI or rerun with --no-github".to_string()
+            } else {
+                format!("GitHub PR discovery failed: failed to run gh: {error}")
+            }
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "GitHub PR discovery failed: gh exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let values = serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout)
+        .map_err(|error| format!("GitHub PR discovery failed: failed to parse gh JSON: {error}"))?;
+    Ok(values)
 }

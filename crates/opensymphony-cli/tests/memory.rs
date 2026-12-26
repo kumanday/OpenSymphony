@@ -1411,6 +1411,43 @@ fn memory_capture_can_skip_github_discovery() {
 }
 
 #[test]
+fn memory_capture_finds_branch_only_pr_after_empty_search() {
+    let repo = TempDir::new().expect("temp repo should exist");
+    write_memory_config(repo.path());
+    let server = TinyGraphqlServer::start([
+        linear_issue_response("COE-123", "WebSocket reconnect recovery"),
+        linear_empty_comments("issue-COE-123"),
+    ]);
+    write_workflow(repo.path(), &server.base_url);
+
+    let bin_dir = repo.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("bin dir should write");
+    write_executable(
+        bin_dir.join("gh"),
+        r#"#!/bin/sh
+case "$*" in
+  "pr list --state all --search COE-123 "*) echo '[]' ;;
+  "pr list --state all --limit 100 "*) echo '[{"number":456,"headRefName":"feat/coe-123-recovery"},{"number":457,"headRefName":"feat/coe-1234-other"},{"number":458,"headRefName":"feat/xcoe-123"}]' ;;
+  "pr view 456 "*) echo '{"files":[],"commits":[],"reviews":[],"statusCheckRollup":[]}' ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let output = run_with_path(
+        repo.path(),
+        ["memory", "capture", "COE-123", "--dry-run"],
+        bin_dir.to_str().expect("bin path"),
+    );
+    assert_success(&output, "branch discovery");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.lines().any(|line| line.trim() == "GitHub PRs: #456"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Warnings:"), "{stdout}");
+}
+
+#[test]
 fn memory_capture_discovers_matching_github_prs_by_default() {
     let repo = TempDir::new().expect("temp repo should exist");
     write_memory_config(repo.path());

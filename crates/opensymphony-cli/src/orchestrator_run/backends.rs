@@ -1755,6 +1755,11 @@ impl TrackerBackend for RuntimeTrackerBackend {
 }
 
 impl RuntimeTrackerBackend {
+    pub(super) fn capture_client(&self) -> LinearClient {
+        // Clones share the renewable OAuth session, including future refreshes.
+        self.client.clone()
+    }
+
     fn repository_for_repair(
         &self,
         repair: &crate::opensymphony_orchestrator::ParentRepairAttempt,
@@ -18930,6 +18935,64 @@ Run the scheduler.
             github_remote_authority("ssh://git@ghe.example:2222/owner/repo.git"),
             Some("ghe.example:2222".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn automatic_capture_renews_rejected_token_for_tracker() {
+        use axum::{Json, Router, http::HeaderMap, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let app = Router::new()
+            .route("/token", post(move || {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                async move { Json(serde_json::json!({"access_token": format!("token-{n}")})) }
+            }))
+            .route("/graphql", post(|headers: HeaderMap| async move {
+                if headers["authorization"] == "Bearer token-1" {
+                    // End the test at the authenticated lookup, before any writes.
+                    Json(serde_json::json!({"data":{"issue":null}}))
+                } else {
+                    Json(serde_json::json!({"errors":[{"message":"Authentication required","extensions":{"code":"AUTHENTICATION_ERROR"}}]}))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let session = Arc::new(LinearOAuth::test_session(format!("{url}/token")).await);
+        let repo = tempfile::tempdir().expect("temporary repository");
+        let mut workflow = sample_workflow(repo.path(), &repo.path().join("workspaces"));
+        workflow.config.tracker.endpoint = format!("{url}/graphql");
+        workflow.config.tracker.api_key = session.authorization();
+        let tracker =
+            build_tracker_backend(&workflow, BTreeMap::new(), None, Some(session.clone()))
+                .expect("tracker");
+        let config = crate::opensymphony_memory::MemoryConfig::load(repo.path(), None)
+            .expect("memory config");
+        let result = crate::opensymphony_cli::memory::auto_capture_terminal(
+            repo.path(),
+            &repo.path().join("WORKFLOW.md"),
+            &workflow,
+            &tracker.capture_client(),
+            &["COE-123".into()],
+            None,
+            None,
+            false,
+            Some(&config),
+            None,
+        )
+        .await;
+        let error = result.expect_err("missing issue").to_string();
+        assert!(error.contains("COE-123"), "{error}");
+        assert_eq!(session.authorization(), "Bearer token-1");
+        assert!(matches!(
+            tracker.client.issues_by_identifiers(&["COE-123"]).await,
+            Err(LinearError::MissingIssueIds { .. })
+        ));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        server.abort();
     }
 
     fn sample_workflow(base_dir: &Path, workspace_root: &Path) -> ResolvedWorkflow {
