@@ -448,6 +448,14 @@ Operational implications:
   supply a personal `LINEAR_API_KEY`. The OAuth pair takes precedence.
   Worker shells must preserve the injected `LINEAR_API_KEY`. See
   [Linear authentication](linear-and-tools.md) for workspace verification.
+- Keep the shared OAuth app's scopes at `read,write` during diagnostics.
+  If authentication errors persist after automatic renewal, check the app
+  credentials and workspace before restarting the scheduler. A healthy
+  gateway alone does not confirm that tracker polls succeed.
+- For [parked reviews](waiting-and-service-tiers.md), verify the linked PR
+  in Linear and the repository selected by the workflow. In a hook-based
+  project, run `git config --local --get-all remote.origin.url` in the
+  target repository. Use a GitHub.com HTTPS or Git SSH origin.
 - `opensymphony run` keeps its local worker/snapshot tick every 5s, while
   Linear reads use cheaper internal cadences: running state every 30s,
   dispatch discovery every 60s, terminal cleanup every 5 minutes, and full

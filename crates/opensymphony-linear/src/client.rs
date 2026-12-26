@@ -108,6 +108,7 @@ impl LinearConfig {
 pub struct LinearClient {
     http: Client,
     config: LinearConfig,
+    oauth: Option<Arc<super::LinearOAuth>>,
     project_slug_cache: Arc<OnceCell<String>>,
     project_slugs_cache: Arc<OnceCell<Vec<String>>>,
 }
@@ -334,9 +335,15 @@ impl LinearClient {
         Ok(Self {
             http,
             config,
+            oauth: None,
             project_slug_cache: Arc::new(OnceCell::new()),
             project_slugs_cache: Arc::new(OnceCell::new()),
         })
+    }
+
+    pub(crate) fn with_oauth(mut self, oauth: Option<Arc<super::LinearOAuth>>) -> Self {
+        self.oauth = oauth;
+        self
     }
 
     pub async fn candidate_issues(&self) -> Result<Vec<TrackerIssue>, LinearError> {
@@ -1467,11 +1474,13 @@ impl LinearClient {
             "query": query,
             "variables": variables,
         });
-        let authorization = self.config.api_key.as_str();
+        let mut renewed = false;
         let operation = graphql_operation_name(query);
         let mut attempt = 1;
 
         loop {
+            let bearer = self.oauth.as_ref().map(|oauth| oauth.authorization());
+            let authorization = bearer.as_deref().unwrap_or(&self.config.api_key);
             let response = self
                 .http
                 .post(&self.config.base_url)
@@ -1520,7 +1529,22 @@ impl LinearClient {
                         return Err(error);
                     }
 
-                    if let Some(error) = decode_graphql_error_response(&payload, retry_after) {
+                    let graphql_error = decode_graphql_error_response(&payload, retry_after);
+                    let rejected = status == StatusCode::UNAUTHORIZED
+                        || matches!(&graphql_error, Some(LinearError::Graphql { errors, .. })
+                            if errors.iter().any(|e| e.code.as_deref() == Some("AUTHENTICATION_ERROR")));
+                    // Never replay mutations. Retry a rejected read once with the
+                    // same shared credential used by the scheduler and gateway.
+                    if rejected
+                        && !renewed
+                        && query.trim_start().starts_with("query ")
+                        && let Some(oauth) = &self.oauth
+                        && oauth.renew_rejected(authorization).await
+                    {
+                        renewed = true;
+                        continue;
+                    }
+                    if let Some(error) = graphql_error {
                         if self.should_retry(&error, attempt) {
                             self.sleep_before_retry(&error, attempt).await;
                             attempt += 1;

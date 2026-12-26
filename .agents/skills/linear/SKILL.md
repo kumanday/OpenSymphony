@@ -13,6 +13,10 @@ OpenSymphony-managed repository.
 ## Required auth
 
 - `LINEAR_API_KEY` must be present in the environment.
+- Reuse the worker's injected bearer token for reads and writes. Keep the
+  shared OAuth app's client-credentials scopes at `read,write`, including
+  during diagnostics. Requesting a different scope set revokes the running
+  scheduler's token. Use GraphQL queries for read-only checks.
 - If it is missing, treat Linear access as a real blocker.
 - `tracker.project_slug` stores Linear `Project.slugId`, not a display name.
 

@@ -81,11 +81,14 @@ begin again after a restart.
 ### Waits OpenSymphony cannot watch
 
 A wait for checks or a review needs an open GitHub pull request that
-OpenSymphony can read. It cannot watch one when:
+OpenSymphony can read. For a local project using a clone hook without a
+repository inventory, OpenSymphony reads the target repository's Git
+`origin` at startup. It watches only Linear links matching that GitHub.com
+owner and repository. It cannot watch a pull request when:
 
 - the issue is a parent issue
-- the configuration has no checkout settings for the repository, as in legacy
-  configurations
+- the configured checkout is missing, or a hook-based project lacks a
+  single supported GitHub.com origin
 - the repository is not on GitHub
 - no open pull request of the repository is linked in Linear
 - the token may not read the checks or reviews

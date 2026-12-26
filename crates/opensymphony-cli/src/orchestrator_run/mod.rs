@@ -31,7 +31,7 @@ use crate::opensymphony_control::{RecentEvent, RecentEventKind, SnapshotStore};
 use crate::opensymphony_domain::{InMemoryEventJournal, StreamBroker, TimestampMs};
 use crate::opensymphony_gateway::{GatewayServer, LinearTaskGraphClient};
 use crate::opensymphony_gateway_schema::event_journal::{EventActor, EventKind, EventRecord};
-use crate::opensymphony_linear::LinearError;
+use crate::opensymphony_linear::{LinearError, LinearOAuth};
 use crate::opensymphony_memory::MemoryVisibility;
 use crate::opensymphony_openhands::OpenHandsError;
 use crate::opensymphony_orchestrator::{
@@ -1066,7 +1066,22 @@ pub async fn run_command(args: RunArgs) -> ExitCode {
 
 async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
     let strict_run_marker = preclaim_strict_run_marker(&args).await?;
-    let linear_worker_env = linear_oauth_worker_env().await?;
+    let oauth = if let Some((id, secret)) = linear_oauth_credentials_from_env() {
+        Some(Arc::new(
+            LinearOAuth::new(id, secret)
+                .await
+                .map_err(RunCommandError::LinearOAuthToken)?,
+        ))
+    } else {
+        None
+    };
+    let linear_worker_env = oauth
+        .as_ref()
+        .map(|session| {
+            info!("using Linear OAuth client-credentials token for orchestrator and workers");
+            BTreeMap::from([("LINEAR_API_KEY".to_owned(), session.authorization())])
+        })
+        .unwrap_or_default();
     let runtime = resolve_runtime_config(
         &args,
         linear_worker_env.get("LINEAR_API_KEY").map(String::as_str),
@@ -1107,7 +1122,11 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
         &runtime.workflow,
         runtime.repository_checkouts.clone().unwrap_or_default(),
         runtime.repository_routing.clone(),
+        oauth.clone(),
     )?;
+    if runtime.repository_checkouts.is_none() && runtime.repository_routing.is_none() {
+        tracker.discover_legacy_watch(&runtime.target_repo).await;
+    }
     let legacy_repository = runtime.repository_routing.as_ref().and_then(|routing| {
         routing
             .legacy_repository
@@ -1264,6 +1283,7 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
         workspace_manager,
         memory_env.clone(),
         linear_worker_env,
+        oauth.clone(),
     )
     .with_openhands_conversation_store(runtime.openhands_conversation_store.clone())
     .with_acp_host(acp_host)
@@ -1344,7 +1364,7 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
     let server =
         GatewayServer::with_journal(store.clone(), gateway_journal.clone(), gateway_broker)
             .with_operator_commands(operator_commands_tx)
-            .with_linear_task_graph(build_optional_task_graph_client(&runtime.workflow))
+            .with_linear_task_graph(build_optional_task_graph_client(&runtime.workflow, oauth))
             .with_memory_config(server_memory_config)
             .with_harness_profiles(acp_profiles)
             .with_active_states(
@@ -1880,52 +1900,6 @@ fn gateway_replan_outcome_event(
         .build()
 }
 
-#[derive(Debug, Deserialize)]
-struct LinearOAuthTokenResponse {
-    access_token: String,
-}
-
-async fn linear_oauth_worker_env() -> Result<BTreeMap<String, String>, RunCommandError> {
-    let Some((client_id, client_secret)) = linear_oauth_credentials_from_env() else {
-        return Ok(BTreeMap::new());
-    };
-
-    let response = reqwest::Client::new()
-        .post("https://api.linear.app/oauth/token")
-        .basic_auth(client_id, Some(client_secret))
-        .form(&[
-            ("grant_type", "client_credentials"),
-            ("scope", "read,write"),
-        ])
-        .send()
-        .await
-        .map_err(|error| RunCommandError::LinearOAuthToken(error.to_string()))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| RunCommandError::LinearOAuthToken(error.to_string()))?;
-    if !status.is_success() {
-        return Err(RunCommandError::LinearOAuthToken(format!(
-            "Linear token endpoint returned HTTP {status}"
-        )));
-    }
-    let token: LinearOAuthTokenResponse = serde_json::from_str(&body)
-        .map_err(|error| RunCommandError::LinearOAuthToken(error.to_string()))?;
-    let authorization = format!("Bearer {}", token.access_token.trim());
-    if token.access_token.trim().is_empty() {
-        return Err(RunCommandError::LinearOAuthToken(
-            "empty access token".to_owned(),
-        ));
-    }
-
-    info!("using Linear OAuth client-credentials token for orchestrator and workers");
-    Ok(BTreeMap::from([(
-        "LINEAR_API_KEY".to_string(),
-        authorization,
-    )]))
-}
-
 fn linear_oauth_credentials_from_env() -> Option<(String, String)> {
     let client_id = std::env::var("LINEAR_CLIENT_ID").ok()?.trim().to_string();
     let client_secret = std::env::var("LINEAR_CLIENT_SECRET")
@@ -2279,8 +2253,9 @@ fn record_auto_capture_recent_event(
 
 fn build_optional_task_graph_client(
     workflow: &crate::opensymphony_workflow::ResolvedWorkflow,
+    oauth: Option<Arc<LinearOAuth>>,
 ) -> Option<Arc<dyn LinearTaskGraphClient>> {
-    optional_task_graph_client(build_linear_client(workflow))
+    optional_task_graph_client(build_linear_client(workflow, oauth))
 }
 
 fn optional_task_graph_client(

@@ -34,7 +34,7 @@ use crate::opensymphony_domain::{
     WorkerDisposition, WorkerOutcomeKind, WorkerOutcomeRecord, WorkspaceKey,
 };
 use crate::opensymphony_linear::{
-    IssueActivity, LinearClient, LinearConfig, LinearError, WorkpadComment,
+    IssueActivity, LinearClient, LinearConfig, LinearError, LinearOAuth, WorkpadComment,
 };
 use crate::opensymphony_openhands::{
     Conversation, ConversationMoveOutcome, ConversationStoreKind, IssueConversationManifest,
@@ -444,6 +444,8 @@ pub(super) struct RuntimeTrackerBackend {
     client: LinearClient,
     github_http: reqwest::Client,
     github_token: Option<String>,
+    // Observation only. Never participates in checkout, routing, or merge evidence.
+    legacy_watch: Option<CheckoutRepository>,
     repository_checkouts: BTreeMap<String, CheckoutRepository>,
     repository_routing: Option<RepositoryRouting>,
     active_states: HashSet<String>,
@@ -529,6 +531,7 @@ pub(super) struct RuntimeWorkerBackend {
     memory_env: Option<RuntimeMemoryEnv>,
     workpad_comment_source: Option<Arc<dyn WorkpadCommentSource>>,
     worker_env: BTreeMap<String, String>,
+    oauth: Option<Arc<LinearOAuth>>,
     checkout_credential_envs: BTreeSet<String>,
     integration_instructions: Option<ResolvedIntegrationInstructions>,
     codex_bin: String,
@@ -674,6 +677,7 @@ impl IssueSessionObserver for SchedulerObserver {
 
 pub(super) fn build_linear_client(
     workflow: &ResolvedWorkflow,
+    oauth: Option<Arc<LinearOAuth>>,
 ) -> Result<LinearClient, LinearError> {
     let tracker = &workflow.config.tracker;
     let mut config = LinearConfig::new(tracker.api_key.clone(), tracker.project_slug.clone());
@@ -684,7 +688,7 @@ pub(super) fn build_linear_client(
     config.project_id = tracker.project_id.clone();
     config.active_states = tracker.active_states.clone();
     config.terminal_states = tracker.terminal_states.clone();
-    LinearClient::new(config)
+    LinearClient::new(config).map(|client| client.with_oauth(oauth))
 }
 
 fn workpad_comment_from_linear(comment: WorkpadComment) -> SessionWorkpadComment {
@@ -699,14 +703,16 @@ pub(super) fn build_tracker_backend(
     workflow: &ResolvedWorkflow,
     repository_checkouts: BTreeMap<String, CheckoutRepository>,
     repository_routing: Option<RepositoryRouting>,
+    oauth: Option<Arc<LinearOAuth>>,
 ) -> Result<RuntimeTrackerBackend, LinearError> {
     let github_http = reqwest::Client::builder()
         .timeout(GITHUB_ELIGIBILITY_TIMEOUT)
         .build()
         .map_err(|error| LinearError::InvalidConfiguration(format!("GitHub client: {error}")))?;
     Ok(RuntimeTrackerBackend {
-        client: build_linear_client(workflow)?,
+        client: build_linear_client(workflow, oauth)?,
         github_http,
+        legacy_watch: None,
         github_token: env::var("GITHUB_TOKEN")
             .ok()
             .filter(|token| !token.trim().is_empty()),
@@ -2055,6 +2061,42 @@ impl RuntimeTrackerBackend {
         )
     }
 
+    /// Hook-based projects have no checkout inventory. Read only the operator's
+    /// target repository, never a worker-controlled workspace or a tracker URL.
+    pub(super) async fn discover_legacy_watch(&mut self, target: &Path) {
+        if self.repository_routing.is_some()
+            || !self.repository_checkouts.is_empty()
+            || !target.join(".git").exists()
+        {
+            return;
+        }
+        let Ok(Ok(output)) = timeout(
+            Duration::from_secs(3),
+            Command::new("git")
+                .current_dir(target)
+                .args([
+                    "config",
+                    "--local",
+                    "--no-includes",
+                    "--get-all",
+                    "remote.origin.url",
+                ])
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        else {
+            return;
+        };
+        if output.status.success() {
+            self.legacy_watch = std::str::from_utf8(&output.stdout)
+                .ok()
+                .and_then(legacy_github_watch);
+        }
+    }
+
     /// The pull requests that report on an issue, or why there are none.
     fn observable_pull_requests(
         &self,
@@ -2071,6 +2113,7 @@ impl RuntimeTrackerBackend {
                 issue.project_slug.as_deref(),
                 false,
             )
+            .or(self.legacy_watch.as_ref())
             .ok_or("no repository checkout is configured for this issue")?;
         if !repository.provider.eq_ignore_ascii_case("github") {
             return Err("the repository is not on GitHub");
@@ -3279,6 +3322,50 @@ fn github_url_authority(url: &Url) -> Option<String> {
         .port()
         .map_or(host.clone(), |port| format!("{host}:{port}"));
     Some(normalize_github_authority(&authority))
+}
+
+fn legacy_github_watch(origin: &str) -> Option<CheckoutRepository> {
+    // Only canonical github.com transports. In particular, do not infer an
+    // enterprise API host to which the process credential could be sent.
+    let origin = origin.trim();
+    let path = [
+        "git@github.com:",
+        "https://github.com/",
+        "ssh://git@github.com/",
+    ]
+    .iter()
+    .find_map(|prefix| origin.strip_prefix(prefix))?;
+    let path = path.trim_end_matches('/');
+    let slug = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, name) = slug.split_once('/')?;
+    for part in [owner, name] {
+        if matches!(part, "" | "." | "..")
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return None;
+        }
+    }
+    Some(CheckoutRepository {
+        provider: "github".into(),
+        remote_locator: format!("https://github.com/{slug}"),
+        remote: "origin".into(),
+        provider_id: None,
+        credential_kind: "none".into(),
+        credential_reference: None,
+        credential_env: None,
+        review_credential_env: None,
+        instructions_path: PathBuf::new(),
+        target_branch: String::new(),
+        policy_generation: String::new(),
+        review_profile: String::new(),
+        review_provider: String::new(),
+        review_policy_generation: String::new(),
+        required_checks: false,
+        required_review: false,
+        merge_method: None,
+    })
 }
 
 fn github_remote_authority(locator: &str) -> Option<String> {
@@ -6451,6 +6538,7 @@ impl RuntimeWorkerBackend {
             workspace_manager,
             memory_env,
             worker_env,
+            None,
         )
     }
 
@@ -6460,9 +6548,10 @@ impl RuntimeWorkerBackend {
         workspace_manager: Arc<WorkspaceManager>,
         memory_env: Option<RuntimeMemoryEnv>,
         worker_env: BTreeMap<String, String>,
+        oauth: Option<Arc<LinearOAuth>>,
     ) -> Self {
         let (updates_tx, updates_rx) = mpsc::unbounded_channel();
-        let workpad_comment_source = match build_linear_client(&workflow) {
+        let workpad_comment_source = match build_linear_client(&workflow, oauth.clone()) {
             Ok(client) => {
                 Some(Arc::new(LinearWorkpadCommentSource { client })
                     as Arc<dyn WorkpadCommentSource>)
@@ -6488,6 +6577,7 @@ impl RuntimeWorkerBackend {
             memory_env,
             workpad_comment_source,
             worker_env,
+            oauth,
             checkout_credential_envs: BTreeSet::new(),
             integration_instructions: None,
             codex_bin: env::var("OPENSYMPHONY_CODEX_BIN").unwrap_or_else(|_| "codex".into()),
@@ -6572,6 +6662,9 @@ impl RuntimeWorkerBackend {
         let parent_repair = request.parent_repair.clone();
         let mut runner_config = self.runner_config.clone();
         let mut worker_env = self.worker_env.clone();
+        if let Some(oauth) = &self.oauth {
+            worker_env.insert("LINEAR_API_KEY".to_owned(), oauth.authorization());
+        }
         if let Some(memory) = runner_config.memory.as_mut() {
             if let Some(repository_id) = issue
                 .repository_binding
@@ -13930,7 +14023,8 @@ mod tests {
 
         let directory = TempDir::new().expect("tempdir");
         let workflow = sample_workflow(directory.path(), &directory.path().join("workspaces"));
-        let mut tracker = build_tracker_backend(&workflow, BTreeMap::new(), None).expect("tracker");
+        let mut tracker =
+            build_tracker_backend(&workflow, BTreeMap::new(), None, None).expect("tracker");
         tracker.github_token = Some("test-token".to_owned());
         let repository = github_test_repository();
         assert!(tracker.github_own_login(&root, &repository).await.is_err());
@@ -13991,7 +14085,7 @@ mod tests {
             let directory = TempDir::new().expect("tempdir");
             let workflow = sample_workflow(directory.path(), &directory.path().join("workspaces"));
             let mut tracker =
-                build_tracker_backend(&workflow, BTreeMap::new(), None).expect("tracker");
+                build_tracker_backend(&workflow, BTreeMap::new(), None, None).expect("tracker");
             tracker.github_token = Some("test-token".to_owned());
             let api = (root, "acme".to_owned(), "repo".to_owned());
             let observed = tracker
@@ -14012,6 +14106,65 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn legacy_watch_reads_only_matching_github_origin_without_enabling_checkout() {
+        let directory = TempDir::new().expect("tempdir");
+        let workflow = sample_workflow(directory.path(), &directory.path().join("workspaces"));
+        let mut tracker =
+            build_tracker_backend(&workflow, BTreeMap::new(), None, None).expect("tracker");
+        for args in [
+            vec!["init", "-q"],
+            vec!["remote", "add", "origin", "git@github.com:acme/repo.git"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(directory.path())
+                    .status()
+                    .await
+                    .expect("git")
+                    .success()
+            );
+        }
+        tracker.discover_legacy_watch(directory.path()).await;
+        let mut issue = sample_issue();
+        issue.pr_url = None;
+        issue.pr_urls = Vec::new();
+        let mut activity = IssueActivity {
+            edits: Vec::new(),
+            comments: Vec::new(),
+            pr_urls: vec![
+                "https://github.com/acme/other/pull/4".into(),
+                "https://example.com/acme/repo/pull/7".into(),
+            ],
+        };
+        assert!(tracker.observable_pull_requests(&issue, &activity).is_err());
+        activity
+            .pr_urls
+            .push("https://github.com/acme/repo/pull/40".into());
+        let (_, api, numbers) = tracker
+            .observable_pull_requests(&issue, &activity)
+            .expect("watch");
+        assert_eq!(
+            api,
+            (
+                "https://api.github.com".into(),
+                "acme".into(),
+                "repo".into()
+            )
+        );
+        assert_eq!(numbers, BTreeSet::from([40]));
+        assert!(tracker.checkout_policy(&[], None, None, false).is_none());
+        for url in [
+            "https://example.com/acme/repo",
+            "https://github.com/acme/..",
+            "git@github.com:acme/repo.git\nhttps://github.com/foo/bar",
+            "https://github.com/acme/repo/other",
+        ] {
+            assert!(legacy_github_watch(url).is_none());
+        }
+    }
+
     #[test]
     fn waits_without_a_watchable_pull_request_say_why() {
         let directory = TempDir::new().expect("tempdir");
@@ -14021,7 +14174,7 @@ mod tests {
                 .map(|repository| ("repo".to_owned(), repository))
                 .into_iter()
                 .collect();
-            build_tracker_backend(&workflow, checkouts, None).expect("tracker")
+            build_tracker_backend(&workflow, checkouts, None, None).expect("tracker")
         };
         let activity = |url: &str| IssueActivity {
             edits: Vec::new(),
@@ -19585,6 +19738,7 @@ exit 64
             manager.clone(),
             None,
             BTreeMap::new(),
+            None,
         );
         let mut backend = backend;
         backend.memory_env = Some(RuntimeMemoryEnv {

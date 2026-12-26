@@ -45,6 +45,17 @@ Current workflow contract:
   `opensymphony run` obtains an OAuth token before resolving the workflow.
   The scheduler and workers use that token even if the launching shell has a
   personal key. Workers receive the bearer value as `LINEAR_API_KEY`.
+  Keep the app's scopes at `read,write` across processes. [Linear revokes
+  existing app tokens when scopes change](https://linear.app/developers/oauth-2-0-authentication).
+  Reuse the injected token for diagnostics and limit read-only work to
+  GraphQL queries.
+- The scheduler, task graph and workpad readers share an OAuth session.
+  When Linear rejects a query with HTTP 401 or `AUTHENTICATION_ERROR`,
+  they request one replacement token and retry the query once. Concurrent
+  readers share the replacement. Renewal attempts are at least a minute
+  apart. This recovery path never repeats a mutation or replaces a personal
+  API key. New worker launches receive the current token. Already running
+  processes keep their original environment.
 - Without the OAuth pair, configure `tracker.api_key` or export
   `LINEAR_API_KEY` for the target Linear workspace.
 - the scheduler's Linear tracker client remains mandatory for `opensymphony run`;

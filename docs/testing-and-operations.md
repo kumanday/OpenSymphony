@@ -65,7 +65,10 @@ Run these in CI.
 Components to fake:
 
 - OpenHands agent-server
-- Linear GraphQL responses
+- Linear GraphQL responses, including concurrent OAuth recovery against a
+  loopback server (`cargo test --locked --lib oauth_rejection`)
+- GitHub review monitoring for local clone hooks and rejection of unrelated
+  pull request links (`cargo test --locked --lib legacy_watch`)
 - local control-plane API consumer
 
 Why fakes matter:
