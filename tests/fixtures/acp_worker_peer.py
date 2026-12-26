@@ -32,7 +32,7 @@ for line in sys.stdin:
         if profile == "configured":
             caps = message["params"]["clientCapabilities"]
             assert caps["fs"]["readTextFile"] and caps["fs"]["writeTextFile"] and caps["terminal"]
-        send({"id": message["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"http": True}}}})
+        send({"id": message["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"http": profile != "cli_memory"}}}})
     elif method in ("session/new", "session/load"):
         assert message["params"]["cwd"] == os.getcwd()
         if profile == "parent_unique":
@@ -40,7 +40,9 @@ for line in sys.stdin:
             with open("acp-session-methods.jsonl", "a") as output:
                 output.write(json.dumps({"method": method, "session": session}) + "\n")
         session_mcp = message["params"].get("mcpServers", [])
-        if os.environ.get("OPENSYMPHONY_MEMORY_ENDPOINT"):
+        if profile == "cli_memory":
+            assert not session_mcp
+        elif os.environ.get("OPENSYMPHONY_MEMORY_ENDPOINT"):
             assert len(session_mcp) == 1 and session_mcp[0]["type"] == "http"
             assert session_mcp[0]["name"] == "opensymphony-memory"
             assert session_mcp[0]["url"] == os.environ["OPENSYMPHONY_MEMORY_ENDPOINT"]

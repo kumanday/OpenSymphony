@@ -11,6 +11,10 @@ OpenSymphony uses Linear in two different ways:
 
 Scheduler correctness must never depend on agent-side ticket writes succeeding.
 
+Run `opensymphony linear archive` from the owning checkout. It uses the
+operator catalog for capture and eligibility checks. Issue workers use
+[scoped memory reads](worker-memory.md) for project context.
+
 ## 2. Orchestrator read adapter
 
 The internal `opensymphony_linear` module is the only tracker adapter used by

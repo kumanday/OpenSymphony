@@ -24,6 +24,8 @@ pub struct AcpProfile {
     pub protocol_versions: Vec<u16>,
     #[serde(default)]
     pub env_refs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "AcpMemoryTransport::is_http")]
+    pub memory_transport: AcpMemoryTransport,
     pub auth: Option<AcpAuth>,
     #[serde(default)]
     pub required_capabilities: Vec<String>,
@@ -33,6 +35,22 @@ pub struct AcpProfile {
     pub session: AcpSessionConfig,
     #[serde(default)]
     pub permissions: AcpPermissionConfig,
+}
+
+/// Both transports use the supervised HTTP MCP endpoint. CLI mode is
+/// explicit for agents that only support shell tools, never a negotiation fallback.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpMemoryTransport {
+    #[default]
+    Http,
+    Cli,
+}
+
+impl AcpMemoryTransport {
+    fn is_http(&self) -> bool {
+        *self == Self::Http
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]

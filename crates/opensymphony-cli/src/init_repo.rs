@@ -61,6 +61,11 @@ const CLAUDE_REVIEW_GUIDANCE_HEADING: &str = "### Claude Code review";
 pub struct InitArgs {
     #[arg(
         long,
+        help = "Append worker memory variable names to an existing Codex shell include_only list in the user config"
+    )]
+    configure_codex_memory: bool,
+    #[arg(
+        long,
         help = "Run without interactive prompts; missing required choices fail fast"
     )]
     non_interactive: bool,
@@ -926,6 +931,35 @@ where
     print_group(ui, "Skipped", &skipped)?;
     print_group(ui, "Unchanged", &unchanged)?;
 
+    ui.line("Worker memory uses the scoped MCP connection. Harness setup and verification: https://github.com/kumanday/OpenSymphony/blob/main/docs/worker-memory.md")?;
+    if args.configure_codex_memory {
+        let home = env_lookup
+            .get("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                env_lookup
+                    .get("HOME")
+                    .or_else(|| env_lookup.get("USERPROFILE"))
+                    .map(|home| PathBuf::from(home).join(".codex"))
+            })
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| {
+                InitCommandError::InvalidArgument(
+                    "Set an absolute CODEX_HOME or home directory for Codex configuration".into(),
+                )
+            })?;
+        let changed = extend_codex_memory_allowlist(&home.join("config.toml")).map_err(|e| {
+            InitCommandError::InvalidArgument(format!("Cannot configure Codex worker memory: {e}"))
+        })?;
+        ui.line(if changed {
+            "Updated the Codex shell allowlist. Start a new app-server session to apply the change."
+        } else {
+            "No Codex shell allowlist changes needed. Use the native MCP tools if shell filters exclude worker credentials."
+        })?;
+    } else {
+        ui.line("Codex with a restrictive shell allowlist: use native MCP tools or opt in with opensymphony init --configure-codex-memory.")?;
+    }
+
     if agents_example_available {
         ui.blank_line()?;
         ui.line(
@@ -991,6 +1025,57 @@ where
     ui.blank_line()?;
     ui.line("OpenSymphony init complete.")?;
     Ok(())
+}
+
+/// The native MCP server needs no global configuration. Only update the
+/// optional shell CLI fallback on explicit request. Never create an allowlist
+/// where none exists or change exclusions or inheritance.
+fn extend_codex_memory_allowlist(path: &Path) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return Err(io::Error::other("expected a regular Codex config file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let source = fs::read_to_string(path)?;
+    // A TOML parse diagnostic can include credentials from nearby lines.
+    let mut document = source
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| io::Error::other("invalid Codex config.toml"))?;
+    let Some(item) = document
+        .get_mut("shell_environment_policy")
+        .and_then(|table| table.get_mut("include_only"))
+    else {
+        return Ok(false);
+    };
+    let list = item
+        .as_array_mut()
+        .filter(|list| list.iter().all(|v| v.is_str()))
+        .ok_or_else(|| {
+            io::Error::other("shell_environment_policy.include_only must be an array of strings")
+        })?;
+    if list.is_empty() {
+        return Ok(false);
+    }
+    let old_len = list.len();
+    for name in super::memory::WORKER_MEMORY_VARIABLES {
+        if !list.iter().any(|value| value.as_str() == Some(name)) {
+            list.push(name);
+        }
+    }
+    if old_len == list.len() {
+        return Ok(false);
+    }
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().expect("config.toml has a parent"))?;
+    file.write_all(document.to_string().as_bytes())?;
+    file.as_file().set_permissions(metadata.permissions())?;
+    file.as_file().sync_all()?;
+    if fs::read_to_string(path)? != source {
+        return Err(io::Error::other("Codex configuration changed during init"));
+    }
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(true)
 }
 
 async fn fetch_template_assets(

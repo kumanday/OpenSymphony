@@ -8,6 +8,11 @@ Remote operator views receive repository aliases, canonical IDs, and checkout
 generations when authoritative state provides them. Exact local paths remain
 limited to trusted local diagnostics.
 
+The memory CLI checks the current directory and ancestors for the managed
+`.opensymphony/run.json` marker. This keeps nested worker commands in MCP
+mode if a shell filters out the grant. The marker conveys no permissions.
+The server verifies the grant for each read. See [worker memory](worker-memory.md).
+
 ## 2. Workspace mapping
 
 Each issue maps to exactly one workspace path:

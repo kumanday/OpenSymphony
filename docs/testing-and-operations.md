@@ -4,6 +4,10 @@ This document defines the test strategy for OpenSymphony. For local operating
 procedures, doctor guidance, rehydration, diagnostics, packaging, and safety
 notes, see [operations.md](operations.md).
 
+Verify a [worker memory read](worker-memory.md#verify-a-worker-read) in the
+dispatched harness. Exercise stripped credentials and an unavailable server as
+negative controls. Check that the issue checkout acquires no memory index.
+
 ## 1. Testing philosophy
 
 OpenSymphony sits at the intersection of:

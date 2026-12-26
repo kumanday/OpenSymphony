@@ -256,9 +256,9 @@ an available loopback port once, records it in
 later starts. This keeps the endpoint stable for an authenticated parent
 conversation recovered after daemon restart; startup fails if the recorded
 port cannot be rebound rather than rotating the conversation's endpoint.
-Workers receive the resulting MCP endpoint through
-`OPENSYMPHONY_MEMORY_ENDPOINT`. Workers receive only the normal read token;
-admin tools require a separate `OPENSYMPHONY_MEMORY_ADMIN_TOKEN`.
+The orchestrator supplies each worker a scoped read grant. See
+[worker memory setup](worker-memory.md) for the native and CLI connections.
+Operator administration uses a separate `OPENSYMPHONY_MEMORY_ADMIN_TOKEN` outside workers.
 
 ### Persistent Code Graph indexing
 
@@ -491,16 +491,15 @@ ordinary MCP reads only inspect the existing schema. Code-intelligence lookups
 use the registered canonical repository ID rather than a caller-supplied local
 path.
 
-Managed local OpenHands workers receive the memory endpoint and their
-per-conversation scoped read grant through the worker environment. The
-process-wide server read token is never placed in the shared managed-server
-environment, so one worker cannot bypass its grant by reading that token from a
-shared agent-server process.
+Managed local OpenHands workers receive a scoped MCP configuration per
+conversation. The shared agent-server environment excludes memory grants.
+If the supervised service is disabled, the runner skips the context fetch.
 
 `memory serve` exposes the memory command set through a local MCP-style
 Streamable HTTP JSON-RPC endpoint at `/mcp`. CLI commands call that endpoint
-when `OPENSYMPHONY_MEMORY_ENDPOINT` is set; otherwise they use offline direct
-mode. Read tools are `memory.context`, `memory.search`, `memory.related`,
+when `OPENSYMPHONY_MEMORY_ENDPOINT` is set. Offline direct mode is available
+in the owning checkout without an endpoint. In an orchestrated workspace the
+CLI requires the endpoint and worker token for reads and refuses maintenance. Read tools are `memory.context`, `memory.search`, `memory.related`,
 `memory.brief`, `memory.docs`, `memory.status`, and, when
 `code_intel.ast.enabled` is true, `code.ast.status`, `code.ast.outline`,
 `code.ast.symbols`, `code.ast.references`, `code.ast.context`, and

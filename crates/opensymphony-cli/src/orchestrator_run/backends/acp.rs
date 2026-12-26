@@ -526,7 +526,9 @@ pub(super) fn effective_launch_identity(
         terminals: true,
         ..HostServices::default()
     };
-    if let Some(endpoint) = worker_environment.get("OPENSYMPHONY_MEMORY_ENDPOINT") {
+    if profile.memory_transport == crate::opensymphony_workflow::AcpMemoryTransport::Http
+        && let Some(endpoint) = worker_environment.get("OPENSYMPHONY_MEMORY_ENDPOINT")
+    {
         services.attach_scoped_memory(
             endpoint,
             worker_environment
@@ -538,16 +540,11 @@ pub(super) fn effective_launch_identity(
     let profile_fingerprint =
         crate::opensymphony_acp::launch_profile_fingerprint(&profile, &services, limits)?;
     let credential_scope = credential_scope(
-        profile.env_refs.values().map(String::as_str).chain([
-            "OPENSYMPHONY_MEMORY_TOKEN",
-            "OPENSYMPHONY_MEMORY_ENDPOINT",
-            "OPENSYMPHONY_MEMORY_PROJECT",
-            "OPENSYMPHONY_MEMORY_PROJECT_SET",
-            "OPENSYMPHONY_MEMORY_EXECUTION_REPO",
-            "OPENSYMPHONY_MEMORY_AUTHORIZED_REPOSITORIES",
-            "OPENSYMPHONY_MEMORY_RUN_ID",
-            "OPENSYMPHONY_MEMORY_ATTEMPT",
-        ]),
+        profile
+            .env_refs
+            .values()
+            .map(String::as_str)
+            .chain(crate::opensymphony_cli::memory::WORKER_MEMORY_VARIABLES),
         environment,
     );
     Ok(EffectiveLaunchIdentity {
@@ -647,7 +644,12 @@ async fn try_run(
         )
         .await
         .map_err(|e| e.to_string())?;
-    let memory_prompt = memory_scope_prompt_from_environment(&worker_environment);
+    let mut memory_prompt = memory_scope_prompt_from_environment(&worker_environment);
+    if profile.memory_transport == crate::opensymphony_workflow::AcpMemoryTransport::Cli
+        && let Some(prompt) = &mut memory_prompt
+    {
+        prompt.push_str(" This profile uses the opensymphony memory CLI as its MCP client. Run opensymphony memory context --issue with the issue identifier in the granted shell. Report a missing grant instead of using a local index.");
+    }
     let handle = host
         .open(SessionLaunch {
             manager: manager.clone(),

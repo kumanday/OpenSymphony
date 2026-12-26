@@ -1884,3 +1884,58 @@ case "${1-}" in
 esac
 "#
 }
+
+#[tokio::test]
+async fn init_codex_memory_is_opt_in_idempotent_and_keeps_user_policy() {
+    let server = TemplateServer::start().await;
+    let home = TempDir::new().expect("valid test fixture");
+    let config = home.path().join("config.toml");
+    let original = "# keep this\n[shell_environment_policy]\ninclude_only = ['PATH', 'OPENSYMPHONY_MEMORY_TOKEN']\nexclude = ['SECRET_*']\n";
+    fs::write(&config, original).expect("valid test fixture");
+    let mut previous = None;
+    for opt_in in [false, true, true] {
+        let repo = TempDir::new().expect("valid test fixture");
+        init_git_repo(repo.path(), "https://github.com/example/demo.git");
+        let mut args = vec!["--non-interactive", "--linear-project-slug", "demo-project"];
+        if opt_in {
+            args.push("--configure-codex-memory");
+        }
+        let mut child = spawn_init_child_with_env(
+            repo.path(),
+            server.base_url(),
+            &args,
+            &[(
+                "CODEX_HOME",
+                home.path().to_str().expect("valid test fixture"),
+            )],
+        );
+        write_stdin(&mut child, "").await;
+        let out = child.wait_with_output().await.expect("valid test fixture");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("worker-memory.md"));
+        let contents = fs::read_to_string(&config).expect("valid test fixture");
+        if !opt_in {
+            assert_eq!(contents, original);
+            continue;
+        }
+        assert!(contents.starts_with("# keep this"));
+        let parsed = contents.parse::<toml::Value>().expect("valid test fixture");
+        let policy = &parsed["shell_environment_policy"];
+        assert_eq!(policy["exclude"][0].as_str(), Some("SECRET_*"));
+        let list = policy["include_only"]
+            .as_array()
+            .expect("valid test fixture");
+        assert_eq!(list.len(), 9);
+        assert_eq!(list[0].as_str(), Some("PATH"));
+        assert!(contents.contains("OPENSYMPHONY_MEMORY_ENDPOINT"));
+        assert!(!contents.contains("ADMIN_TOKEN"));
+        if let Some(prev) = previous {
+            assert_eq!(contents, prev);
+        }
+        previous = Some(contents);
+    }
+}
