@@ -2111,11 +2111,21 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       ?? taskGraph.nodes.find((node) => currentRunId && runIdForNode(node) === currentRunId)
       ?? initialSelectedTaskNode(taskGraph.nodes, taskGraph.root_ids);
 
+    // Parked and queued issues can still serve detail by issue key even
+    // though their runtime overlay has no active run.
+    const sameSelection = selectedNode && projectStillPresent
+      && selectedNode.state_category !== "backlog"
+      && selectedNode.node_id === currentNodeId && runIdForNode(selectedNode) === currentRunId;
+    // A click clears the old detail before the issue lookup completes.
+    // Keep updating the graph, but leave this lookup to openRun.
+    const openingSelection = this.state.loading && !currentRunId && projectStillPresent
+      && selectedNode?.node_id === currentNodeId && selectedNode.state_category !== "backlog"
+      && !nodeHasRun(selectedNode);
     const [overlays, selectedRun] = await Promise.all([
       this.fetchRunOverlays(taskGraph, selectedNode ? runIdForNode(selectedNode) : undefined),
       // Backlog selections have no run: probing /runs/{backlog id} would
       // only surface a spurious "Run unavailable" message.
-      selectedNode && selectedNode.state_category !== "backlog" && (nodeHasRun(selectedNode) || (!selectedNode.runtime_overlay && currentRunId === runIdForNode(selectedNode)))
+      selectedNode && selectedNode.state_category !== "backlog" && (nodeHasRun(selectedNode) || sameSelection)
         ? this.fetchSelectedRunRefresh(selectedNode)
         : Promise.resolve(null),
     ]);
@@ -2140,10 +2150,9 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     this.state.runOverlays = overlays;
     this.state.selectedNodeId = selectedNode?.node_id ?? null;
     if (!selectedRun) {
-      if (selectedNode && selectedNode.state_category !== "backlog" && nodeHasRun(selectedNode)
-          && currentRunId === runIdForNode(selectedNode) && currentNodeId === selectedNode.node_id) {
+      if (sameSelection) {
         this.runUnconfirmed = true;
-      } else {
+      } else if (!openingSelection) {
         this.clearRunSelection();
       }
     } else {
@@ -2777,6 +2786,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     decision: ApprovalDecision,
     explanation?: string,
   ): Promise<void> {
+    if (this.runUnconfirmed) return;
     const transport = this.transport as unknown as {
       approvalDecision?: (id: string, d: ApprovalDecision, exp?: string) => Promise<ActionReceipt>;
     };
@@ -4170,8 +4180,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       : run.cancel_acknowledged
         ? "cancel-acknowledged"
         : undefined;
-    const actionItems = buildActionBarItems(run);
-    const actionBar = renderActionBar(actionItems);
+    const actionBar = this.runUnconfirmed ? "" : renderActionBar(buildActionBarItems(run));
     const files = renderChangedFileList(this.state.runFiles ?? [], this.state.selectedDiffPath ?? undefined);
     const codeSummary = renderCodeDiffSummary(this.state.runCodeOverlay);
     const codeDeltaList = renderCodeDiffDeltaList(this.state.runCodeOverlay);
@@ -4183,7 +4192,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       ? renderValidationSummary(this.state.runValidation)
       : "";
     const operatorInputs = this.runUnconfirmed ? '<div role="status">Run data is stale. Actions unavailable until refreshed.</div>' : this.state.runInputs?.length ? renderOperatorInputs(this.state.runInputs, this.operatorSelections) : "";
-    const approvals = this.state.runApprovals?.length
+    const approvals = !this.runUnconfirmed && this.state.runApprovals?.length
       ? renderApprovalList(this.state.runApprovals, {
           onDecide: (id, decision, explanation) => {
             void this.submitApprovalDecision(id, decision, explanation);
@@ -7827,6 +7836,7 @@ function appShellStyles(): string {
     .os-run-meta-row code, .os-run-meta-row a, .os-run-meta-row em { min-width: 0; overflow-wrap: anywhere; color: #17202a; font-size: 12px; line-height: 1.3; }
     .os-run-meta-row a { color: #23566f; font-weight: 700; }
     .os-run-meta-row em { color: #667788; font-style: normal; }
+    .os-run-meta-row > :not(:first-child) { grid-column: 2; }
     .os-run-action-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
     .os-action-item { display: flex; align-items: center; gap: 8px; }
     .os-action-warning { color: #b45309; font-size: 12px; }

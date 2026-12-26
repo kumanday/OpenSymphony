@@ -79,6 +79,10 @@ the run events every 750 ms. It skips overlapping reads and keeps the last
 successful window through transient read failures. The full dashboard
 refresh remains on its own schedule.
 
+Run Detail and Inspector stay on the selected issue while it is parked or
+queued. If a refresh fails for the same run, the panels keep their last
+known data and mark it stale until a successful read.
+
 OpenHands streams visible text when the provider and the conversation
 [enable streaming](openhands-agent-server.md#activity-in-the-inspector).
 The Inspector pairs observations with their actions by ID. For [ACP

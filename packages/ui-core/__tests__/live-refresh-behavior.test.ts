@@ -288,6 +288,51 @@ afterEach(() => {
 });
 
 describe("live refresh vs. user navigation", () => {
+  it("keeps a parked issue and its activity across refreshes without an active run id", async () => {
+    const transport = buildGatedTransport();
+    jest.spyOn(transport, "taskGraph").mockResolvedValue({
+      ...taskGraph,
+      nodes: taskGraph.nodes.map(node => node.identifier === "RUN-B" ? {
+        ...node, state: "In Progress", state_category: "in_progress",
+        runtime_overlay: { eligible: false, queued: true, retry_count: 1 },
+      } : node),
+    });
+    const { root, handle } = await mountApp(transport);
+    const driver = handle as unknown as LiveRefreshDriver;
+    root.querySelector<HTMLElement>("[data-node-id='node-b']")!.click();
+    await flushUntil(() => root.querySelector(".os-run-head strong")?.textContent === "RUN-B");
+    root.querySelector<HTMLElement>("[data-evidence-view='activity']")!.click();
+    const read = jest.spyOn(transport, "runDetail").mockResolvedValue({
+      ...buildRunDetail("RUN-B"), status: "retry_queued",
+      wait: { reason: "review", detail: "Waiting for CI", since: 1, tracker_state: "in progress" },
+    });
+    await driver.requestLiveRefresh();
+    expect(root.querySelector("[data-testid='run-wait']")?.textContent).toContain("Waiting for CI");
+    read.mockRejectedValueOnce(new Error("temporary failure"));
+    await driver.requestLiveRefresh();
+    expect(root.querySelector(".os-run-head strong")?.textContent).toBe("RUN-B");
+    expect(root.textContent).toContain("Run data is stale");
+    expect(root.querySelector("[data-testid='run-action-bar']")).toBeNull();
+    await driver.requestLiveRefresh();
+    expect(root.textContent).not.toContain("Run data is stale");
+    expect(root.querySelector("[data-testid='run-action-bar']")).not.toBeNull();
+    expect(root.querySelector("[data-evidence-view='activity']")?.classList.contains("is-selected")).toBe(true);
+    await handle.destroy();
+  });
+
+  it("does not cancel an issue lookup when a refresh starts after the click", async () => {
+    const transport = buildGatedTransport();
+    const { root, handle } = await mountApp(transport);
+    transport.gateRunDetailFor("RUN-B");
+    root.querySelector<HTMLElement>("[data-node-id='node-b']")!.click();
+    await flushUntil(() => transport.runDetailGateHits === 1);
+    await (handle as unknown as LiveRefreshDriver).requestLiveRefresh();
+    transport.releaseGatedReads();
+    await flushAsync();
+    expect(root.querySelector(".os-run-head strong")?.textContent).toBe("RUN-B");
+    await handle.destroy();
+  });
+
   it("does not revert a task the user opened while a refresh was in flight", async () => {
     const transport = buildGatedTransport();
     const { root, handle } = await mountApp(transport);
