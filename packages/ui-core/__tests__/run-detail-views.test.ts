@@ -221,11 +221,11 @@ const approvals: ApprovalRequest[] = [
   },
 ];
 
-function buildTransport(run: RunDetail): MockGatewayTransport {
+function buildTransport(run: RunDetail, snapshot = dashboard): MockGatewayTransport {
   return new MockGatewayTransport({
     baseUri: "http://127.0.0.1:2468",
     health: capabilities,
-    snapshot: dashboard,
+    snapshot,
     taskGraph,
     runDetails: [run],
     runFiles: [{ runId: run.run_id, files }],
@@ -377,6 +377,31 @@ describe("Run detail views", () => {
 
     releaseOverlay(codeGraphFixtureDiffOverlays[0]);
     await flushUntil(() => root.querySelector("[data-testid='run-code-summary']") !== null);
+    await handle.destroy();
+  });
+
+  it("shows provider failures while the daemon connection is live", async () => {
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const handle = renderOpenSymphonyApp({
+      root, mode: "web",
+      transport: buildTransport(runDetail, {
+        ...dashboard, health: "degraded",
+        provider_observations: [{
+          provider: "github", repository: "github.com/acme/app", credential_source: "GH_TEAM",
+          status: "rate_limited", authenticated: true, remaining: 0, limit: 5000, parked_tasks: 12,
+          last_success_at: 1, reset_at: 2, next_attempt_at: 3, last_error: "rate_limited",
+        }],
+      }),
+    });
+    await flushUntil(() => !!root.querySelector(".os-provider-warning"));
+    expect(root.querySelector(".os-provider-warning")?.textContent).toContain("GitHub rate limited · 12 parked");
+    root.querySelector<HTMLElement>("[data-open-event-log]")!.click();
+    await flushAsync();
+    const report = root.querySelector("[data-testid='provider-observation']")?.textContent;
+    expect(report).toContain("github.com/acme/app");
+    expect(report).toContain("GH_TEAM · authenticated");
+    expect(report).toContain("API remaining 0 / 5000");
     await handle.destroy();
   });
 

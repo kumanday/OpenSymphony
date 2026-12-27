@@ -19,6 +19,7 @@ fn fixture() -> SnapshotEnvelope {
         snapshot: DaemonSnapshot {
             generated_at: now,
             daemon: DaemonStatus {
+                provider_observations: Vec::new(),
                 state: DaemonState::Ready,
                 last_poll_at: now,
                 workspace_root: "/tmp/opensymphony/workspaces".to_owned(),

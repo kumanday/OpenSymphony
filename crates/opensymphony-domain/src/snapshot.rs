@@ -239,6 +239,8 @@ impl From<&IssueExecution> for IssueSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrchestratorSnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_observations: Vec<crate::opensymphony_domain::ProviderObservation>,
     pub generated_at: TimestampMs,
     pub daemon: DaemonSnapshot,
     pub issues: Vec<IssueSnapshot>,
@@ -276,6 +278,7 @@ impl OrchestratorSnapshot {
                 ..daemon
             },
             issues,
+            provider_observations: Vec::new(),
             operator_interactions: Vec::new(),
             hierarchy: BTreeMap::new(),
             dispatch_reasons: BTreeMap::new(),

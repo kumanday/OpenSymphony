@@ -76,6 +76,14 @@ pub struct IssueDispatchLedger {
     /// Events that already earned a run. Guards against provider clocks that
     /// run ahead of ours and covers events without a timestamp.
     handled_events: BTreeSet<String>,
+    // Conflicts are outstanding work, not historical activity. A missing or
+    // recomputing PR must never make a consumed head eligible again.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    handled_conflicts: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_conflict: Option<String>,
+    #[serde(skip)]
+    pub pull_status: Option<String>,
     /// Untimed events are compared with the first observation of each wait.
     untimed_baseline_pending: bool,
     progress_fingerprint: Option<String>,
@@ -132,6 +140,10 @@ impl IssueDispatchLedger {
         }
         if self.park_if_over_budget(state, now, policy) {
             return false;
+        }
+        if waiting_state && self.pending_conflict.is_some() {
+            self.pending_conflict = None;
+            self.admitted = false;
         }
         if waiting_state && !self.admitted {
             self.park(WaitReason::Human, String::new(), state, now, None);
@@ -199,6 +211,7 @@ impl IssueDispatchLedger {
     /// The tracker moved the issue out of every active state.
     pub fn left_active_states(&mut self) {
         self.release();
+        self.pending_conflict = None;
         self.admitted = false;
         self.unsettled_run = None;
         self.unsettled_baseline = None;
@@ -334,6 +347,8 @@ impl IssueDispatchLedger {
         now: TimestampMs,
         policy: &DispatchPolicy,
     ) {
+        self.pending_conflict = None;
+        self.pull_status = None;
         self.last_run_finished_at = Some(now);
         self.untimed_baseline_pending = true;
         let verified = progress_fingerprint.is_some();
@@ -421,6 +436,16 @@ impl IssueDispatchLedger {
         let Some(reason) = self.wait.as_ref().map(|wait| wait.reason) else {
             return false;
         };
+        self.pull_status.clone_from(&observation.pull_status);
+        if observation.held
+            && matches!(
+                reason,
+                WaitReason::Checks | WaitReason::Review | WaitReason::Merge
+            )
+        {
+            self.apply_watch(&Watch::Watched, now);
+            return false;
+        }
         if !observation.partial {
             let present = events
                 .iter()
@@ -435,16 +460,23 @@ impl IssueDispatchLedger {
             self.handled_events.extend(
                 events
                     .iter()
-                    .filter(|event| event.at.is_none())
+                    .filter(|event| {
+                        event.at.is_none()
+                            && event.kind != ExternalEventKind::PullRequestConflicting
+                    })
                     .map(|event| event.id.clone()),
             );
         }
         let waking = events
             .iter()
             .filter(|event| wakes(reason, event.kind) && self.is_new(event))
-            .map(|event| event.kind)
             .collect::<Vec<_>>();
         if waking.is_empty() {
+            // A provider outage must also cancel a fallback timer left
+            // by an earlier unwatchable result.
+            if observation.partial && self.unwatched_detail.is_some() {
+                self.apply_watch(&Watch::Watched, now);
+            }
             match reason {
                 WaitReason::Checks => self.apply_watch(&observation.checks, now),
                 WaitReason::Review => self.apply_watch(&observation.reviews, now),
@@ -452,13 +484,30 @@ impl IssueDispatchLedger {
             }
             return false;
         }
-        self.handled_events
-            .extend(events.iter().map(|event| event.id.clone()));
-        if waking
-            .iter()
-            .all(|kind| *kind == ExternalEventKind::BotComment)
-        {
-            // A bot may answer every request without anything having changed.
+        for event in &waking {
+            if event.kind == ExternalEventKind::PullRequestConflicting {
+                self.handled_conflicts.insert(event.id.clone());
+                if let Some(pending) = &mut self.pending_conflict {
+                    pending.push_str(", ");
+                    pending.push_str(&event.id);
+                } else {
+                    self.pending_conflict = Some(event.id.clone());
+                }
+            }
+        }
+        self.handled_events.extend(
+            events
+                .iter()
+                .filter(|event| event.kind != ExternalEventKind::PullRequestConflicting)
+                .map(|event| event.id.clone()),
+        );
+        if waking.iter().all(|event| {
+            matches!(
+                event.kind,
+                ExternalEventKind::BotComment | ExternalEventKind::PullRequestConflicting
+            )
+        }) {
+            // Bot replies and conflict notifications do not prove worker progress.
             self.end_wait();
         } else {
             self.release();
@@ -499,6 +548,9 @@ impl IssueDispatchLedger {
     }
 
     fn is_new(&self, event: &ExternalEvent) -> bool {
+        if event.kind == ExternalEventKind::PullRequestConflicting {
+            return !self.handled_conflicts.contains(&event.id);
+        }
         if self.handled_events.contains(&event.id) {
             return false;
         }
@@ -663,7 +715,14 @@ impl IssueDispatchLedger {
 
 fn wakes(reason: WaitReason, kind: ExternalEventKind) -> bool {
     use ExternalEventKind as Kind;
+    if kind == Kind::PullRequestConflicting {
+        return matches!(
+            reason,
+            WaitReason::Checks | WaitReason::Review | WaitReason::Merge
+        );
+    }
     match reason {
+        WaitReason::Merge => !matches!(kind, Kind::ChecksPassed | Kind::BotComment),
         // Only a larger budget resumes these; feedback must not bypass it.
         WaitReason::BudgetExhausted => false,
         WaitReason::RepeatedFailures | WaitReason::ScheduledTime => {

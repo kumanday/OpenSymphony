@@ -183,6 +183,11 @@ Important normalization rules:
   and run-detail blockers retain the typed repository-binding diagnostic
   instead of collapsing every routing failure into a dependency message.
 
+For parked work the observer matches PR links to the configured repository.
+[GitHub observation](configuration.md#github-observation) has separate
+authentication and rate limits. A confirmed conflict can resume work without
+an edit or comment in Linear.
+
 ## 3. Agent-side Linear access
 
 OpenSymphony 1.0.0 is GraphQL-only for agent-side Linear work.

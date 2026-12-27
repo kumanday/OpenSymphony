@@ -696,6 +696,7 @@ fn fixture_snapshot(step: u64) -> DaemonSnapshot {
     DaemonSnapshot {
         generated_at: now,
         daemon: DaemonStatus {
+            provider_observations: Vec::new(),
             state: DaemonState::Ready,
             last_poll_at: now,
             workspace_root: "/tmp/opensymphony".to_owned(),
@@ -796,6 +797,7 @@ fn fixture_snapshot_rich(step: u64) -> DaemonSnapshot {
     DaemonSnapshot {
         generated_at: now,
         daemon: DaemonStatus {
+            provider_observations: Vec::new(),
             state: DaemonState::Ready,
             last_poll_at: now,
             workspace_root: "/tmp/opensymphony".to_owned(),

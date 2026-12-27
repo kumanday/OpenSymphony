@@ -2242,6 +2242,7 @@ fn sample_snapshot(step: u64) -> DaemonSnapshot {
     DaemonSnapshot {
         generated_at: now,
         daemon: DaemonStatus {
+            provider_observations: Vec::new(),
             state: daemon_state,
             last_poll_at: now,
             workspace_root: "/tmp/opensymphony/workspaces".to_owned(),

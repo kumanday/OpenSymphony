@@ -9,16 +9,16 @@ use std::{
 
 use crate::opensymphony_domain::{
     ComponentHealthSnapshot, ConversationId, ConversationMetadata, DaemonSnapshot, DurationMs,
-    HarnessInterruptCommand, HarnessInterruptExpectedNextState, HarnessInterruptReason,
-    HarnessInterruptStatus, HealthStatus, IdentifierError, IssueExecution, IssueId,
-    IssueIdentifier, IssueObservation, IssueRef, IssueSnapshot, IssueState, IssueStateCategory,
-    IssueWait, NormalizedIssue, OrchestratorSnapshot, ReleaseReason, RepositoryBindingOutcome,
-    RepositoryRouting, RetryAttempt, RetryCalculationError, RetryEntry, RetryPolicy, RetryReason,
-    RunAttempt, RuntimeUsageTotals, SchedulerStatus, ServiceTier, StateTransitionError,
-    TimestampMs, TrackerErrorCategory, TrackerIssue, TrackerIssueBlocker, TrackerIssueRef,
-    TrackerIssueState, TrackerIssueStateKind, TrackerIssueStateSnapshot, TrackerIssueSummary,
-    TrackerStateId, WaitReason, WorkerDisposition, WorkerId, WorkerOutcomeKind,
-    WorkerOutcomeRecord, WorkspaceRecord, managed_repository_aliases,
+    ExternalEventKind, HarnessInterruptCommand, HarnessInterruptExpectedNextState,
+    HarnessInterruptReason, HarnessInterruptStatus, HealthStatus, IdentifierError, IssueExecution,
+    IssueId, IssueIdentifier, IssueObservation, IssueRef, IssueSnapshot, IssueState,
+    IssueStateCategory, IssueWait, NormalizedIssue, OrchestratorSnapshot, ReleaseReason,
+    RepositoryBindingOutcome, RepositoryRouting, RetryAttempt, RetryCalculationError, RetryEntry,
+    RetryPolicy, RetryReason, RunAttempt, RuntimeUsageTotals, SchedulerStatus, ServiceTier,
+    StateTransitionError, TimestampMs, TrackerErrorCategory, TrackerIssue, TrackerIssueBlocker,
+    TrackerIssueRef, TrackerIssueState, TrackerIssueStateKind, TrackerIssueStateSnapshot,
+    TrackerIssueSummary, TrackerStateId, WaitReason, WorkerDisposition, WorkerId,
+    WorkerOutcomeKind, WorkerOutcomeRecord, WorkspaceRecord, managed_repository_aliases,
 };
 use crate::opensymphony_gateway_schema::approval::{
     OperatorAnswer, OperatorInteraction, OperatorInteractionKind,
@@ -354,6 +354,7 @@ pub struct RecoveredRun {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerStartRequest {
+    pub merge_conflict: Option<String>,
     pub issue: NormalizedIssue,
     pub workspace: WorkspaceRecord,
     pub run: RunAttempt,
@@ -538,6 +539,13 @@ pub trait TrackerBackend {
         &mut self,
         issue_ids: &[String],
     ) -> Result<Vec<TrackerIssueStateSnapshot>, Self::Error>;
+    fn provider_observations(
+        &self,
+        _issues: &[IssueSnapshot],
+        _now: TimestampMs,
+    ) -> Vec<crate::opensymphony_domain::ProviderObservation> {
+        Vec::new()
+    }
     /// Collect external facts that may end a wait, without model inference.
     async fn observe_issue(
         &mut self,
@@ -2367,6 +2375,11 @@ where
                     .wait
                     .clone()
                     .filter(|_| issue.issue.state.category == IssueStateCategory::Active);
+                if let (Some(wait), Some(status)) = (&mut issue.wait, &ledger.pull_status)
+                    && !wait.detail.contains(status)
+                {
+                    wait.detail = format!("{status}. {}", wait.detail).trim_end().to_owned();
+                }
                 issue.usage = Some(ledger.usage.clone());
             }
         }
@@ -2411,6 +2424,17 @@ where
         );
 
         let mut snapshot = OrchestratorSnapshot::new(generated_at, daemon, issues);
+        snapshot.provider_observations = self
+            .tracker
+            .provider_observations(&snapshot.issues, generated_at);
+        if snapshot.daemon.health == HealthStatus::Healthy
+            && snapshot
+                .provider_observations
+                .iter()
+                .any(|p| p.status != "healthy")
+        {
+            snapshot.daemon.health = HealthStatus::Degraded;
+        }
         snapshot.operator_interactions = self
             .pending_operator
             .values()
@@ -2486,6 +2510,14 @@ where
                     "Waiting for child issues".to_owned()
                 }
                 _ if let Some(wait) = item.wait.as_ref() => wait.summary(),
+                _ if let Some(conflict) = self
+                    .hierarchy_state
+                    .dispatch
+                    .get(&item.issue.id)
+                    .and_then(|ledger| ledger.pending_conflict.as_ref()) =>
+                {
+                    format!("Merge conflict requiring rework on {conflict}")
+                }
                 _ if let Some(retry) = item.retry.as_ref().filter(|r| r.due_at > generated_at) => {
                     format!(
                         "Retry in {}s ({:?})",
@@ -6093,6 +6125,11 @@ where
             })
             .flatten();
         let start_request = WorkerStartRequest {
+            merge_conflict: self
+                .hierarchy_state
+                .dispatch
+                .get(issue_id)
+                .and_then(|ledger| ledger.pending_conflict.clone()),
             issue: recovery_issue,
             workspace: workspace.clone(),
             run: run.clone(),
@@ -6480,6 +6517,16 @@ where
                 self.hierarchy_state_dirty = true;
                 IssueDispatchLedger::new(observed_at)
             });
+        if ledger.pending_conflict.is_some()
+            && issue.labels.iter().any(|label| {
+                matches!(
+                    label.to_ascii_lowercase().as_str(),
+                    "human-review" | "do-not-merge"
+                )
+            })
+        {
+            return false;
+        }
         let previous_wait = ledger.wait.clone();
         let policy = &self.config.dispatch;
         let admitted = match repair_cycle {
@@ -6545,6 +6592,22 @@ where
                     continue;
                 }
             };
+            let mut observation = observation;
+            let state = normalized_state_name(&issue.state.name);
+            if self.config.dispatch.waiting_states.contains(&state) || state == HUMAN_REVIEW_STATE {
+                observation
+                    .events
+                    .retain(|event| event.kind != ExternalEventKind::PullRequestConflicting);
+            }
+            if issue.labels.iter().any(|label| {
+                matches!(
+                    label.to_ascii_lowercase().as_str(),
+                    "human-review" | "do-not-merge"
+                )
+            }) {
+                observation.held = true;
+                observation.pull_status = Some("Explicit human hold".into());
+            }
             if let Some(ledger) = self.hierarchy_state.dispatch.get_mut(&issue.id) {
                 let previous = ledger.clone();
                 if ledger.observe(&observation, observed_at) {
@@ -7461,6 +7524,11 @@ where
                 .expect("claimed execution must expose the claimed run");
 
             let start_request = WorkerStartRequest {
+                merge_conflict: self
+                    .hierarchy_state
+                    .dispatch
+                    .get(&issue_id)
+                    .and_then(|ledger| ledger.pending_conflict.clone()),
                 issue: normalized.clone(),
                 workspace,
                 run: claimed_run.clone(),

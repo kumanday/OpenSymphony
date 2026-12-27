@@ -2646,6 +2646,34 @@ openhands:
     }
 
     #[test]
+    fn github_observation_uses_variable_names_without_resolving_the_secret_into_workflow() {
+        let env = [("OPENSYMPHONY_GITHUB_TOKEN_ENV", "GH_DEFAULT")];
+        let default = resolve_dispatch_policy("", "", "", &env).expect("default");
+        assert_eq!(
+            default.config.tracker.github_credential_env.as_deref(),
+            Some("GH_DEFAULT")
+        );
+        let local = resolve_dispatch_policy(
+            "",
+            "",
+            "  github_credential_env: GH_TEAM\n  github_target_branch: develop\n",
+            &env,
+        )
+        .expect("legacy workflow");
+        assert_eq!(
+            local.config.tracker.github_credential_env.as_deref(),
+            Some("GH_TEAM")
+        );
+        assert_eq!(
+            local.config.tracker.github_target_branch.as_deref(),
+            Some("develop")
+        );
+        assert!(
+            resolve_dispatch_policy("", "", "  github_credential_env: $SECRET\n", &[]).is_err()
+        );
+    }
+
+    #[test]
     fn dispatch_limits_have_safe_defaults_and_reject_zero() {
         let defaults = resolve_dispatch_policy("", "", "", &[]).expect("defaults");
         let agent = &defaults.config.agent;

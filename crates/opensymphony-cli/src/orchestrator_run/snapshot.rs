@@ -39,6 +39,7 @@ pub(super) fn map_snapshot(
     DaemonSnapshot {
         generated_at,
         daemon: DaemonStatus {
+            provider_observations: snapshot.provider_observations.clone(),
             state: map_daemon_state(snapshot.daemon.health),
             last_poll_at,
             workspace_root: workspace_root.display().to_string(),

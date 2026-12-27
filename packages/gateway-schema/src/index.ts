@@ -11,7 +11,7 @@ export { entityRefIssue, entityRefRun, entityRefTerminal } from "./envelope.js";
 export type { EntityKind, EntityRef, GatewayEnvelope } from "./envelope.js";
 
 // snapshot
-export type { GatewayHealth, GatewayMetrics, ProjectSummary, SnapshotEventKind, SnapshotEventSummary, DashboardSnapshot } from "./snapshot.js";
+export type { GatewayHealth, GatewayMetrics, ProviderObservation, ProjectSummary, SnapshotEventKind, SnapshotEventSummary, DashboardSnapshot } from "./snapshot.js";
 
 // task_graph
 export type { TaskGraphNodeKind, TaskGraphStateCategory, TaskGraphNode, TaskGraphNodeRuntimeOverlay, TaskGraphSnapshot } from "./task_graph.js";

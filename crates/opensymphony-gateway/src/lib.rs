@@ -1119,6 +1119,7 @@ pub fn control_plane_to_dashboard_snapshot(envelope: &SnapshotEnvelope) -> Dashb
         .collect();
 
     DashboardSnapshot {
+        provider_observations: snapshot.daemon.provider_observations.clone(),
         schema_version: SchemaVersion::v1(),
         generated_at: snapshot.generated_at,
         sequence: envelope.sequence,
