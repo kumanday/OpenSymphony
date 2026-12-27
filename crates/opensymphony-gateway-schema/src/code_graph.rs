@@ -58,7 +58,35 @@ pub struct CodeRepoList {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeRefreshStatus {
+    Unindexed,
+    Checking,
+    Queued,
+    Indexing,
+    Idle,
+    Failed,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodeRevisionStatus {
+    pub indexed_branch: Option<String>,
+    pub target_branch: Option<String>,
+    pub observed_target_revision: Option<String>,
+    pub target_checked_at: Option<DateTime<Utc>>,
+    pub pending_revision: Option<String>,
+    pub index_status: Option<CodeRefreshStatus>,
+    pub last_index_error: Option<String>,
+    pub coverage_limited: bool,
+    pub skipped_files: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CodeRepoSummary {
+    #[serde(flatten)]
+    pub revision: CodeRevisionStatus,
     pub repo_id: String,
     pub display_root: String,
     pub languages: Vec<String>,

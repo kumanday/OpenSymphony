@@ -312,14 +312,18 @@ This keeps one canonical Linear API surface for the agent path.
 
 ### 3.7 Code Graph snapshots are repository-owned
 
-The Code Graph indexer resolves the configured repository and target branch
-server-side from `WORKFLOW.md`. It reads Git tree/blob objects and sends source
-text through the bounded Tree-sitter provider; it does not execute target-repo
-code or accept client filesystem roots. Snapshot membership is immutable by
-repository and commit, while current read-model rows may be marked stale for
-deletions. A single process-wide writer owner serializes index mutations so
-LadybugDB reads remain available during gateway jobs. Issue-workspace code remains
-an overlay concern rather than being folded into the shared baseline.
+The run owns one Code Graph refresh slot per active repository. The GitHub
+observer signals that slot when it sees a merge into the configured branch.
+Startup and five-minute checks cover external changes and missed events.
+Tracker completion, memory capture and workspace cleanup proceed independently.
+The scheduler never awaits a fetch or a parse, and indexing uses no model calls.
+
+At most two repositories reconcile at once. Each slot coalesces requests while
+it waits or runs. Git fetches the target into a private shallow repository
+without checking out files. The indexer reads committed objects and compares
+the branch, revision and parser settings with the published snapshot. One
+writer serializes builds. LadybugDB commits file membership, the summary and
+the repository head in one transaction. Workspace overlays stay separate.
 
 ### 3.8 Per-instance memory catalog
 

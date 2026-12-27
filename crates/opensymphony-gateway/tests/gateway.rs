@@ -2767,7 +2767,9 @@ async fn gateway_serves_code_graph_contract_endpoints() {
     assert_eq!(repos.repos[0].repo_id, "opensymphony");
     // Only members of head are current. deleted_empty.rs belongs to base.
     assert_eq!(repos.repos[0].document_count, 5);
-    assert_eq!(repos.repos[0].freshness, CodeGraphFreshness::Current);
+    // This standalone fixture has no verified integration branch observation.
+    assert_eq!(repos.repos[0].freshness, CodeGraphFreshness::Unknown);
+    assert!(repos.repos[0].revision.observed_target_revision.is_none());
     assert!(
         !serde_json::to_string(&repos)
             .expect("code repo list serializes")

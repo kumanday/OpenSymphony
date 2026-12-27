@@ -20,6 +20,15 @@ export interface CodeRepoList {
 }
 
 export interface CodeRepoSummary {
+  indexed_branch?: string | null;
+  target_branch?: string | null;
+  observed_target_revision?: string | null;
+  target_checked_at?: string | null;
+  pending_revision?: string | null;
+  index_status?: "unindexed" | "checking" | "queued" | "indexing" | "idle" | "failed" | "disabled" | null;
+  last_index_error?: string | null;
+  coverage_limited?: boolean;
+  skipped_files?: number;
   repo_id: string;
   display_root: string;
   languages: string[];

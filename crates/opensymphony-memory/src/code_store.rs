@@ -61,12 +61,20 @@ impl CodeView {
         }
     }
     fn persist(&self, db: &Connection) -> Result<(), MemoryError> {
+        self.persist_checked(db, None, false)
+    }
+
+    fn persist_checked(
+        &self,
+        db: &Connection,
+        refresh: Option<&CodeRefresh>,
+        ingestion: bool,
+    ) -> Result<(), MemoryError> {
         let mut analyzed = vec![];
         let mut summary = CodeRepoAccumulator {
             repo_id: self.repo.clone(),
             head_revision: (!self.revision.is_empty()).then(|| self.revision.clone()),
             indexed_at: self.observed.parse().ok(),
-            has_current: true,
             worktree_dirty: self.dirty,
             symbol_count: self.symbols.len(),
             edge_count: self.edges.len(),
@@ -103,7 +111,22 @@ impl CodeView {
             &self.dirty.to_string(),
             &contents,
         ]);
-        let summary = serde_json::to_string(&summary.into_summary())?;
+        let mut summary = summary.into_summary();
+        summary.revision.indexed_branch = (!self.branch.is_empty()).then(|| self.branch.clone());
+        summary.revision.skipped_files = self.files.len() - summary.document_count;
+        summary.revision.coverage_limited = self.branch.is_empty()
+            || self.files.values().any(|file| {
+                file.metadata.skip_reason.as_deref().is_some_and(|reason| {
+                    !matches!(
+                        reason,
+                        "unsupported language"
+                            | "symlink not indexed"
+                            | "gitlink not indexed"
+                            | "skipped directory"
+                    )
+                })
+            });
+        let summary = serde_json::to_string(&summary)?;
         let mut versions = BTreeMap::new();
         for (key, s) in &self.symbols {
             let fid = &ids[&s.path];
@@ -139,11 +162,24 @@ impl CodeView {
             }
         }
         db.write(|c|{
-        // Reuse a complete, immutable snapshot after a branch reset. A
-        // revisit changes only the head pointer, including its summary.
-        let existing=run_query(c,"MATCH (r:Repository {id:$repo})-[:HAS_SNAPSHOT]->(s:Snapshot {id:$id})
-            SET r.head=s.id RETURN s.id",vec![("repo",param(&self.repo)),("id",param(&snap))])?;
-        if !existing.is_empty(){return Ok(())}
+        // Ad hoc workspace ingestion may add evidence, but must never
+        // replace a committed integration baseline.
+        let promote = !ingestion || run_query(c,
+            "MATCH (r:Repository {id:$repo})-[:HAS_SNAPSHOT]->(s:Snapshot) WHERE r.head=s.id AND s.branch<>'' RETURN s.id LIMIT 1",
+            vec![("repo",param(&self.repo))])?.is_empty();
+        let publish = || -> Result<(), MemoryError> {
+            if refresh.is_some_and(CodeRefresh::superseded) {
+                return Err(graph_error("target refresh superseded during promotion"));
+            }
+            if promote {
+                run_query(c,"MATCH (r:Repository {id:$repo}) SET r.head=$id",vec![("repo",param(&self.repo)),("id",param(&snap))])?;
+            }
+            Ok(())
+        };
+        // A branch reset can revisit a complete immutable snapshot.
+        let existing=run_query(c,"MATCH (r:Repository {id:$repo})-[:HAS_SNAPSHOT]->(s:Snapshot {id:$id})-[:HAS_SUMMARY]->(m:SnapshotSummary)
+            RETURN m.id",vec![("repo",param(&self.repo)),("id",param(&snap))])?;
+        if !existing.is_empty(){ return publish(); }
         run_query(c,"MERGE (r:Repository {id:$repo}) MERGE (s:Snapshot {id:$id}) ON CREATE SET s.repository=$repo,s.revision=$rev,s.fingerprint=$fp,s.observed=$observed,s.branch=$branch,s.dirty=$dirty MERGE (r)-[:HAS_SNAPSHOT]->(s)",
             vec![("repo",param(&self.repo)),("id",param(&snap)),("rev",param(&self.revision)),("fp",param(&self.fingerprint)),("observed",param(&self.observed)),("branch",param(&self.branch)),("dirty",Param::Bool(self.dirty))])?;
         for (rows,query) in [
@@ -162,8 +198,7 @@ impl CodeView {
            }
         }
         run_query(c,"MATCH (s:Snapshot {id:$id}) MERGE (m:SnapshotSummary {id:$id}) SET m.repository=$repo,m.payload=$summary MERGE (s)-[:HAS_SUMMARY]->(m)",vec![("repo",param(&self.repo)),("id",param(&snap)),("summary",param(summary))])?;
-        run_query(c,"MATCH (r:Repository {id:$repo}) SET r.head=$id",vec![("repo",param(&self.repo)),("id",param(&snap))])?;
-        Ok(())
+        publish()
     })?;
         Ok(())
     }
@@ -250,6 +285,7 @@ fn apply_files(
     membership: Option<&[CodeSnapshotMembershipInput]>,
     branch: &str,
     fingerprint: &str,
+    refresh: Option<&CodeRefresh>,
 ) -> Result<CodeIntelPersistReport, MemoryError> {
     let prev = if membership.is_none()
         && !batch.worktree_dirty
@@ -339,6 +375,14 @@ fn apply_files(
             report.stale_rows += 1
         }
     }
+    if let Some(members) = membership {
+        for member in members.iter().filter(|member| member.analyzed) {
+            let file = files
+                .get_mut(member.path.to_string_lossy().as_ref())
+                .ok_or_else(|| graph_error("missing analyzed file during snapshot promotion"))?;
+            file.metadata.skip_reason.clone_from(&member.skip_reason);
+        }
+    }
     let mut data = CodeView {
         repo: batch.repo_id,
         revision: batch.commit_sha.unwrap_or_default(),
@@ -350,7 +394,14 @@ fn apply_files(
         ..Default::default()
     };
     data.refresh();
-    data.persist(db)?;
+    data.persist_checked(db, refresh, membership.is_none())?;
+    if membership.is_some() {
+        let counts = data.counts();
+        report.persisted_documents = counts.documents;
+        report.persisted_symbols = counts.symbols;
+        report.persisted_edges = counts.edges;
+        report.persisted_diagnostics = counts.diagnostics;
+    }
     Ok(report)
 }
 pub fn persist_code_intel_documents(
@@ -362,7 +413,7 @@ pub fn persist_code_intel_documents(
     {
         return Err(graph_error("unregistered code repository"));
     }
-    apply_files(&open_index(config)?, batch, &[], None, "", "")
+    apply_files(&open_index(config)?, batch, &[], None, "", "", None)
 }
 pub fn persist_code_intel_skipped_files(
     config: &MemoryConfig,
@@ -386,6 +437,7 @@ pub fn persist_code_intel_skipped_files(
         None,
         "",
         "",
+        None,
     )?
     .stale_rows)
 }

@@ -262,11 +262,13 @@ admin tools require a separate `OPENSYMPHONY_MEMORY_ADMIN_TOKEN`.
 
 ### Persistent Code Graph indexing
 
-`POST /api/v1/code/repos/{repo_id}/index` and the native `code_index_repo`
-command build a bounded repository snapshot for the target branch recorded in
-`WORKFLOW.md` (default `develop`). The server resolves the repository root and
-commit; clients cannot provide arbitrary roots. Files are read from Git tree and
-blob objects, so indexing does not execute target-repository code.
+The run maintains a shared baseline for each configured integration branch.
+[Code Graph maintenance](code-intelligence.md#integration-branch-maintenance)
+describes remote verification, coverage and query provenance. The gateway
+and native `code_index_repo` requests share the run's pending refresh slot.
+Issue capture, knowledge graph updates and source ingestion can proceed
+independently. Ad hoc document ingestion cannot promote a workspace snapshot
+over a committed integration baseline.
 
 Snapshot membership is immutable and keyed by repository, commit, and path.
 Documents, symbols, edges, diagnostics, and skipped coverage are persisted in

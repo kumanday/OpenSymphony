@@ -1689,11 +1689,110 @@ impl WorkspaceManager {
         Ok(names)
     }
 
+    /// Fetch into a private, never checked out object store. No issue
+    /// workspace, operator ref, hook or worktree config is used for transport.
+    pub(crate) async fn fetch_code_target(
+        &self,
+        mirror: &Path,
+        source: &Path,
+        repo_id: &str,
+        branch: &str,
+    ) -> Result<String, &'static str> {
+        const FETCH: &str = "Cannot verify target. Check repository access, network and branch.";
+        let repository = self.checkout_repositories.get(repo_id);
+        let remote = if let Some(repository) = repository {
+            if repository.target_branch != branch {
+                return Err("Target branch does not match repository routing.");
+            }
+            repository.remote.clone()
+        } else if self.checkout_repositories.is_empty() {
+            self.git(
+                source,
+                &[
+                    "config",
+                    "--local",
+                    "--no-includes",
+                    "--get-all",
+                    "remote.origin.url",
+                ],
+            )
+            .await
+            .map_err(|_| "Configure a readable origin to verify the target.")?
+        } else {
+            return Err("Repository has no checkout credential route.");
+        };
+        if remote.is_empty()
+            || remote.starts_with('-')
+            || remote.chars().any(char::is_control)
+            || remote_contains_credentials(&remote)
+            || remote.contains("::")
+            || remote.contains(['?', '#'])
+        {
+            return Err("Configure one credential-free repository remote.");
+        }
+        if !mirror.join(".git").exists() {
+            self.git_with_isolated_hooks_and_global_config(
+                mirror,
+                &["init", "--quiet", "--template="],
+            )
+            .await
+            .map_err(|_| "Cannot initialize private Code Graph object store.")?;
+        }
+        let reference = format!("refs/remotes/origin/{branch}");
+        let spec = format!("+refs/heads/{branch}:{reference}");
+        let args = [
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+            "-c",
+            "protocol.ssh.allow=always",
+            "-c",
+            "protocol.file.allow=always",
+            "-c",
+            "fetch.fsckObjects=true",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            "--depth=1",
+            "--",
+            &remote,
+            &spec,
+        ];
+        let result = if let Some(repository) = repository {
+            self.authenticated_git(mirror, repository, &args, true)
+                .await
+        } else {
+            self.git_command(mirror, &args, true).await
+        };
+        result.map_err(|error| code_fetch_diagnostic(&error.to_string()))?;
+        self.git(
+            mirror,
+            &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+        )
+        .await
+        .map_err(|_| FETCH)
+    }
+
     async fn run_authenticated_git(
         &self,
         checkout: &Path,
         repository: &CheckoutRepository,
         args: &[&str],
+    ) -> Result<String, WorkspaceError> {
+        self.authenticated_git(checkout, repository, args, false)
+            .await
+    }
+
+    async fn authenticated_git(
+        &self,
+        checkout: &Path,
+        repository: &CheckoutRepository,
+        args: &[&str],
+        private_mirror: bool,
     ) -> Result<String, WorkspaceError> {
         let environment_credential = repository.credential_kind == "environment";
         let ssh_agent_credential = repository.credential_kind == "ssh-agent";
@@ -1785,6 +1884,16 @@ impl WorkspaceManager {
             .env_remove("GIT_OBJECT_DIRECTORY")
             .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .env("GIT_NO_REPLACE_OBJECTS", "1");
+        if private_mirror {
+            command
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    hooks_directory.path().join("empty.config"),
+                )
+                .env_remove("GIT_CONFIG_PARAMETERS")
+                .env_remove("GIT_CONFIG_COUNT");
+        }
         if ssh_agent_credential {
             let value = std::env::var_os(SSH_AUTH_SOCK_ENV)
                 .expect("usable SSH agent socket was validated above");
@@ -4245,6 +4354,15 @@ impl WorkspaceManager {
     }
 
     async fn git(&self, checkout: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
+        self.git_command(checkout, args, false).await
+    }
+
+    async fn git_command(
+        &self,
+        checkout: &Path,
+        args: &[&str],
+        private_mirror: bool,
+    ) -> Result<String, WorkspaceError> {
         let hooks_directory = tempfile::Builder::new()
             .prefix("opensymphony-empty-git-hooks-")
             .tempdir()
@@ -4269,6 +4387,12 @@ impl WorkspaceManager {
         }
         sanitize_git_environment(&mut command);
         command.env("GIT_NO_REPLACE_OBJECTS", "1");
+        if private_mirror {
+            command
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+                .stdin(Stdio::null());
+        }
         configure_process_group(&mut command);
         command
             .kill_on_drop(true)
@@ -7439,6 +7563,22 @@ fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+fn code_fetch_diagnostic(error: &str) -> &'static str {
+    let detail = error.to_ascii_lowercase();
+    if detail.contains("rate limit") || detail.contains("429") {
+        "Git provider rate limited the fetch. Retrying automatically."
+    } else if detail.contains("credential provider")
+        || detail.contains("authentication")
+        || detail.contains("permission denied")
+        || detail.contains("ssh_auth_sock")
+        || detail.contains("could not read username")
+    {
+        "Checkout credential unavailable. Check the repository credential or SSH agent."
+    } else {
+        "Cannot verify target. Check repository access, network and branch."
+    }
+}
+
 fn remote_contains_credentials(remote: &str) -> bool {
     if let Ok(url) = Url::parse(remote) {
         if url.password().is_some() {
@@ -8775,6 +8915,21 @@ mod tests {
             !hook_marker.exists(),
             "default checkout hooks must be disabled on the Git command itself"
         );
+    }
+
+    #[test]
+    fn code_fetch_errors_disclose_only_the_recovery_action() {
+        for (detail, message) in [
+            ("HTTP 429", "rate limited"),
+            ("Authentication failed", "credential"),
+            ("connection refused", "network"),
+        ] {
+            let public = super::code_fetch_diagnostic(&format!(
+                "https://private-value@example.test: {detail}"
+            ));
+            assert!(public.contains(message));
+            assert!(!public.contains("private-value"));
+        }
     }
 
     #[test]

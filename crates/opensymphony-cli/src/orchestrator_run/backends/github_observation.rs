@@ -461,6 +461,14 @@ impl RuntimeTrackerBackend {
                     .reads
                     .github_pull_request_events(api, number, repository, issue)
                     .await;
+                if let Some(branch) = &observed.merged_into {
+                    super::super::code_refresh::merged(
+                        &self.code_refresh,
+                        repository,
+                        branch,
+                        number,
+                    );
+                }
                 observation.events.extend(observed.events);
                 observation.held |= observed.held;
                 if observation.pull_status.is_none() || observed.held {

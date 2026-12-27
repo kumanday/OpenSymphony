@@ -78,6 +78,24 @@ describe("Code Graph renderer surface", () => {
     expect(root.querySelector("[data-testid='code-graph-index-coverage']")?.textContent).toContain("1 skipped");
   });
 
+  it("keeps committed coverage and pending target separate during a failed refresh", () => {
+    const state = codeGraphReducer(createInitialCodeGraphState(), {
+      type: "REPOS_LOADED",
+      repos: { ...codeGraphFixtureRepos, repos: codeGraphFixtureRepos.repos.map(repo => ({
+        ...repo, indexed_branch: "main", target_branch: "develop", head_revision: "a".repeat(40),
+        observed_target_revision: "b".repeat(40), index_status: "failed", last_index_error: "Check SSH access.",
+        freshness: "unknown", coverage_limited: true,
+      })) },
+    });
+    const root = document.createElement("div");
+    root.innerHTML = renderCodeGraphSurface({ snapshot, layout: null, state });
+    expect(root.textContent).toContain("main aaaaaaaa");
+    expect(root.textContent).toContain("develop bbbbbbbb");
+    expect(root.textContent).toContain("Partial coverage");
+    expect(root.textContent).toContain("Check SSH access.");
+    expect(root.querySelector("[data-code-index]")?.textContent).toBe("Retry indexing");
+  });
+
   it("shows revision, workspace provenance, stale, truncated, and partial coverage status", () => {
     let state = codeGraphReducer(createInitialCodeGraphState(), {
       type: "REPOS_LOADED",

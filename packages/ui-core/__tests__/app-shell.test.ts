@@ -1622,13 +1622,19 @@ describe("OpenSymphonyApp mount", () => {
     const fixtureAdapter = createFixtureCodeGraphAdapter();
     let snapshotReads = 0;
     let repoReads = 0;
+    let head = "1111111111111111111111111111111111111111";
     const codeGraphAdapter = {
       ...fixtureAdapter,
       async listRepos(options?: Parameters<typeof fixtureAdapter.listRepos>[0]) {
         repoReads += 1;
-        return fixtureAdapter.listRepos(options);
+        const result = await fixtureAdapter.listRepos(options);
+        return { ...result, repos: result.repos.map(repo => ({
+          ...repo, indexed_branch: "develop", target_branch: "develop", observed_target_revision: head, head_revision: head,
+          index_status: "idle" as const,
+        })) };
       },
       async getGraphSnapshot(repoId: string, options?: Parameters<typeof fixtureAdapter.getGraphSnapshot>[1]) {
+        if (head.startsWith("4444") && options?.symbolKey) throw new Error("code_symbol_not_found");
         const snapshot = await fixtureAdapter.getGraphSnapshot(repoId, options);
         snapshotReads += 1;
         return snapshotReads === 1
@@ -1642,11 +1648,14 @@ describe("OpenSymphonyApp mount", () => {
       await flushUntil(() => root.querySelector("[data-node-id='desktop-alpha']") !== null);
       expect(await handle.openCodeDeepLink("opensymphony://code/opensymphony/symbols/codeGraphReducer")).toBe(true);
       await flushUntil(() => root.querySelector("[data-testid='code-graph-structure-list']") !== null);
-      const app = handle as unknown as { codeGraphView: { overrides: Map<string, { x: number; y: number }> }; state: { codeGraph: { selectedNodeIds: string[]; stale: boolean; layoutStatus: string } } };
+      const app = handle as unknown as { codeGraphView: { camera: unknown; overrides: Map<string, { x: number; y: number }> }; state: { codeGraph: { selectedNodeIds: string[]; stale: boolean; layoutStatus: string } } };
       app.codeGraphView.overrides.set("symbol:codeGraphReducer", { x: 42, y: 24 });
       await flushUntil(() => app.state.codeGraph.layoutStatus === "ready");
+      const camera = { targetX: 10, targetY: 11, targetZ: 12, distance: 250, yaw: 0.3, pitch: 0.4 };
+      app.codeGraphView.camera = { ...camera };
       const selectedBefore = [...app.state.codeGraph.selectedNodeIds];
       const repoReadsBeforeUpdate = repoReads;
+      head = "2222222222222222222222222222222222222222";
       transport.emit({
         schema_version: schemaVersionV1(),
         cursor: { sequence: 90, partition: "events" },
@@ -1661,8 +1670,19 @@ describe("OpenSymphonyApp mount", () => {
         },
       });
       await flushUntil(() => snapshotReads >= 2 && repoReads > repoReadsBeforeUpdate && !app.state.codeGraph.stale && app.state.codeGraph.layoutStatus === "ready");
+      expect(root.querySelector("[data-testid='code-graph-target-revision']")?.textContent).toBe("develop 22222222");
+      // No completion event for the next revision.
+      head = "3333333333333333333333333333333333333333";
+      await handle.refresh();
+      await flushUntil(() => root.querySelector("[data-testid='code-graph-target-revision']")?.textContent === "develop 33333333");
+      expect(app.codeGraphView.camera).toEqual(camera);
       expect(app.state.codeGraph.selectedNodeIds).toEqual(selectedBefore);
       expect(app.codeGraphView.overrides.get("symbol:codeGraphReducer")).toEqual({ x: 42, y: 24 });
+      head = "4444444444444444444444444444444444444444";
+      await handle.refresh();
+      await flushUntil(() => root.textContent?.includes("selected symbol is absent") ?? false);
+      expect(app.state.codeGraph.selectedNodeIds).toEqual([]);
+      expect(app.codeGraphView.camera).toEqual(camera);
     } finally {
       await handle.destroy();
     }

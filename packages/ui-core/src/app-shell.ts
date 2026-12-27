@@ -845,6 +845,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     await this.loadProfiles();
     await this.loadModelProfiles();
     await this.loadGatewayState();
+    if (this.state.graphPaneView === "code") await this.loadCodeGraph();
     this.state.loading = false;
     this.render();
   }
@@ -1433,6 +1434,13 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
     const currentReport = this.state.codeGraph.indexReport;
     if (!currentReport || (currentReport.status !== "accepted" && currentReport.status !== "progress")) return;
     const repo = this.state.codeGraph.repos?.repos.find((candidate) => candidate.repo_id === currentReport.repo_id);
+    if (repo?.index_status === "failed" || repo?.index_status === "disabled") {
+      this.state.codeGraph = codeGraphReducer(this.state.codeGraph, {
+        type: "INDEX_REQUEST_FAILED", repoId: repo.repo_id, error: repo.last_index_error ?? "Indexing disabled",
+      });
+      this.render();
+      return;
+    }
     if (repo && codeRepoMatchesIndexTarget(repo, currentReport)) {
       this.state.codeGraph = codeGraphReducer(this.state.codeGraph, {
         type: "INDEX_REPORT",
@@ -1453,19 +1461,14 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       return;
     }
     try {
-      const indexIsInFlight = this.state.codeGraph.indexing
-        || this.state.codeGraph.indexReport?.status === "accepted"
-        || this.state.codeGraph.indexReport?.status === "progress";
-      if (!this.state.codeGraph.repos || indexIsInFlight) {
-        const includeStale = codeGraphNeedsBroadFreshness(this.state.codeGraph.filters);
-        const repos = await this.codeGraphAdapter.listRepos({
-          includeStale,
-        });
-        if (this.destroyed
-          || navigationVersion !== this.codeGraphNavigationVersion
-          || includeStale !== codeGraphNeedsBroadFreshness(this.state.codeGraph.filters)) return;
-        this.state.codeGraph = codeGraphReducer(this.state.codeGraph, { type: "REPOS_LOADED", repos });
-      }
+      // A live refresh or reconnect can follow a missed completion event.
+      // The repository list is local metadata, independent of provider polling.
+      const includeStale = codeGraphNeedsBroadFreshness(this.state.codeGraph.filters);
+      const repos = await this.codeGraphAdapter.listRepos({ includeStale });
+      if (this.destroyed
+        || navigationVersion !== this.codeGraphNavigationVersion
+        || includeStale !== codeGraphNeedsBroadFreshness(this.state.codeGraph.filters)) return;
+      this.state.codeGraph = codeGraphReducer(this.state.codeGraph, { type: "REPOS_LOADED", repos });
       const repoId = this.state.codeGraph.repoId ?? this.state.codeGraph.repos?.repos[0]?.repo_id ?? null;
       if (!repoId) {
         this.state.codeGraph = codeGraphReducer(this.state.codeGraph, { type: "LAYOUT_STATUS_SET", status: "ready" });
@@ -1497,7 +1500,14 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       if (this.destroyed
         || navigationVersion !== this.codeGraphNavigationVersion
         || (requestKey !== null && requestKey !== this.codeGraphRequestKey())) return;
-      this.failCodeGraphLoad(errorMessage(error));
+      const message = errorMessage(error);
+      const code = this.state.codeGraph;
+      if (code.symbolKey && /code_symbol_not_found|no code symbol found/i.test(message)) {
+        this.state.codeGraph = codeGraphReducer(code, { type: "SYMBOL_REMOVED" });
+        this.codeGraphLoadQueued = true;
+        return;
+      }
+      this.failCodeGraphLoad(message);
     }
   }
 
@@ -6328,6 +6338,7 @@ function codeRepoHasIndexedBaseline(repo: CodeRepoSummary): boolean {
 
 function codeRepoMatchesIndexTarget(repo: CodeRepoSummary, report: CodeIndexReport): boolean {
   if (!codeRepoHasIndexedBaseline(repo)) return false;
+  if (repo.index_status) return repo.index_status === "idle" && repo.freshness === "current";
   return !report.head_revision
     || !repo.head_revision
     || repo.head_revision === report.head_revision;

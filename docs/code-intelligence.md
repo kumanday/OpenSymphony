@@ -63,54 +63,40 @@ for repositories that are not present in the configured source registry.
 
 ## Target-branch repository snapshots
 
-The Code Graph repository index is an explicit, server-side operation. Graph
-MCP calls resolve enablement from the selected registered repository rather
-than the catalog's default repository policy; `repo` and `repository` are
-accepted as compatibility aliases but conflicting values are rejected before
-scope authorization:
+### Integration branch maintenance
 
-```text
-POST /api/v1/code/repos/{repo_id}/index
-code_index_repo(repoId)
-```
+`opensymphony run` checks the target on startup, two seconds after a burst
+of observed merges and every five minutes after reconciliation. A merge
+signals which repository to check. The fetched branch tip determines the
+revision, including squash results and sibling merges. No desktop, issue
+transition, model call or webhook is required.
 
-The server resolves the configured repository root and target branch from the
-target repository's `WORKFLOW.md`. It reads the selected commit through Git's
-tree and blob objects, never accepts a client filesystem root, and never runs
-target-repository code. The branch marker defaults to `develop` when it is not
-present; `main`, `master`, and `origin/HEAD` are not implicit fallbacks.
+The private Git store lasts for the run. A missing comparison commit after
+restart causes a full parse when the snapshot needs replacing. Otherwise the
+indexer compares trees and reuses unchanged documents. It skips symlinks,
+gitlinks, excluded directories and unsupported languages. Parsing uses
+`max_files_per_request` batches, the per-file byte limit and bounded edge and
+capture budgets. The writer publishes one snapshot after all batches. The
+offline CLI can intentionally index a file-limited subset. The automatic
+coordinator recognizes that subset and resumes maintenance. Raising limits
+invalidates the stored settings fingerprint even at an unchanged commit.
 
-Each completed run stores an immutable snapshot keyed by repository and commit,
-including complete file membership. Parsed documents, symbols, edges,
-diagnostics, and skipped-file coverage are persisted in bounded batches. When a
-later target-branch commit exists, unchanged files reuse their prior snapshot
-membership and only changed, added, or deleted paths are parsed or staled.
-LadybugDB writes are serialized through the repository index writer; reads remain
-available while a gateway request performs the background job.
+Repository freshness describes the last verified integration target. Node
+freshness describes membership within a stored snapshot. `include_stale`
+controls record selection, so clients can still open the latest successful
+snapshot during an outage. A target observation expires after ten minutes.
+`coverage_limited` flags budget or analysis gaps independently of revision
+freshness. `skipped_files` includes unsupported inputs.
 
-An index run lists the tree once with `git ls-tree -l`, which also supplies
-blob sizes, and streams file contents through one `git cat-file --batch`
-process. It opens the index for writing twice: once to discard leftover staged
-rows, read the previous snapshot, and record the running state, and once to
-persist, compare, and promote. No index connection is held while files are
-parsed. Rows are written with multi-row upserts, and stale marking for changed
-paths runs as one statement per table.
+`code.graph.context` returns `indexedRevision`, `targetBranch`,
+`observedTargetRevision`, `revisionFreshness`, `indexStatus` and
+`coverageLimited`. When `inspectRepository` is true, verify implementation
+facts in the relevant checkout. A workspace query keeps its own base revision,
+live changes and tombstones. Repository authorization still applies to both
+`repo` and `repository` selectors.
 
-The gateway returns `accepted`, `progress`, `completed`, `unavailable`, or
-`failed` reports and journals progress/failure events plus `code_graph_updated`
-after completion. This shared target-branch baseline is not the live truth for
-an issue workspace; workspace-specific code belongs to the overlay/composite
-graph path.
-
-The web and desktop Code Graph surfaces expose this operation for an empty
-store. The configured repository is discoverable before the first index, so an
-operator can choose `Index repository` without an admin MCP call. Progress
-reports include parsed and persisted coverage; skipped files and diagnostics
-remain visible in the empty-state panel; failures are retryable. After
-`code_graph_updated`, the client reloads the repository summary and baseline
-snapshot, retaining the selected target revision in the provenance strip. If an
-accepted/progress job completes while the event stream is unavailable, the
-client polls repository summaries and recognizes the indexed baseline directly.
+The [operations guide](operations.md#40-code-graph-repository-indexing)
+covers manual refresh and diagnostics.
 
 ## Workspace overlays
 

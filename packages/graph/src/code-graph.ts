@@ -141,6 +141,7 @@ export interface CodeGraphState extends CodeGraphHistoryState {
   indexReport: CodeIndexReport | null;
   indexing: boolean;
   indexError: string | null;
+  selectionNotice?: string | null;
   snapshot: CodeGraphSnapshot | null;
   symbolDetails: Record<string, CodeSymbolDetail>;
   diffOverlay: CodeDiffOverlay | null;
@@ -167,6 +168,7 @@ export type CodeGraphAction =
   | { type: "TARGET_SET"; symbolKey?: string | null; path?: string | null; runId?: string | null }
   | { type: "NODE_SELECTED"; nodeId: string | null }
   | { type: "SELECTION_SET"; nodeIds: string[] }
+  | { type: "SYMBOL_REMOVED" }
   | { type: "DRILL_IN"; breadcrumb: CodeGraphBreadcrumb; mode: CodeGraphMode; path?: string | null; symbolKey?: string | null }
   | { type: "BREADCRUMB_POP"; index?: number }
   | { type: "DEPTH_SET"; depth: number }
@@ -246,10 +248,13 @@ export function codeGraphReducer(state: CodeGraphState, action: CodeGraphAction)
           repos: action.repos,
         };
       }
+      const repo = action.repos.repos.find(item => item.repo_id === repoId);
+      const settled = repo?.index_status === "idle" || repo?.index_status === "failed" || repo?.index_status === "disabled";
       return {
         ...state,
         repos: action.repos,
         repoId,
+        ...(settled ? { indexing: false, indexReport: null, indexError: repo.last_index_error ?? null } : {}),
       };
     }
     case "REPOS_INVALIDATED":
@@ -299,8 +304,14 @@ export function codeGraphReducer(state: CodeGraphState, action: CodeGraphAction)
       if (samePartition && state.snapshot && action.snapshot.cursor.sequence <= state.snapshot.cursor.sequence && currentMatchesView && responseMatchesTarget && responseMatchesFreshness) {
         return state;
       }
+      const vanished = samePartition && currentMatchesView && state.selectedNodeIds.some(id =>
+        state.snapshot?.nodes.some(node => node.id === id) && !action.snapshot.nodes.some(node => node.id === id));
       return {
         ...state,
+        ...(vanished ? {
+          selectedNodeIds: state.selectedNodeIds.filter(id => action.snapshot.nodes.some(node => node.id === id)),
+          selectionNotice: "The selection is no longer in this view.",
+        } : {}),
         snapshot: action.snapshot,
         symbolDetails: {},
         repoId: action.snapshot.repo_id,
@@ -364,10 +375,15 @@ export function codeGraphReducer(state: CodeGraphState, action: CodeGraphAction)
           : {}),
       };
     }
+    case "SYMBOL_REMOVED":
+      return {
+        ...state, mode: "atlas", symbolKey: null, path: null, selectedNodeIds: [], breadcrumbs: [],
+        selectionNotice: "The selected symbol is absent from this revision. Showing the repository.",
+      };
     case "NODE_SELECTED":
-      return { ...state, selectedNodeIds: action.nodeId ? [action.nodeId] : [] };
+      return { ...state, selectionNotice: null, selectedNodeIds: action.nodeId ? [action.nodeId] : [] };
     case "SELECTION_SET":
-      return { ...state, selectedNodeIds: uniqueSorted(action.nodeIds) };
+      return { ...state, selectionNotice: null, selectedNodeIds: uniqueSorted(action.nodeIds) };
     case "DRILL_IN":
       return {
         ...state,
@@ -461,6 +477,7 @@ function selectCodeGraphRepo(state: CodeGraphState, repoId: string | null): Code
   return {
     ...state,
     repoId,
+    selectionNotice: null,
     indexReport: null,
     indexing: false,
     indexError: null,

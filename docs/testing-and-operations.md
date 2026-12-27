@@ -273,6 +273,14 @@ and login -> Enable device code authorization for Codex before retrying.
 
 ## 3.1.1 Code Graph repository indexing
 
+Run `cargo test --locked --lib code_refresh::tests` for isolated Git remotes,
+squash commits, stale refs, dirty files, bursts, outages, disabled policy,
+restart and periodic reconciliation. Compare event revisions with the fetched
+branch and check context evidence for additions and removals. For a live
+acceptance test use a separate checkout, local catalog and empty tracker queue.
+Verify the gateway converges after a real merge while both checkout refs stay
+behind. Keep the active operator instance and its catalog untouched.
+
 - exercise the empty-LadybugDB gateway flow: repository discovery, target-branch
   index, accepted/progress/completed events, nonempty snapshot, baseline
   `code.graph.context`, dirty workspace overlay, and cleanup
