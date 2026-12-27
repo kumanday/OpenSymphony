@@ -10,8 +10,9 @@ use crate::opensymphony_gateway_schema::code_graph::{
     CodeFileOutline, CodeGraphAggregate, CodeGraphCommunity, CodeGraphConfidence, CodeGraphEdge,
     CodeGraphFreshness, CodeGraphIssueChip, CodeGraphMemoryChip, CodeGraphMode, CodeGraphNode,
     CodeGraphNodeKind, CodeGraphNodeMetrics, CodeGraphSnapshot, CodeGraphTruncation,
-    CodeGraphUpdatedEvent, CodeIndexReport, CodeIndexStatus, CodeOutlineSymbol, CodeRepoList,
-    CodeRepoSummary, CodeSpan, CodeSymbolDetail, CodeSymbolProvenance,
+    CodeGraphUpdatedEvent, CodeIndexReport, CodeIndexStatus, CodeOutlineSymbol, CodeRefreshStatus,
+    CodeRepoList, CodeRepoSummary, CodeRevisionStatus, CodeSpan, CodeSymbolDetail,
+    CodeSymbolProvenance,
 };
 use crate::opensymphony_workspace::git_program;
 
@@ -127,13 +128,14 @@ pub fn code_graph_context(
         .as_deref()
         .filter(|value| !value.trim().is_empty())
         .map(|value| value.trim().to_ascii_lowercase());
+    let repo = code_graph_repos(config, false)?
+        .repos
+        .into_iter()
+        .find(|repo| repo.repo_id == options.repo_id)
+        .ok_or(CodeGraphProjectionError::IndexUnavailable)?;
     let base_revision = match overlay {
         Some(overlay) => Some(overlay.base_revision.clone()),
-        None => code_graph_repos(config, false)?
-            .repos
-            .into_iter()
-            .find(|repo| repo.repo_id == options.repo_id)
-            .and_then(|repo| repo.head_revision),
+        None => repo.head_revision.clone(),
     }
     .ok_or(CodeGraphProjectionError::IndexUnavailable)?;
     let depth = options.depth.min(8);
@@ -451,7 +453,25 @@ pub fn code_graph_context(
         + dropped_neighbors
         + evidence.len().saturating_sub(limit);
     evidence.truncate(limit);
+    let revision_freshness = if overlay.is_none() || repo.freshness == CodeGraphFreshness::Unknown {
+        repo.freshness
+    } else if repo.revision.observed_target_revision.as_ref() == Some(&base_revision) {
+        CodeGraphFreshness::Current
+    } else {
+        CodeGraphFreshness::Stale
+    };
+    for item in &mut evidence {
+        item["revisionFreshness"] = serde_json::json!(revision_freshness);
+    }
     Ok(serde_json::json!({
+        "indexedRevision": repo.head_revision,
+        "targetBranch": repo.revision.target_branch,
+        "observedTargetRevision": repo.revision.observed_target_revision,
+        "revisionFreshness": revision_freshness,
+        "indexStatus": repo.revision.index_status,
+        "coverageLimited": repo.revision.coverage_limited,
+        "inspectRepository": revision_freshness != CodeGraphFreshness::Current || repo.revision.coverage_limited || dropped > 0,
+
         "repository": options.repo_id,
         "baseRevision": base_revision,
         "commit": overlay
@@ -811,6 +831,16 @@ pub fn code_graph_repos(
     config: &MemoryConfig,
     _include_stale: bool,
 ) -> Result<CodeRepoList, CodeGraphProjectionError> {
+    // include_stale controls record filters, never the availability of a
+    // repository's last committed snapshot during an outage.
+    let mut list = stored_code_repos(config)?;
+    for repo in &mut list.repos {
+        describe_code_revision(config, repo);
+    }
+    Ok(list)
+}
+
+fn stored_code_repos(config: &MemoryConfig) -> Result<CodeRepoList, CodeGraphProjectionError> {
     let Some(db) = open_existing_index_read_only(config)? else {
         return Ok(unindexed_code_repo_list(config));
     };
@@ -824,7 +854,8 @@ pub fn code_graph_repos(
             repos.insert(summary.repo_id.clone(), summary);
         }
     }
-    if repos.is_empty() || !config.repository_sources.is_empty() {
+    if repos.is_empty() || !config.repository_sources.is_empty() || !config.code_refresh.is_empty()
+    {
         for r in unindexed_code_repo_list(config).repos {
             repos.entry(r.repo_id.clone()).or_insert(r);
         }
@@ -843,6 +874,7 @@ fn unindexed_code_repo_list(config: &MemoryConfig) -> CodeRepoList {
                 .repository_sources
                 .keys()
                 .map(|repo_id| CodeRepoSummary {
+                    revision: Default::default(),
                     repo_id: repo_id.clone(),
                     display_root: repo_id.clone(),
                     languages: Vec::new(),
@@ -867,6 +899,7 @@ fn unindexed_code_repo_list(config: &MemoryConfig) -> CodeRepoList {
 fn unindexed_code_repo_summary(config: &MemoryConfig) -> CodeRepoSummary {
     let repo_id = configured_code_repo_id(config);
     CodeRepoSummary {
+        revision: Default::default(),
         repo_id: repo_id.clone(),
         display_root: repo_id,
         languages: Vec::new(),
@@ -881,8 +914,13 @@ fn unindexed_code_repo_summary(config: &MemoryConfig) -> CodeRepoSummary {
     }
 }
 
-fn configured_code_repo_id(config: &MemoryConfig) -> String {
-    let remote = Command::new(git_program())
+pub(crate) fn configured_code_repo_id(config: &MemoryConfig) -> String {
+    if config.repository_sources.is_empty()
+        && let Some(id) = config.code_refresh.keys().next()
+    {
+        return id.clone();
+    }
+    let remote = code_git()
         .args(["-C"])
         .arg(&config.repo_root)
         .args(["remote", "get-url", "origin"])
@@ -902,7 +940,12 @@ fn configured_code_repo_id(config: &MemoryConfig) -> String {
 }
 
 fn repo_id_from_remote_url(url: &str) -> Option<String> {
-    let trimmed = url.trim().trim_end_matches(".git").trim_end_matches('/');
+    let trimmed = url
+        .trim()
+        .split(['?', '#'])
+        .next()?
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
     let name = trimmed
         .rsplit(['/', ':'])
         .next()
@@ -3215,8 +3258,29 @@ pub fn code_index_target(
     Ok(Some((branch, commit)))
 }
 
+fn code_git() -> Command {
+    let mut command = Command::new(git_program());
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        command.env_remove(key);
+    }
+    command
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(["-c", "core.fsmonitor=", "-c", "core.hooksPath="]);
+    command
+}
+
 pub fn code_index_repository_is_git(config: &MemoryConfig) -> bool {
-    Command::new(git_program())
+    code_git()
         .args(["-C"])
         .arg(&config.repo_root)
         .args(["rev-parse", "--git-dir"])
@@ -3240,7 +3304,7 @@ pub fn index_code_repository_at(
     repo_id: &str,
     target: Option<(String, String)>,
 ) -> Result<CodeIndexReport, CodeGraphProjectionError> {
-    index_code_repository_at_checked(config, repo_id, target, false)
+    index_code_repository_at_checked(config, repo_id, target, false, None)
 }
 
 pub fn index_code_repository_at_current_target(
@@ -3248,7 +3312,18 @@ pub fn index_code_repository_at_current_target(
     repo_id: &str,
     target: Option<(String, String)>,
 ) -> Result<CodeIndexReport, CodeGraphProjectionError> {
-    index_code_repository_at_checked(config, repo_id, target, true)
+    index_code_repository_at_checked(config, repo_id, target, true, None)
+}
+
+/// The coordinator grants subsequent parse requests one at a time. A
+/// cancelled request drops all staged data and keeps the previous head.
+pub(crate) fn index_code_repository_in_batches(
+    config: &MemoryConfig,
+    repo_id: &str,
+    target: (String, String),
+    next_batch: &dyn Fn(usize) -> bool,
+) -> Result<CodeIndexReport, CodeGraphProjectionError> {
+    index_code_repository_at_checked(config, repo_id, Some(target), true, Some(next_batch))
 }
 
 fn index_code_repository_at_checked(
@@ -3256,6 +3331,7 @@ fn index_code_repository_at_checked(
     repo_id: &str,
     target: Option<(String, String)>,
     revalidate_target: bool,
+    next_batch: Option<&dyn Fn(usize) -> bool>,
 ) -> Result<CodeIndexReport, CodeGraphProjectionError> {
     if !config.enabled || !config.code_intel.enabled || !config.code_intel.ast.enabled {
         let indexed_at = Utc::now();
@@ -3300,6 +3376,13 @@ fn index_code_repository_at_checked(
         return Ok(report);
     };
     if revalidate_target {
+        if config
+            .code_refresh
+            .get(repo_id)
+            .is_some_and(CodeRefresh::superseded)
+        {
+            return Err(CodeGraphProjectionError::IndexUnavailable);
+        }
         let current_target = code_index_target(config)?;
         if current_target.as_ref() != Some(&(target_branch.clone(), commit_sha.clone())) {
             let mut report = code_graph_index_report(config, repo_id)?;
@@ -3317,7 +3400,7 @@ fn index_code_repository_at_checked(
 
     let paths = git_tree_paths(&config.repo_root, &commit_sha)?;
     let repo_prefix = git_repo_prefix(&config.repo_root)?;
-    let config_fingerprint = code_index_config_fingerprint(config);
+    let mut config_fingerprint = code_index_config_fingerprint(config, &repo_prefix);
 
     let view = connection.view(repo_id, "")?;
     let previous = (!view.observed.is_empty() && view.branch == target_branch).then(|| {
@@ -3337,14 +3420,22 @@ fn index_code_repository_at_checked(
         .map(|(revision, _, _)| {
             git_changed_tree_paths(&config.repo_root, revision, &commit_sha, &repo_prefix)
         })
-        .transpose()?
-        .unwrap_or_default();
+        .transpose();
+    // A shallow mirror after restart need not contain the old commit.
+    // Reparse if the diff cannot establish which paths are unchanged.
+    let can_compare = changed_paths.is_ok();
+    let changed_paths = changed_paths.ok().flatten().unwrap_or_default();
     let same_revision = previous
         .as_ref()
         .is_some_and(|(revision, _, _)| revision == &commit_sha);
-    let reuse_edge_limits = previous
-        .as_ref()
-        .is_some_and(|(_, _, fingerprint)| fingerprint == &config_fingerprint);
+    // File and byte limits affect eligibility, checked for each path.
+    // Changing them must not spend the new budget reparsing eligible files.
+    let parsing = code_parse_fingerprint(config, &repo_prefix);
+    let reuse_edge_limits = previous.as_ref().is_some_and(|(_, _, fingerprint)| {
+        fingerprint
+            .split_once('|')
+            .is_some_and(|(policy, _)| policy == parsing)
+    });
 
     let current_rows = CurrentCodeSnapshotRows::load(&connection, config, repo_id)?;
     let current_snapshot_paths = view.files.keys().cloned().collect::<Vec<_>>();
@@ -3491,15 +3582,24 @@ fn index_code_repository_at_checked(
                     && previous_file.query_pack_version == versions.query_pack
                     && !reuse_edge_limits
             });
-        let reusable_previous = if !same_revision && path_unchanged {
+        let previous_edges = view
+            .files
+            .get(&relative_display)
+            .and_then(|file| file.document.as_ref())
+            .map_or(0, |doc| doc.edges.len());
+        let reusable_previous = if can_compare && !same_revision && path_unchanged {
             previous_file
                 .filter(|previous_file| {
                     (previous_file.analyzed
+                        && previous_edges <= remaining_matches
+                        && (previous_file.skip_reason.is_none()
+                            || (remaining_matches == 0 && previous_edges == 0))
                         && reuse_edge_limits
                         && previous_file.language == language_id
                         && previous_file.parser_version == current_parser_version
                         && previous_file.query_pack_version == versions.query_pack)
                         || (!previous_file.analyzed
+                            && reuse_edge_limits
                             && previous_file.parser_version.is_empty()
                             && previous_file.query_pack_version.is_empty()
                             && previous_file.skip_reason.as_deref()
@@ -3533,6 +3633,7 @@ fn index_code_repository_at_checked(
             None
         };
         if let Some(previous_file) = reusable_previous {
+            remaining_matches = remaining_matches.saturating_sub(previous_edges);
             current_files.insert(relative_display.clone(), previous_file.clone());
             memberships.push(CodeSnapshotMembershipInput {
                 path: path.clone(),
@@ -3557,8 +3658,24 @@ fn index_code_repository_at_checked(
             }
             continue;
         }
+        if remaining_files == 0
+            && let Some(next_batch) = next_batch
+            && config.code_intel.ast.max_files_per_request > 0
+        {
+            // Each background batch has the same parse budget as a manual
+            // request. Keep all batches private until one atomic promotion.
+            if !next_batch(parsed_files) {
+                return Err(CodeGraphProjectionError::IndexUnavailable);
+            }
+            remaining_files = config.code_intel.ast.max_files_per_request;
+        }
         if remaining_files == 0 {
             let reason = "max files per request".to_string();
+            if config.code_intel.ast.max_files_per_request > 0
+                && !config_fingerprint.ends_with("|partial")
+            {
+                config_fingerprint.push_str("|partial");
+            }
             let content_sha256 = format!("git-blob:{blob_id}");
             skipped_files.push(format!("{relative_display}: {reason}"));
             let file = CodeSnapshotFile {
@@ -3669,6 +3786,14 @@ fn index_code_repository_at_checked(
             &mut remaining_matches,
             config.code_intel.ast.max_capture_bytes,
         );
+        let edge_limit = (remaining_matches == 0
+            && summary
+                .captures
+                .iter()
+                .filter(|capture| is_edge_capture(capture))
+                .nth(document.edges.len())
+                .is_some())
+        .then(|| "edge budget exhausted".to_owned());
         diagnostics.extend(summary.diagnostics.iter().map(|diagnostic| {
             format!(
                 "{relative_display}: {} at {}",
@@ -3683,7 +3808,7 @@ fn index_code_repository_at_checked(
                 parser_version: parser_version.clone(),
                 query_pack_version: query_pack_version.clone(),
                 analyzed: true,
-                skip_reason: None,
+                skip_reason: edge_limit.clone(),
             },
         );
         memberships.push(CodeSnapshotMembershipInput {
@@ -3693,7 +3818,7 @@ fn index_code_repository_at_checked(
             parser_version,
             query_pack_version,
             analyzed: true,
-            skip_reason: None,
+            skip_reason: edge_limit,
         });
         documents.push(document);
         if edge_limit_reparse {
@@ -3716,6 +3841,13 @@ fn index_code_repository_at_checked(
     }
 
     if revalidate_target {
+        if config
+            .code_refresh
+            .get(repo_id)
+            .is_some_and(CodeRefresh::superseded)
+        {
+            return Err(CodeGraphProjectionError::IndexUnavailable);
+        }
         let current_target = code_index_target(config)?;
         if current_target.as_ref() != Some(&(target_branch.clone(), commit_sha.clone())) {
             let mut report = code_graph_index_report(config, repo_id)?;
@@ -3742,10 +3874,9 @@ fn index_code_repository_at_checked(
         Some(&memberships),
         &target_branch,
         &config_fingerprint,
+        config.code_refresh.get(repo_id),
     )?;
 
-    let analyzed_documents = memberships.iter().filter(|file| file.analyzed).count();
-    let current_counts = code_index_counts_on(&connection, config, repo_id)?;
     drop(connection);
     stale_rows += persisted.stale_rows;
     Ok(CodeIndexReport {
@@ -3754,12 +3885,10 @@ fn index_code_repository_at_checked(
         status: CodeIndexStatus::Completed,
         head_revision: Some(commit_sha),
         parsed_files,
-        persisted_documents: analyzed_documents.max(current_counts.documents),
-        persisted_symbols: current_counts.symbols.max(persisted.persisted_symbols),
-        persisted_edges: current_counts.edges.max(persisted.persisted_edges),
-        persisted_diagnostics: current_counts
-            .diagnostics
-            .max(persisted.persisted_diagnostics),
+        persisted_documents: persisted.persisted_documents,
+        persisted_symbols: persisted.persisted_symbols,
+        persisted_edges: persisted.persisted_edges,
+        persisted_diagnostics: persisted.persisted_diagnostics,
         stale_rows,
         skipped_files,
         diagnostics,
@@ -3815,7 +3944,7 @@ fn validate_code_index_branch(
             "configured target branch is invalid".to_string(),
         ));
     }
-    let branch_check = Command::new(git_program())
+    let branch_check = code_git()
         .args(["check-ref-format", "--branch", branch])
         .output()
         .map_err(|source| {
@@ -3840,7 +3969,7 @@ fn git_target_commit(
         format!("refs/remotes/origin/{branch}"),
         format!("refs/heads/{branch}"),
     ] {
-        let output = Command::new(git_program())
+        let output = code_git()
             .args(["-C"])
             .arg(root)
             .args(["rev-parse", "--verify", "--quiet"])
@@ -3878,7 +4007,7 @@ fn git_tree_paths(
         } else {
             format!("{directory}/")
         };
-        let output = Command::new(git_program())
+        let output = code_git()
             .args(["-C"])
             .arg(root)
             .args(["ls-tree", "-z", "-l"])
@@ -3932,8 +4061,8 @@ fn git_tree_paths(
     Ok(entries)
 }
 
-fn git_repo_prefix(root: &Path) -> Result<PathBuf, CodeGraphProjectionError> {
-    let output = Command::new(git_program())
+pub(crate) fn git_repo_prefix(root: &Path) -> Result<PathBuf, CodeGraphProjectionError> {
+    let output = code_git()
         .args(["-C"])
         .arg(root)
         .args(["rev-parse", "--show-prefix"])
@@ -3949,9 +4078,18 @@ fn git_repo_prefix(root: &Path) -> Result<PathBuf, CodeGraphProjectionError> {
             "failed to resolve configured repository path".to_string(),
         ));
     }
-    Ok(PathBuf::from(
-        String::from_utf8_lossy(&output.stdout).trim(),
-    ))
+    let raw = std::str::from_utf8(&output.stdout).map_err(|_| {
+        CodeGraphProjectionError::InvalidRequest("invalid repository prefix encoding".into())
+    })?;
+    let prefix = PathBuf::from(raw.strip_suffix('\n').unwrap_or(raw));
+    if !prefix.components().all(
+        |c| matches!(c, std::path::Component::Normal(name) if !name.eq_ignore_ascii_case(".git")),
+    ) {
+        return Err(CodeGraphProjectionError::InvalidRequest(
+            "invalid repository prefix".into(),
+        ));
+    }
+    Ok(prefix)
 }
 
 fn git_changed_tree_paths(
@@ -3960,10 +4098,20 @@ fn git_changed_tree_paths(
     head: &str,
     repo_prefix: &Path,
 ) -> Result<BTreeSet<String>, CodeGraphProjectionError> {
-    let output = Command::new(git_program())
+    let output = code_git()
         .args(["-C"])
         .arg(root)
-        .args(["diff", "--name-only", "-z", base, head, "--", "."])
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+            base,
+            head,
+            "--",
+            ".",
+        ])
         .output()
         .map_err(|source| {
             CodeGraphProjectionError::Memory(MemoryError::ResolvePath {
@@ -4025,7 +4173,7 @@ impl GitBlobBatch {
             return Err(read_failed());
         }
         if self.process.is_none() {
-            let mut child = Command::new(git_program())
+            let mut child = code_git()
                 .args(["-C"])
                 .arg(&self.root)
                 .args(["cat-file", "--batch"])
@@ -4103,10 +4251,27 @@ impl Drop for GitBlobBatch {
     }
 }
 
-fn code_index_config_fingerprint(config: &MemoryConfig) -> String {
+fn code_parse_fingerprint(config: &MemoryConfig, prefix: &Path) -> String {
+    let mut fingerprint = format!(
+        "tree-v2:{}:{}:{}",
+        env!("CARGO_PKG_VERSION"),
+        config.code_intel.ast.max_matches_per_request,
+        config.code_intel.ast.max_capture_bytes,
+    );
+    // Identical relative paths in different subtrees can name different blobs.
+    if !prefix.as_os_str().is_empty() {
+        fingerprint.push(':');
+        fingerprint.push_str(&sha256_bytes_hex(prefix.as_os_str().as_encoded_bytes()));
+    }
+    fingerprint
+}
+
+fn code_index_config_fingerprint(config: &MemoryConfig, prefix: &Path) -> String {
     format!(
-        "edge-limits:{}:{}",
-        config.code_intel.ast.max_matches_per_request, config.code_intel.ast.max_capture_bytes
+        "{}|{}:{}",
+        code_parse_fingerprint(config, prefix),
+        config.code_intel.ast.max_files_per_request,
+        config.code_intel.ast.max_file_bytes,
     )
 }
 
@@ -4244,14 +4409,18 @@ fn code_index_document(
     }
 }
 
+fn is_edge_capture(capture: &CaptureRecord) -> bool {
+    matches!(
+        capture.capture_name.split('.').next(),
+        Some("reference" | "import" | "export" | "test")
+    )
+}
+
 fn code_index_edge_input(
     capture: &CaptureRecord,
     max_capture_bytes: usize,
 ) -> Option<CodeIntelEdgeInput> {
-    if !matches!(
-        capture.capture_name.split('.').next(),
-        Some("reference" | "import" | "export" | "test")
-    ) {
+    if !is_edge_capture(capture) {
         return None;
     }
     let end = capture
@@ -4397,8 +4566,6 @@ struct CodeRepoAccumulator {
     repo_id: String,
     paths: BTreeSet<String>,
     languages: BTreeSet<String>,
-    has_current: bool,
-    has_stale: bool,
     indexed_at: Option<DateTime<Utc>>,
     head_revision: Option<String>,
     worktree_dirty: bool,
@@ -4409,19 +4576,14 @@ struct CodeRepoAccumulator {
 impl CodeRepoAccumulator {
     fn into_summary(self) -> CodeRepoSummary {
         CodeRepoSummary {
+            revision: Default::default(),
             display_root: self.repo_id.clone(),
             repo_id: self.repo_id,
             languages: self.languages.into_iter().collect(),
             document_count: self.paths.len(),
             symbol_count: self.symbol_count,
             edge_count: self.edge_count,
-            freshness: if self.has_current {
-                CodeGraphFreshness::Current
-            } else if self.has_stale {
-                CodeGraphFreshness::Stale
-            } else {
-                CodeGraphFreshness::Unknown
-            },
+            freshness: CodeGraphFreshness::Unknown,
             indexed: self.indexed_at.is_some() || self.head_revision.is_some(),
             indexed_at: self.indexed_at,
             head_revision: self.head_revision,
@@ -5176,7 +5338,7 @@ fn parse_code_datetime(value: &str) -> Option<DateTime<Utc>> {
         .map(|value| value.with_timezone(&Utc))
 }
 
-fn code_graph_cursor(repo_id: &str, timestamp: DateTime<Utc>) -> StreamCursor {
+pub(crate) fn code_graph_cursor(repo_id: &str, timestamp: DateTime<Utc>) -> StreamCursor {
     StreamCursor::new(
         code_graph_sequence(timestamp),
         format!("code-graph:{repo_id}"),
@@ -6753,7 +6915,7 @@ mod code_graph_tests {
     }
 
     #[test]
-    fn target_index_reparses_unchanged_dirty_documents() {
+    fn target_index_preserves_the_clean_baseline_during_dirty_ingestion() {
         let repo = TempDir::new().expect("repository tempdir");
         fs::write(
             repo.path().join("WORKFLOW.md"),
@@ -6796,7 +6958,10 @@ mod code_graph_tests {
         );
         let report = index_code_repository(&config, "dirty-reuse-repo")
             .expect("unchanged dirty document should be reparsed");
-        assert!(report.parsed_files > 0);
+        assert_eq!(
+            report.parsed_files, 0,
+            "dirty ingestion leaves the baseline reusable"
+        );
         let connection = open_existing_index_read_only(&config)
             .expect("index should open")
             .expect("index should exist");
@@ -6907,6 +7072,11 @@ mod code_graph_tests {
         let mut config = MemoryConfig::load(repo.path(), None).expect("memory config");
         config.code_intel.ast.max_files_per_request = 1;
         let first = index_code_repository(&config, "limited-repo").expect("limited index");
+        assert!(
+            code_graph_repos(&config, false).expect("coverage").repos[0]
+                .revision
+                .coverage_limited
+        );
         assert_eq!(first.parsed_files, 1);
 
         git(
@@ -7131,6 +7301,11 @@ mod code_graph_tests {
         config.code_intel.ast.max_matches_per_request = 0;
         let second = index_code_repository(&config, "edge-limit-repo").expect("limited index");
         assert!(
+            code_graph_repos(&config, false).expect("coverage").repos[0]
+                .revision
+                .coverage_limited
+        );
+        assert!(
             first.parsed_files > 0,
             "first parsed {}",
             first.parsed_files
@@ -7164,6 +7339,11 @@ mod code_graph_tests {
         );
         config.code_intel.ast.max_matches_per_request = 100;
         let third = index_code_repository(&config, "edge-limit-repo").expect("raised index");
+        assert!(
+            !code_graph_repos(&config, false).expect("coverage").repos[0]
+                .revision
+                .coverage_limited
+        );
         assert!(third.parsed_files > 0);
         let connection = open_existing_index_read_only(&config)
             .expect("index should open")

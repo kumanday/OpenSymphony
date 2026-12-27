@@ -619,10 +619,12 @@ pub struct MemoryConfig {
     pub default_project_set_id: Option<String>,
     pub project_scope_ids: BTreeSet<String>,
     pub code_index_target_branch: Option<String>,
+    pub(crate) code_refresh: BTreeMap<String, CodeRefresh>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeIntelConfig {
+    pub auto_refresh: bool,
     pub enabled: bool,
     pub ast: AstCodeIntelConfig,
 }
@@ -753,6 +755,8 @@ struct MemoryConfigFile {
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct CodeIntelConfigFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_refresh: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1197,6 +1201,7 @@ include!("capture.rs");
 include!("query.rs");
 include!("graph.rs");
 include!("code_graph.rs");
+include!("code_refresh.rs");
 include!("capture_graph.rs");
 include!("refresh.rs");
 include!("code_store.rs");

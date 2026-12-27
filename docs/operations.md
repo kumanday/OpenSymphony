@@ -316,40 +316,39 @@ continuing the rest of its checks.
 
 ## 4.0 Code Graph repository indexing
 
-Trigger a target-branch repository snapshot through the gateway or desktop
-native mirror:
+Inspect the run's last committed graph and its latest target observation.
 
 ```bash
-curl -X POST http://127.0.0.1:2468/api/v1/code/repos/opensymphony/index
+curl -fsS http://127.0.0.1:2468/api/v1/code/repos
 ```
 
-The server reads the branch marker in `WORKFLOW.md` (default `develop`) and
-resolves the commit from `origin/<branch>` or the local branch. It reads Git
-objects without running repository code, applies the configured Tree-sitter
-limits, and writes immutable revision membership in bounded batches. Repeated
-indexing of a later commit reuses unchanged paths and records deletions without
-removing older revisions. Requests return an accepted report; inspect the event
-journal for progress and the terminal completion/failure event. Concurrent
-requests are serialized by the index writer.
+Compare `head_revision` and `indexed_branch` with `observed_target_revision`
+and `target_branch`. Check `target_checked_at`, `indexed_at` and
+`coverage_limited`. A current revision can still lack edges or oversized
+files. When `freshness` is `unknown`, the last good graph remains readable.
+A failed check retains the last observed SHA. Check `last_index_error`, the
+branch and noninteractive Git access. Automatic retries start after 15 seconds
+and back off to five minutes. A restart checks the target again.
 
-The operator-facing equivalent is the Code Graph empty state: select the
-configured repository and choose `Index repository`. It is safe to start from
-an empty `.opensymphony/memory/memory.lbug`; the repository row is exposed
-with zero counts until the job begins. `accepted` and `progress` reports show
-coverage, `failed` and `unavailable` reports show diagnostics with a retry
-action, and `code_graph_updated` causes the shell to refresh the baseline. If
-the event stream is silent during an accepted/progress job, the shell polls the
-repository summary and refreshes as soon as an indexed baseline is visible.
-The provenance strip should show the configured target revision and whether a
-view is baseline, workspace-composed, stale, truncated, or partially analyzed.
-
-For a production transport smoke, use the gateway endpoint rather than the
-fixture workbench:
+Use **Refresh index** or **Retry indexing** in the desktop, or submit a request
+using the repository ID from the list.
 
 ```bash
-curl http://127.0.0.1:2468/api/v1/code/repos
-curl -X POST http://127.0.0.1:2468/api/v1/code/repos/<repo-id>/index
-curl 'http://127.0.0.1:2468/api/v1/code/repos/<repo-id>/graph?mode=atlas'
+curl -fsS -X POST http://127.0.0.1:2468/api/v1/code/repos/opensymphony/index
+```
+
+`accepted` means the request is queued. Follow `code_index_progress` and
+`code_index_failed` or read the summary again. Wait for `index_status` to
+reach `idle` and verify the revision. A new snapshot produces
+`code_graph_updated` after commit. An unchanged verified target needs no
+new snapshot or update event.
+
+For offline recovery in the owning checkout, verify the local target ref
+first. The CLI prefers `origin/<branch>` over the local branch and uses the
+memory writer lock.
+
+```bash
+opensymphony memory index-code --repository opensymphony --branch develop
 ```
 
 ## 4.1 Subscription Credential Operations

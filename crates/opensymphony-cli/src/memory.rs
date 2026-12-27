@@ -1801,7 +1801,12 @@ async fn run_memory(args: MemoryArgs) -> Result<(), MemoryError> {
                     let err = |e: crate::opensymphony_memory::CodeGraphProjectionError| {
                         MemoryError::InvalidInput(e.to_string())
                     };
-                    crate::opensymphony_memory::check_refresh_remote(&config, &repository)?;
+                    // The single-checkout gateway uses the origin basename.
+                    // Preserve full locator checks for qualified identifiers.
+                    if git_remote_repository_slug(&config.repo_root).as_deref() != Some(&repository)
+                    {
+                        crate::opensymphony_memory::check_refresh_remote(&config, &repository)?;
+                    }
                     if branch.is_some() {
                         config.code_index_target_branch = branch;
                     }
@@ -2152,6 +2157,7 @@ fn reload_memory_config(config: &MemoryConfig) -> Result<MemoryConfig, MemoryErr
     evolved.default_project_set_id = config.default_project_set_id.clone();
     evolved.project_scope_ids = config.project_scope_ids.clone();
     evolved.code_index_target_branch = config.code_index_target_branch.clone();
+    evolved.code_refresh = config.code_refresh.clone();
     Ok(evolved)
 }
 
@@ -4130,7 +4136,7 @@ fn initialize_memory_coordination_lock(
     })
 }
 
-fn acquire_memory_writer_lock(
+pub(super) fn acquire_memory_writer_lock(
     config: &MemoryConfig,
 ) -> Result<MemoryCoordinationLock, MemoryError> {
     let coordination_root = memory_coordination_root(config);
@@ -4977,7 +4983,8 @@ async fn call_memory_tool_with_workspace(
             }))
         }
         "code.graph.context" => {
-            let graph_config = memory_config_for_code_graph_scope(config, &arguments)?;
+            let graph_config =
+                memory_config_for_code_graph_scope(&config.graph_read_config(), &arguments)?;
             call_code_graph_context_tool(
                 graph_config,
                 arguments.clone(),
@@ -5183,14 +5190,7 @@ async fn call_code_graph_context_tool(
     ast_mcp_tool_blocking("code.graph.context", move || {
         let repo_id = repository_scope_argument(&arguments)?
             .or_else(|| config.default_repository_id.clone())
-            .unwrap_or_else(|| {
-                config
-                    .repo_root
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("repo")
-                    .to_string()
-            });
+            .unwrap_or_else(|| crate::opensymphony_memory::configured_code_repo_id(&config));
         scope.repo = Some(repo_id.clone());
         let strict_checkout = checkout_generation.as_deref().is_some_and(|generation| {
             !generation.trim().is_empty()
@@ -7373,6 +7373,16 @@ fn memory_config_for_repository(
     };
     let mut resolved = config.clone();
     resolved.repo_root = source.root.clone();
+    if config
+        .code_refresh
+        .get(repository_id)
+        .is_some_and(|slot| slot.mirror_source.is_some())
+    {
+        resolved
+            .code_index_target_branch
+            .clone_from(&source.target_branch);
+        return Ok(resolved);
+    }
     let local_config = MemoryConfig::load(&source.root, None)?;
     resolved.enabled = local_config.enabled;
     resolved.code_intel = local_config.code_intel;

@@ -1849,7 +1849,7 @@ async fn get_code_repos(
     Query(params): Query<CodeReposQuery>,
 ) -> Result<Json<CodeRepoList>, (StatusCode, Json<serde_json::Value>)> {
     let config = configured_code_memory(&state)?;
-    code_graph_repos(config, params.include_stale.unwrap_or(false))
+    code_graph_repos(&config, params.include_stale.unwrap_or(false))
         .map(Json)
         .map_err(code_graph_error)
 }
@@ -1859,7 +1859,7 @@ async fn get_code_graph(
     AxumPath(repo_id): AxumPath<String>,
     Query(params): Query<CodeGraphQuery>,
 ) -> Result<Json<CodeGraphSnapshot>, (StatusCode, Json<serde_json::Value>)> {
-    let config = code_memory_for_graph_read(configured_code_memory(&state)?, &repo_id).await?;
+    let config = code_memory_for_graph_read(&configured_code_memory(&state)?, &repo_id).await?;
     let options = CodeGraphSnapshotOptions {
         mode: parse_code_graph_mode(params.mode.as_deref())?,
         path: params.path,
@@ -1878,7 +1878,7 @@ async fn get_code_symbol_detail(
     AxumPath((repo_id, symbol_key)): AxumPath<(String, String)>,
     Query(params): Query<CodeSymbolQuery>,
 ) -> Result<Json<CodeSymbolDetail>, (StatusCode, Json<serde_json::Value>)> {
-    let config = code_memory_for_graph_read(configured_code_memory(&state)?, &repo_id).await?;
+    let config = code_memory_for_graph_read(&configured_code_memory(&state)?, &repo_id).await?;
     let access = memory_graph_access(params.visibility.as_deref())?;
     code_graph_symbol_detail(
         &config,
@@ -1896,7 +1896,7 @@ async fn get_code_diff_overlay(
     AxumPath(repo_id): AxumPath<String>,
     Query(params): Query<CodeDiffQuery>,
 ) -> Result<Json<CodeDiffOverlay>, (StatusCode, Json<serde_json::Value>)> {
-    let config = code_memory_for_graph_read(configured_code_memory(&state)?, &repo_id).await?;
+    let config = code_memory_for_graph_read(&configured_code_memory(&state)?, &repo_id).await?;
     let base_revision = revision_param(params.base_revision, params.base, "base_revision")?;
     let head_revision = revision_param(params.head_revision, params.head, "head_revision")?;
     code_graph_diff_overlay(
@@ -1910,11 +1910,36 @@ async fn get_code_diff_overlay(
     .map_err(code_graph_error)
 }
 
+pub(crate) fn code_index_status(
+    repo_id: &str,
+    status: crate::opensymphony_gateway_schema::code_graph::CodeIndexStatus,
+    head_revision: Option<String>,
+    message: &str,
+) -> CodeIndexReport {
+    let indexed_at = Utc::now();
+    CodeIndexReport {
+        schema_version: SchemaVersion::v1(),
+        repo_id: repo_id.to_owned(),
+        status,
+        head_revision,
+        parsed_files: 0,
+        persisted_documents: 0,
+        persisted_symbols: 0,
+        persisted_edges: 0,
+        persisted_diagnostics: 0,
+        stale_rows: 0,
+        skipped_files: Vec::new(),
+        diagnostics: vec![message.into()],
+        cursor: crate::opensymphony_memory::code_graph_cursor(repo_id, indexed_at),
+        indexed_at,
+    }
+}
+
 async fn index_code_repo(
     State(state): State<GatewayState>,
     AxumPath(repo_id): AxumPath<String>,
 ) -> Result<Json<CodeIndexReport>, (StatusCode, Json<serde_json::Value>)> {
-    let config = configured_code_memory(&state)?.clone();
+    let config = configured_code_memory(&state)?;
     let config = code_memory_for_repository(config, &repo_id).await?;
     if !config.enabled || !config.code_intel.enabled || !config.code_intel.ast.enabled {
         let report = index_code_repository_at(&config, &repo_id, None).map_err(code_graph_error)?;
@@ -1928,6 +1953,32 @@ async fn index_code_repo(
                 )
             })?;
         return Ok(Json(report));
+    }
+    if !config.code_refresh.is_empty() {
+        let refresh = config.code_refresh.get(&repo_id).ok_or_else(|| {
+            code_graph_response(
+                StatusCode::BAD_REQUEST,
+                "unknown_repository",
+                "Unknown Code Graph repository",
+            )
+        })?;
+        let accepted = code_index_status(
+            &repo_id,
+            crate::opensymphony_gateway_schema::code_graph::CodeIndexStatus::Accepted,
+            None,
+            "Checking the integration branch",
+        );
+        append_code_index_status_event(&state.journal, &repo_id, &accepted)
+            .await
+            .map_err(|_| {
+                code_graph_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "event_journal_error",
+                    "Cannot journal index request",
+                )
+            })?;
+        refresh.request(true);
+        return Ok(Json(accepted));
     }
     let preflight_config = config.clone();
     let (target, repository_is_git) = tokio::task::spawn_blocking(move || {
@@ -2007,24 +2058,12 @@ async fn index_code_repo(
         return Ok(Json(report));
     };
 
-    let accepted = CodeIndexReport {
-        schema_version: SchemaVersion::v1(),
-        repo_id: repo_id.clone(),
-        status: crate::opensymphony_gateway_schema::code_graph::CodeIndexStatus::Accepted,
-        head_revision: Some(head_revision.clone()),
-        parsed_files: 0,
-        persisted_documents: 0,
-        persisted_symbols: 0,
-        persisted_edges: 0,
-        persisted_diagnostics: 0,
-        stale_rows: 0,
-        skipped_files: Vec::new(),
-        diagnostics: vec![format!("indexing target branch `{target_branch}`")],
-        cursor: code_graph_updated_event(&config, &repo_id, Some(head_revision.clone()))
-            .map_err(code_graph_error)?
-            .cursor,
-        indexed_at: Utc::now(),
-    };
+    let accepted = code_index_status(
+        &repo_id,
+        crate::opensymphony_gateway_schema::code_graph::CodeIndexStatus::Accepted,
+        Some(head_revision.clone()),
+        &format!("indexing target branch `{target_branch}`"),
+    );
     append_code_index_status_event(&state.journal, &repo_id, &accepted)
         .await
         .map_err(|_| {
@@ -2115,7 +2154,7 @@ async fn index_code_repo(
     Ok(Json(accepted))
 }
 
-async fn append_code_index_status_event(
+pub(crate) async fn append_code_index_status_event(
     journal: &InMemoryEventJournal,
     repo_id: &str,
     report: &CodeIndexReport,
@@ -2156,7 +2195,7 @@ async fn append_code_index_status_event(
         .map_err(|error| format!("{error:?}"))
 }
 
-async fn append_code_graph_updated_event(
+pub(crate) async fn append_code_graph_updated_event(
     journal: &InMemoryEventJournal,
     config: &MemoryConfig,
     repo_id: &str,
@@ -2315,7 +2354,7 @@ async fn get_run_code_diff_overlay(
     AxumPath(run_id): AxumPath<String>,
     Query(params): Query<RunCodeDiffOverlayQuery>,
 ) -> Result<Json<CodeDiffOverlay>, (StatusCode, Json<serde_json::Value>)> {
-    let config = configured_code_memory(&state)?.clone();
+    let config = configured_code_memory(&state)?;
     let envelope = state.store.current().await;
     let issue = find_issue_snapshot(&envelope, &run_id).ok_or_else(|| {
         code_graph_response(StatusCode::NOT_FOUND, "run_not_found", "run not found")
@@ -2330,7 +2369,7 @@ async fn get_run_code_diff_overlay(
     let repo_id = run_repository_id(
         params.repo_id,
         &workspace_path,
-        state.memory_config.as_ref(),
+        Some(&config),
         issue.repository_binding.as_ref(),
     )
     .await?
@@ -2377,7 +2416,7 @@ async fn get_run_code_graph(
     AxumPath(run_id): AxumPath<String>,
     Query(params): Query<CodeGraphQuery>,
 ) -> Result<Json<CodeGraphSnapshot>, (StatusCode, Json<serde_json::Value>)> {
-    let config = configured_code_memory(&state)?.clone();
+    let config = configured_code_memory(&state)?;
     let envelope = state.store.current().await;
     let issue = find_issue_snapshot(&envelope, &run_id).ok_or_else(|| {
         code_graph_response(StatusCode::NOT_FOUND, "run_not_found", "run not found")
@@ -2392,7 +2431,7 @@ async fn get_run_code_graph(
     let repo_id = run_repository_id(
         params.repo_id,
         &workspace_path,
-        state.memory_config.as_ref(),
+        Some(&config),
         issue.repository_binding.as_ref(),
     )
     .await?
@@ -2721,14 +2760,18 @@ fn repo_id_from_remote_url(url: &str) -> Option<String> {
 
 fn configured_code_memory(
     state: &GatewayState,
-) -> Result<&MemoryConfig, (StatusCode, Json<serde_json::Value>)> {
-    state.memory_config.as_ref().ok_or_else(|| {
-        code_graph_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "memory_not_configured",
-            "code graph endpoints require a configured memory catalog",
-        )
-    })
+) -> Result<MemoryConfig, (StatusCode, Json<serde_json::Value>)> {
+    state
+        .memory_config
+        .as_ref()
+        .map(MemoryConfig::graph_read_config)
+        .ok_or_else(|| {
+            code_graph_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "memory_not_configured",
+                "code graph endpoints require a configured memory catalog",
+            )
+        })
 }
 
 async fn code_memory_for_repository(
@@ -2738,6 +2781,13 @@ async fn code_memory_for_repository(
     if let Some(source) = config.repository_sources.get(repo_id) {
         config.repo_root = source.root.clone();
         config.code_index_target_branch = source.target_branch.clone();
+        if config
+            .code_refresh
+            .get(repo_id)
+            .is_some_and(|slot| slot.mirror_source.is_some())
+        {
+            return Ok(config);
+        }
         let root = source.root.clone();
         let local_config = tokio::task::spawn_blocking(move || MemoryConfig::load(&root, None))
             .await

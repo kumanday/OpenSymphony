@@ -79,6 +79,7 @@ impl MemoryConfig {
         Ok(Self {
             enabled: parsed.enabled.unwrap_or(true),
             code_intel: CodeIntelConfig {
+                auto_refresh: code_intel.auto_refresh.unwrap_or(true),
                 enabled: code_intel.enabled.unwrap_or(true),
                 ast: AstCodeIntelConfig {
                     enabled: ast.enabled.unwrap_or(true),
@@ -121,6 +122,7 @@ impl MemoryConfig {
             default_project_set_id: None,
             project_scope_ids: BTreeSet::new(),
             code_index_target_branch: None,
+            code_refresh: BTreeMap::new(),
         })
     }
 
@@ -252,6 +254,7 @@ fn write_memory_config(config: &MemoryConfig) -> Result<(), MemoryError> {
     let file = MemoryConfigFile {
         enabled: Some(config.enabled),
         code_intel: Some(CodeIntelConfigFile {
+            auto_refresh: Some(config.code_intel.auto_refresh),
             enabled: Some(config.code_intel.enabled),
             ast: Some(AstCodeIntelConfigFile {
                 enabled: Some(config.code_intel.ast.enabled),
@@ -315,6 +318,7 @@ fn render_memory_init_config(repo_root: &Path) -> Result<String, MemoryError> {
     }
     let config = MemoryConfigFile {
         code_intel: Some(CodeIntelConfigFile {
+            auto_refresh: None,
             enabled: Some(true),
             ast: Some(AstCodeIntelConfigFile {
                 enabled: Some(true),

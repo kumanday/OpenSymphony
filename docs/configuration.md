@@ -364,11 +364,17 @@ opensymphony update --target-branch release/next
 opensymphony update --target-branch release/next --code-review openhands
 ```
 
-The target-branch marker is also the source of truth for persistent Code Graph
-indexing. `POST /api/v1/code/repos/{repo_id}/index` and
-`code_index_repo` resolve that branch server-side; they do not accept a client
-path. If the marker is absent, the indexer uses `develop`. Ensure the selected
-branch is available as `origin/<branch>` or a local branch before indexing.
+Code Graph maintenance uses the routed repository's target branch. Single
+checkouts use `tracker.github_target_branch` when set, then the `Target branch`
+marker in `WORKFLOW.md`, then `develop`. The run uses the configured checkout
+credential for each routed repository. Single checkouts use the operator's
+noninteractive Git access to `origin`.
+
+Memory, code intelligence and AST indexing must all be enabled. To retain
+manual indexing and turn off automatic refresh, set `code_intel.auto_refresh`
+to `false` in the repository memory YAML. It defaults to `true`. The run
+rereads repository policy during reconciliation. Restart the run for routing
+or process environment changes. See [Code Graph operations](operations.md#40-code-graph-repository-indexing).
 
 The template repository is still the upstream source of those starter assets,
 but it is an implementation detail of `opensymphony init`, not a required

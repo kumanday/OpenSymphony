@@ -446,6 +446,7 @@ pub(super) struct RuntimeTrackerBackend {
     client: LinearClient,
     github: GitHubReads,
     observers: BTreeMap<String, GitHubObserver>,
+    pub(super) code_refresh: BTreeMap<String, crate::opensymphony_memory::CodeRefresh>,
     github_blocked_until: HashMap<(String, String), TimestampMs>,
     // Observation only. Never participates in checkout, routing, or merge evidence.
     legacy_watch: Option<CheckoutRepository>,
@@ -737,6 +738,7 @@ pub(super) fn build_tracker_backend(
     Ok(RuntimeTrackerBackend {
         client: build_linear_client(workflow, oauth)?,
         observers: BTreeMap::new(),
+        code_refresh: BTreeMap::new(),
         legacy_watch: None,
         github_credential_env: workflow.config.tracker.github_credential_env.clone(),
         github_target_branch: workflow.config.tracker.github_target_branch.clone(),
@@ -2013,6 +2015,14 @@ impl RuntimeTrackerBackend {
             (true, false)
         };
         let merged = pull.merged_at.is_some();
+        if merged {
+            super::code_refresh::merged(
+                &self.code_refresh,
+                repository,
+                &pull.base.ref_name,
+                pull.number,
+            );
+        }
         let target_contains_merge_result = if merged {
             self.github_merge_commit_reachable(
                 &api_root,
@@ -2168,6 +2178,9 @@ impl GitHubReads {
                 return observed;
             }
         };
+        if pull.merged_at.is_some() {
+            observed.merged_into = Some(pull.base.ref_name.clone());
+        }
         let ended = match (pull.merged_at.as_deref(), pull.closed_at.as_deref()) {
             (Some(at), _) => Some((
                 ExternalEventKind::PullRequestMerged,
@@ -2475,6 +2488,14 @@ impl RuntimeTrackerBackend {
                 expected_head_branch,
                 issue_identifier,
             );
+        if compatible && pull_request.merged_at.is_some() {
+            super::code_refresh::merged(
+                &self.code_refresh,
+                repository,
+                &pull_request.base.ref_name,
+                pull_request.number,
+            );
+        }
         let merge_method_satisfied = if compatible && pull_request.merged_at.is_some() {
             let Some(satisfied) = self
                 .github_merge_method_satisfied(
@@ -3517,6 +3538,7 @@ type ObservablePullRequests<'a> = (
 /// What one pull request shows, and what could not be read.
 #[derive(Debug, Default)]
 struct PullRequestObservation {
+    merged_into: Option<String>,
     events: Vec<ExternalEvent>,
     checks: Watch,
     reviews: Watch,

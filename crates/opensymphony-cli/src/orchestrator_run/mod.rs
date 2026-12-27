@@ -1,4 +1,5 @@
 pub(crate) mod backends;
+mod code_refresh;
 pub(super) mod config;
 mod snapshot;
 
@@ -1209,7 +1210,42 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
         );
     }
 
-    let mut memory_server = start_runtime_memory_server(&runtime).await?;
+    let gateway_journal = InMemoryEventJournal::new(10_000, 256);
+    let gateway_broker = StreamBroker::new(gateway_journal.clone());
+    let mut gateway_memory_config = if runtime.memory.server.is_some()
+        || runtime.memory.auto_capture
+        || runtime
+            .target_repo
+            .join(crate::opensymphony_memory::DEFAULT_PRIVATE_MEMORY_CONFIG_FILE)
+            .exists()
+        || runtime
+            .target_repo
+            .join(crate::opensymphony_memory::DEFAULT_MEMORY_CONFIG_FILE)
+            .is_file()
+        || runtime
+            .target_repo
+            .join(crate::opensymphony_memory::FALLBACK_PRIVATE_MEMORY_CONFIG_FILE)
+            .is_file()
+        || runtime.memory_catalog_root.is_some()
+    {
+        Some(load_runtime_memory_config(&runtime)?)
+    } else {
+        None
+    };
+    let mut maintenance = gateway_memory_config.as_mut().map(|config| {
+        code_refresh::Maintenance::prepare(
+            config,
+            &runtime,
+            &mut tracker,
+            workspace_manager.clone(),
+            gateway_journal.clone(),
+        )
+    });
+    let mut memory_server =
+        start_runtime_memory_server(&runtime, gateway_memory_config.as_ref()).await?;
+    if let Some(maintenance) = maintenance.as_mut() {
+        maintenance.start();
+    }
     if let Some(server) = &memory_server {
         workspace = workspace.with_scope_grants(Some(server.scope_grant_registry()));
     }
@@ -1344,13 +1380,6 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
     let listener = TcpListener::bind(runtime.bind)
         .await
         .map_err(RunCommandError::BindListener)?;
-    let gateway_journal = InMemoryEventJournal::new(10_000, 256);
-    let gateway_broker = StreamBroker::new(gateway_journal.clone());
-    let gateway_memory_config = if runtime.memory.server.is_some() || runtime.memory.auto_capture {
-        Some(load_runtime_memory_config(&runtime)?)
-    } else {
-        None
-    };
     let server_memory_config = if runtime.memory.server.is_some() {
         gateway_memory_config.clone()
     } else {
@@ -1692,6 +1721,7 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
     if let Some(observer) = dispatch_log {
         observer.abort();
     }
+    drop(maintenance);
     server_task.abort();
     shutdown_task.abort();
     shutdown_memory_server(&mut memory_server).await?;
@@ -1927,11 +1957,12 @@ pub(super) struct RuntimeMemoryEnv {
 
 async fn start_runtime_memory_server(
     runtime: &RunRuntimeConfig,
+    memory: Option<&crate::opensymphony_memory::MemoryConfig>,
 ) -> Result<Option<super::memory::MemoryServerHandle>, RunCommandError> {
     let Some(server) = runtime.memory.server.as_ref() else {
         return Ok(None);
     };
-    let config = load_runtime_memory_config(runtime)?;
+    let config = memory.expect("memory server has a runtime catalog").clone();
     let configured_bind = server.bind;
     let selected_bind = resolve_runtime_memory_server_bind(
         &runtime.workflow.config.workspace.root,
@@ -2061,6 +2092,9 @@ fn load_runtime_memory_config(
     runtime: &RunRuntimeConfig,
 ) -> Result<crate::opensymphony_memory::MemoryConfig, crate::opensymphony_memory::MemoryError> {
     let mut config = crate::opensymphony_memory::MemoryConfig::load(&runtime.target_repo, None)?;
+    config
+        .code_index_target_branch
+        .clone_from(&runtime.workflow.config.tracker.github_target_branch);
     if let Some(memory_root) = runtime.memory_catalog_root.as_ref() {
         config.memory_root = memory_root.clone();
         config.index_path = memory_root.join(crate::opensymphony_memory::DEFAULT_INDEX_FILE_NAME);

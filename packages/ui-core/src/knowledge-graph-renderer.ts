@@ -138,7 +138,8 @@ export function renderCodeGraphSurface(surface: CodeGraphSurface): string {
   const { snapshot, state } = surface;
   const selectedRepo = state.repos?.repos.find((repo) => repo.repo_id === state.repoId) ?? null;
   const indexReport = state.indexReport?.repo_id === state.repoId ? state.indexReport : null;
-  const indexing = state.indexing || indexReport?.status === "accepted" || indexReport?.status === "progress";
+  const indexing = state.indexing || indexReport?.status === "accepted" || indexReport?.status === "progress"
+    || selectedRepo?.index_status === "queued" || selectedRepo?.index_status === "indexing";
   const diffOverlay = state.mode === "diff" && state.diffOverlay
     ? normalizeCodeDiffOverlay(state.diffOverlay)
     : null;
@@ -152,7 +153,7 @@ export function renderCodeGraphSurface(surface: CodeGraphSurface): string {
   };
   const hasTruncation = truncation.nodes_dropped > 0 || truncation.edges_dropped > 0;
   const hasPartialCoverage = Boolean(
-    indexReport?.skipped_files.length
+    (selectedRepo?.coverage_limited ?? indexReport?.skipped_files.length)
       || diffOverlay?.unanalyzed_files.length,
   );
   const repositoryHasNoBaseline = !selectedRepo
@@ -184,7 +185,8 @@ export function renderCodeGraphSurface(surface: CodeGraphSurface): string {
             `<button type="button" class="${state.mode === mode ? "is-selected" : ""}" data-code-mode="${mode}"${(mode === "diff" && diffUnavailable) || emptySnapshot ? " disabled" : ""}>${mode[0].toUpperCase()}${mode.slice(1)}</button>`).join("")}
         </div>
         ${narrowed ? `<button type="button" class="os-icon-button os-kg-reset" data-code-reset data-testid="code-graph-reset">Show full graph</button>` : ""}
-        <span class="os-kg-status" data-testid="code-graph-status">${escapeHtml(indexing ? "Indexing repository…" : state.layoutStatus === "failed" ? state.layoutError ?? "Unavailable" : state.stale ? "Refreshing" : state.layoutStatus === "ready" ? "Ready" : "Idle")}</span>
+        ${emptySnapshot ? "" : `<button type="button" data-code-index${indexing ? " disabled" : ""}>${selectedRepo?.index_status === "failed" || state.indexError ? "Retry indexing" : "Refresh index"}</button>`}
+        <span class="os-kg-status" data-testid="code-graph-status">${escapeHtml(indexing ? "Indexing repository…" : selectedRepo?.index_status === "failed" ? "Indexing failed" : state.layoutStatus === "failed" ? state.layoutError ?? "Unavailable" : state.stale ? "Refreshing" : state.layoutStatus === "ready" ? "Ready" : "Idle")}</span>
       </div>
       ${renderCodeGraphProvenance(surface, hasTruncation, hasPartialCoverage)}
       ${emptySnapshot ? renderCodeGraphIndexState(surface) : renderCodeGraphFilters(surface)}
@@ -212,18 +214,35 @@ function renderCodeGraphProvenance(
 ): string {
   const { state } = surface;
   const repo = state.repos?.repos.find((candidate) => candidate.repo_id === state.repoId);
-  const revision = state.indexReport?.head_revision
+  const short = (sha?: string | null) => sha && /^[0-9a-f]{40,64}$/i.test(sha) ? sha.slice(0, 8) : sha;
+  const revision = repo?.observed_target_revision
+    ?? state.indexReport?.head_revision
     ?? state.headRevision
-    ?? repo?.head_revision
+    ?? (repo?.index_status ? "Unverified" : repo?.head_revision)
     ?? "Not indexed";
+  const indexed = [repo?.indexed_branch, short(repo?.head_revision)].filter(Boolean).join(" ") || "Not indexed";
+  const updating = repo?.index_status === "checking" || repo?.index_status === "queued" || repo?.index_status === "indexing";
+  const progress = state.indexReport?.status === "progress" ? state.indexReport.parsed_files : 0;
+  const message = updating
+    ? progress ? `${progress.toLocaleString("en-US")} files parsed` : null
+    : repo?.last_index_error ?? state.indexError ?? (repo?.freshness === "stale"
+      ? "The graph differs from the integration branch. Refresh the index."
+      : repo?.freshness === "unknown" && repo.indexed && repo.index_status !== "disabled"
+        ? "Target unverified. Check repository access." : null);
   const statuses = [
     state.runId ? "Workspace-composed" : "Baseline",
+    repo?.freshness,
+    repo?.index_status,
     state.stale ? "Stale" : null,
     hasTruncation ? "Truncated" : null,
     hasPartialCoverage ? "Partial coverage" : null,
   ].filter((value): value is string => Boolean(value));
   return `<dl class="os-code-provenance" data-testid="code-graph-provenance">
-    <div><dt>Target revision</dt><dd data-testid="code-graph-target-revision">${escapeHtml(revision)}</dd></div>
+    <div><dt>Indexed</dt><dd>${escapeHtml(indexed)}</dd></div>
+    <div><dt>Target revision</dt><dd data-testid="code-graph-target-revision">${escapeHtml([repo?.target_branch, short(revision)].filter(Boolean).join(" "))}</dd></div>
+    ${repo?.indexed_at ? `<div><dt>Indexed at</dt><dd>${escapeHtml(repo.indexed_at)}</dd></div>` : ""}
+    ${message ? `<div role="status"><dt>Index</dt><dd>${escapeHtml(message)}</dd></div>` : ""}
+    ${state.selectionNotice ? `<div role="status"><dt>Selection</dt><dd>${escapeHtml(state.selectionNotice)}</dd></div>` : ""}
     <div><dt>View</dt><dd data-testid="code-graph-view-provenance">${escapeHtml(statuses.join(" · "))}</dd></div>
   </dl>`;
 }
@@ -233,7 +252,7 @@ function renderCodeGraphIndexState(surface: CodeGraphSurface): string {
   const report = state.indexReport?.repo_id === state.repoId ? state.indexReport : null;
   const repo = state.repos?.repos.find((candidate) => candidate.repo_id === state.repoId);
   const repoLabel = repo?.display_root ?? state.repoId ?? "configured repository";
-  const running = state.indexing || report?.status === "accepted" || report?.status === "progress";
+  const running = repo?.index_status === "indexing" || repo?.index_status === "queued" || state.indexing || report?.status === "accepted" || report?.status === "progress";
   const failed = report?.status === "failed" || report?.status === "unavailable" || Boolean(state.indexError);
   const coverage = report
     ? `${report.parsed_files.toLocaleString("en-US")} files parsed · ${report.persisted_documents.toLocaleString("en-US")} documents · ${report.persisted_symbols.toLocaleString("en-US")} symbols · ${report.persisted_edges.toLocaleString("en-US")} edges`

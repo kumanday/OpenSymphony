@@ -236,7 +236,13 @@ opensymphony://code/<repoId>/diff/<baseRevision>/<headRevision>
 `OpenSymphonyAppHandle.openCodeDeepLink(url)` restores mode, target, filters,
 depth, revisions, and layout seed. The desktop and web boot paths accept
 `?code=<deep-link>` alongside `?fixtures`; `code_graph_updated` refreshes the
-active snapshot without clearing camera, drag overrides, or selection.
+active snapshot while retaining the camera, drag overrides, filters and surviving
+selections. The shell rereads repository summaries on live refresh and reconnect
+to recover missed events. If a symbol disappears, the view explains the change.
+The provenance strip distinguishes the indexed branch, revision and time from
+the observed target. **Refresh index** and **Retry indexing** submit the same
+background request as the gateway. The last committed graph remains available
+during indexing and provider outages.
 
 Code Graph hardening uses the same fixture workbench for web and desktop. The
 scale tiers are edge-heavy (500/2K, 5K/20K, and 20K/80K nodes/edges), while the
