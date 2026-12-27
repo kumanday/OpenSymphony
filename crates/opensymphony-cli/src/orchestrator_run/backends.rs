@@ -20013,6 +20013,45 @@ exit 64
         }
     }
 
+    // The first tick can return while the workspace baseline is still being
+    // read. Drive startup only until dispatch. From then on the tests must
+    // receive ACP notifications without another scheduler tick.
+    async fn dispatch_operator_worker(
+        scheduler: &mut crate::opensymphony_orchestrator::Scheduler<
+            OperatorTracker,
+            RuntimeWorkspaceBackend,
+            RuntimeWorkerBackend,
+        >,
+        observed_at: &mut u64,
+    ) -> crate::opensymphony_domain::OrchestratorSnapshot {
+        use crate::opensymphony_domain::SchedulerStatus;
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                *observed_at = now_timestamp().as_u64();
+                let snapshot = scheduler
+                    .tick(TimestampMs::new(*observed_at))
+                    .await
+                    .expect("dispatch ACP worker");
+                let [issue] = snapshot.issues.as_slice() else {
+                    panic!("expected one ACP issue");
+                };
+                match issue.runtime.state {
+                    SchedulerStatus::Running => return snapshot,
+                    SchedulerStatus::Unclaimed if issue.wait.is_none() => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    state => panic!(
+                        "unexpected ACP startup state: {state:?}, wait: {:?}",
+                        issue.wait
+                    ),
+                }
+            }
+        })
+        .await
+        .expect("ACP worker did not start after workspace preparation")
+    }
+
     #[test]
     fn acp_production_scheduler_gateway_to_native_rpc_round_trip() {
         std::thread::Builder::new()
@@ -20086,11 +20125,7 @@ exit 64
         let server = tokio::spawn(async move { gateway.serve(listener).await.expect("gateway") });
         let client = reqwest::Client::new();
 
-        observed_at += 1000;
-        let dispatched = scheduler
-            .tick(TimestampMs::new(observed_at))
-            .await
-            .expect("initial tracker dispatch");
+        let dispatched = dispatch_operator_worker(&mut scheduler, &mut observed_at).await;
         store.publish(project(&dispatched)).await;
 
         for (kind, action_kind, answer_fields) in [
@@ -20304,10 +20339,7 @@ exit 64
             config,
         );
         let mut observed_at = now_timestamp().as_u64();
-        scheduler
-            .tick(TimestampMs::new(observed_at))
-            .await
-            .expect("dispatch ACP worker");
+        dispatch_operator_worker(&mut scheduler, &mut observed_at).await;
         for _ in 0..10 {
             timeout(Duration::from_secs(5), notify.notified())
                 .await
