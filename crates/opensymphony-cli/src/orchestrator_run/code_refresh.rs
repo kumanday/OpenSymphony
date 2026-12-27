@@ -9,7 +9,8 @@ use crate::{
     opensymphony_gateway_schema::code_graph::{CodeIndexStatus, CodeRefreshStatus as Status},
     opensymphony_memory::{
         CodeRefresh, MemoryConfig, MemoryRepositorySource, code_index_branch_for_config,
-        code_target_indexed, configured_code_repo_id, index_code_repository_in_batches,
+        code_target_indexed, configured_code_repo_id, git_repo_prefix,
+        index_code_repository_in_batches,
     },
     opensymphony_workspace::{CheckoutRepository, WorkspaceManager},
 };
@@ -269,16 +270,24 @@ impl RepositoryRefresh {
             state.status.last_index_error = None;
         }
         config.code_index_target_branch = Some(branch.clone());
-        config.repo_root = mirror.path().to_owned();
         let target = (branch, sha.clone());
         let id = self.id.clone();
+        let mirror_root = mirror.path().to_owned();
         let (config, target, already_indexed) = tokio::task::spawn_blocking(move || {
-            let indexed = code_target_indexed(&config, &id, &target.0, &target.1);
-            (config, target, indexed)
+            // Reproduce Git's working-directory scope without checking out files.
+            // A checkout-free route already uses the initialized mirror root.
+            let prefix = git_repo_prefix(&config.repo_root)
+                .map_err(|_| "Cannot resolve the configured Code Graph source directory.")?;
+            config.repo_root = mirror_root.join(&prefix);
+            std::fs::create_dir_all(&config.repo_root)
+                .map_err(|_| "Cannot prepare the scoped Code Graph mirror.")?;
+            let indexed = code_target_indexed(&config, &id, &target.0, &target.1, &prefix)
+                .map_err(|_| "Cannot read the Code Graph catalog.")?;
+            Ok::<_, &'static str>((config, target, indexed))
         })
         .await
-        .map_err(|_| "Cannot check Code Graph coverage.")?;
-        if already_indexed.map_err(|_| "Cannot read the Code Graph catalog.")? {
+        .map_err(|_| "Cannot check Code Graph coverage.")??;
+        if already_indexed {
             if self.slot.superseded() {
                 return Ok(());
             }
@@ -452,6 +461,103 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn mirror_keeps_subdirectory_scope_across_changes_and_same_tip_reconfiguration() {
+        let root = tempfile::tempdir().expect("fixture");
+        let mut worker = fixture(root.path(), "demo", "develop");
+        let local = worker.config.repo_root.clone();
+        let remote = root.path().join("demo");
+        for name in ["configured", "sibling"] {
+            fs::create_dir_all(local.join(name)).expect("configured directory");
+            fs::create_dir_all(remote.join(name).join("src")).expect("remote directory");
+            fs::write(
+                remote.join(name).join("src/lib.rs"),
+                format!("pub fn {name}() {{}}"),
+            )
+            .expect("remote source");
+        }
+        let first = commit(&remote, "pub fn outside() {}");
+        let context = |config: &MemoryConfig, symbol: &str| {
+            code_graph_context(
+                config,
+                CodeGraphContextQuery {
+                    repo_id: "demo".into(),
+                    path: Some("src/lib.rs".into()),
+                    query: None,
+                    symbol: Some(symbol.into()),
+                    depth: 0,
+                    limit: 5,
+                },
+                None,
+            )
+            .expect("source-relative context")
+        };
+
+        worker.config.repo_root = local.join("configured");
+        worker.reconcile(false).await.expect("index subtree");
+        let summary = code_graph_repos(&worker.config, false)
+            .expect("summary")
+            .repos
+            .remove(0);
+        assert_eq!(summary.document_count, 1);
+        assert_eq!(
+            context(&worker.config, "configured")["evidence"][0]["path"],
+            "src/lib.rs"
+        );
+        worker.reconcile(false).await.expect("unchanged scope");
+        assert_eq!(updates(&worker.journal).await, std::slice::from_ref(&first));
+
+        fs::write(remote.join("configured/src/lib.rs"), "pub fn changed() {}")
+            .expect("edit subtree");
+        let second = commit(&remote, "pub fn outside() {}");
+        worker.reconcile(false).await.expect("incremental refresh");
+        assert_eq!(
+            context(&worker.config, "changed")["evidence"][0]["name"],
+            "changed"
+        );
+
+        worker.config.repo_root = local.join("sibling");
+        worker
+            .reconcile(false)
+            .await
+            .expect("change subtree at same SHA");
+        assert_eq!(
+            context(&worker.config, "sibling")["evidence"][0]["name"],
+            "sibling"
+        );
+        assert_eq!(
+            context(&worker.config, "changed")["evidence"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            updates(&worker.journal).await,
+            [first, second.clone(), second]
+        );
+    }
+
+    #[tokio::test]
+    async fn relative_origin_uses_checkout_top_level_for_automatic_and_manual_refresh() {
+        let root = tempfile::tempdir().expect("fixture");
+        let mut worker = fixture(root.path(), "upstream.git", "main");
+        let remote = root.path().join("upstream.git");
+        let local = worker.config.repo_root.clone();
+        git(&local, &["remote", "set-url", "origin", "../upstream.git"]);
+        let head = git(&local, &["rev-parse", "HEAD"]);
+        worker.reconcile(false).await.expect("automatic refresh");
+        worker.config.repo_root = local.join("nested");
+        fs::create_dir_all(&worker.config.repo_root).expect("local subtree");
+        fs::create_dir_all(remote.join("nested")).expect("remote subtree");
+        fs::write(remote.join("nested/lib.rs"), "fn inside() {}").expect("nested file");
+        let next = commit(&remote, "fn outside() {}");
+        worker.reconcile(true).await.expect("manual refresh");
+        assert_eq!(updates(&worker.journal).await, [head.clone(), next]);
+        assert_eq!(git(&local, &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            git(&local, &["remote", "get-url", "origin"]),
+            "../upstream.git"
+        );
     }
 
     #[tokio::test]

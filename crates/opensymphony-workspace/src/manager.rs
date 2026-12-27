@@ -1730,6 +1730,21 @@ impl WorkspaceManager {
         {
             return Err("Configure one credential-free repository remote.");
         }
+        // Git resolves a checkout's relative origin from the worktree top
+        // level, even when the configured source is a nested directory.
+        let remote = if repository.is_none() && relative_git_remote(&remote) {
+            let top = self
+                .git(source, &["rev-parse", "--show-toplevel"])
+                .await
+                .map_err(|_| "Cannot resolve the checkout root for the relative origin.")?;
+            Path::new(&top)
+                .join(remote)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "Cannot resolve the relative origin path.")?
+        } else {
+            remote
+        };
         if !mirror.join(".git").exists() {
             self.git_with_isolated_hooks_and_global_config(
                 mirror,
@@ -7563,6 +7578,16 @@ fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+fn relative_git_remote(remote: &str) -> bool {
+    // A colon before the first slash denotes a transport URL or SCP
+    // shorthand. A colon after a slash can be part of a local filename.
+    Path::new(remote).is_relative()
+        && !remote
+            .split('/')
+            .next()
+            .is_some_and(|part| part.contains(':'))
+}
+
 fn code_fetch_diagnostic(error: &str) -> &'static str {
     let detail = error.to_ascii_lowercase();
     if detail.contains("rate limit") || detail.contains("429") {
@@ -8915,6 +8940,22 @@ mod tests {
             !hook_marker.exists(),
             "default checkout hooks must be disabled on the Git command itself"
         );
+    }
+
+    #[test]
+    fn relative_origins_exclude_transport_urls_and_scp_shorthand() {
+        for remote in ["../upstream.git", "./team:project", "local.git"] {
+            assert!(super::relative_git_remote(remote), "{remote}");
+        }
+        for remote in [
+            "https://example.test/team/repo",
+            "ssh://git@example.test/repo",
+            "git@example.test:team/repo",
+            "host:team/repo",
+            "file:///repo.git",
+        ] {
+            assert!(!super::relative_git_remote(remote), "{remote}");
+        }
     }
 
     #[test]

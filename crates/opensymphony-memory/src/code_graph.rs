@@ -3400,7 +3400,7 @@ fn index_code_repository_at_checked(
 
     let paths = git_tree_paths(&config.repo_root, &commit_sha)?;
     let repo_prefix = git_repo_prefix(&config.repo_root)?;
-    let mut config_fingerprint = code_index_config_fingerprint(config);
+    let mut config_fingerprint = code_index_config_fingerprint(config, &repo_prefix);
 
     let view = connection.view(repo_id, "")?;
     let previous = (!view.observed.is_empty() && view.branch == target_branch).then(|| {
@@ -3430,7 +3430,7 @@ fn index_code_repository_at_checked(
         .is_some_and(|(revision, _, _)| revision == &commit_sha);
     // File and byte limits affect eligibility, checked for each path.
     // Changing them must not spend the new budget reparsing eligible files.
-    let parsing = code_parse_fingerprint(config);
+    let parsing = code_parse_fingerprint(config, &repo_prefix);
     let reuse_edge_limits = previous.as_ref().is_some_and(|(_, _, fingerprint)| {
         fingerprint
             .split_once('|')
@@ -3599,6 +3599,7 @@ fn index_code_repository_at_checked(
                         && previous_file.parser_version == current_parser_version
                         && previous_file.query_pack_version == versions.query_pack)
                         || (!previous_file.analyzed
+                            && reuse_edge_limits
                             && previous_file.parser_version.is_empty()
                             && previous_file.query_pack_version.is_empty()
                             && previous_file.skip_reason.as_deref()
@@ -4060,7 +4061,7 @@ fn git_tree_paths(
     Ok(entries)
 }
 
-fn git_repo_prefix(root: &Path) -> Result<PathBuf, CodeGraphProjectionError> {
+pub(crate) fn git_repo_prefix(root: &Path) -> Result<PathBuf, CodeGraphProjectionError> {
     let output = code_git()
         .args(["-C"])
         .arg(root)
@@ -4077,9 +4078,18 @@ fn git_repo_prefix(root: &Path) -> Result<PathBuf, CodeGraphProjectionError> {
             "failed to resolve configured repository path".to_string(),
         ));
     }
-    Ok(PathBuf::from(
-        String::from_utf8_lossy(&output.stdout).trim(),
-    ))
+    let raw = std::str::from_utf8(&output.stdout).map_err(|_| {
+        CodeGraphProjectionError::InvalidRequest("invalid repository prefix encoding".into())
+    })?;
+    let prefix = PathBuf::from(raw.strip_suffix('\n').unwrap_or(raw));
+    if !prefix.components().all(
+        |c| matches!(c, std::path::Component::Normal(name) if !name.eq_ignore_ascii_case(".git")),
+    ) {
+        return Err(CodeGraphProjectionError::InvalidRequest(
+            "invalid repository prefix".into(),
+        ));
+    }
+    Ok(prefix)
 }
 
 fn git_changed_tree_paths(
@@ -4241,19 +4251,25 @@ impl Drop for GitBlobBatch {
     }
 }
 
-fn code_parse_fingerprint(config: &MemoryConfig) -> String {
-    format!(
+fn code_parse_fingerprint(config: &MemoryConfig, prefix: &Path) -> String {
+    let mut fingerprint = format!(
         "tree-v2:{}:{}:{}",
         env!("CARGO_PKG_VERSION"),
         config.code_intel.ast.max_matches_per_request,
         config.code_intel.ast.max_capture_bytes,
-    )
+    );
+    // Identical relative paths in different subtrees can name different blobs.
+    if !prefix.as_os_str().is_empty() {
+        fingerprint.push(':');
+        fingerprint.push_str(&sha256_bytes_hex(prefix.as_os_str().as_encoded_bytes()));
+    }
+    fingerprint
 }
 
-fn code_index_config_fingerprint(config: &MemoryConfig) -> String {
+fn code_index_config_fingerprint(config: &MemoryConfig, prefix: &Path) -> String {
     format!(
         "{}|{}:{}",
-        code_parse_fingerprint(config),
+        code_parse_fingerprint(config, prefix),
         config.code_intel.ast.max_files_per_request,
         config.code_intel.ast.max_file_bytes,
     )

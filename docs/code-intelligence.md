@@ -71,9 +71,15 @@ signals which repository to check. The fetched branch tip determines the
 revision, including squash results and sibling merges. No desktop, issue
 transition, model call or webhook is required.
 
-The private Git store lasts for the run. A missing comparison commit after
-restart causes a full parse when the snapshot needs replacing. Otherwise the
-indexer compares trees and reuses unchanged documents. It skips symlinks,
+The private Git store lasts for the run. For a source inside a larger
+repository, the graph includes only that subtree and keeps paths relative
+to the configured directory. A relative filesystem origin resolves from
+the original checkout's top level. Changing the subtree invalidates reuse
+even when the branch tip stays the same.
+
+If the comparison commit is missing after restart, the indexer performs a
+full parse when it needs to replace the snapshot. Otherwise it compares
+trees and reuses unchanged documents. It skips symlinks,
 gitlinks, excluded directories and unsupported languages. Parsing uses
 `max_files_per_request` batches, the per-file byte limit and bounded edge and
 capture budgets. The writer publishes one snapshot after all batches. The

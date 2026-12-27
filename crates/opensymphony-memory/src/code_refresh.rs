@@ -119,6 +119,7 @@ pub(crate) fn code_target_indexed(
     repo: &str,
     branch: &str,
     sha: &str,
+    prefix: &Path,
 ) -> Result<bool, MemoryError> {
     let Some(db) = open_existing_index_read_only(config)? else {
         return Ok(false);
@@ -126,7 +127,7 @@ pub(crate) fn code_target_indexed(
     Ok(!db.read(
         "MATCH (r:Repository {id:$repo})-[:HAS_SNAPSHOT]->(s:Snapshot)-[:HAS_SUMMARY]->(m:SnapshotSummary)
          WHERE r.head=s.id AND s.dirty=false AND s.branch=$branch AND s.revision=$sha AND s.fingerprint=$fp RETURN m.id LIMIT 1",
-        vec![("repo",param(repo)),("branch",param(branch)),("sha",param(sha)),("fp",param(code_index_config_fingerprint(config)))],
+        vec![("repo",param(repo)),("branch",param(branch)),("sha",param(sha)),("fp",param(code_index_config_fingerprint(config, prefix)))],
     )?.is_empty())
 }
 
