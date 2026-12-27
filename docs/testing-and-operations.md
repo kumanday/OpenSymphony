@@ -35,6 +35,16 @@ Examples:
 - snapshot reducers
 - TUI reducers and formatting helpers
 
+The scheduler regression `sibling_merges_rework_each_conflicting_head_once_within_capacity`
+uses four local Git branches editing the same file, two worker slots and a
+simulated review gate. The provider tests use local HTTP responses. Run them
+without a live queue or model credentials.
+
+```sh
+cargo test --locked --test scheduler
+cargo test --locked --lib github_observation
+```
+
 ## 2.2 Contract tests
 
 Use the internal `opensymphony_testkit` module for protocol-level checks

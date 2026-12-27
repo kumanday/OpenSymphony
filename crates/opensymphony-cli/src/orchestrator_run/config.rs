@@ -658,8 +658,26 @@ pub(super) async fn resolve_runtime_config(
     if let Some(authorization) = linear_authorization {
         workflow.front_matter.tracker.api_key = Some(authorization.to_owned());
     }
+    // Block observation credentials before expanding workflow environment
+    // references, including aliases in local-server configuration.
+    let mut blocked = central_repository_checkouts
+        .as_ref()
+        .map(crate::opensymphony_workspace::checkout_credential_environment_variables)
+        .unwrap_or_default();
+    blocked.extend(
+        workflow
+            .front_matter
+            .tracker
+            .github_credential_env
+            .clone()
+            .or_else(|| env::var("OPENSYMPHONY_GITHUB_TOKEN_ENV").ok()),
+    );
+    let environment = crate::opensymphony_cli::BlockedEnvironment::new(
+        crate::opensymphony_workflow::ProcessEnvironment,
+        super::backends::checkout_env_remove_variables(blocked),
+    );
     let mut workflow = workflow
-        .resolve_with_process_env(&target_repo)
+        .resolve(&target_repo, &environment)
         .map_err(|source| RunCommandError::ResolveWorkflow {
             path: workflow_path.clone(),
             source,
@@ -2002,6 +2020,8 @@ fn central_workflow_front_matter(
         .map(|variable| format!("${{{variable}}}"));
     let front_matter = WorkflowFrontMatter {
         tracker: TrackerFrontMatter {
+            github_credential_env: None,
+            github_target_branch: None,
             kind: Some(tracker.provider.clone()),
             endpoint: tracker.endpoint.clone(),
             api_key,

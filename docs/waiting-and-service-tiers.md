@@ -40,14 +40,17 @@ OpenSymphony checks parked issues itself through the Linear and GitHub APIs. It
 looks at each one at most once a minute, two per 15-second pass, so 20 parked
 issues are each checked about every two and a half minutes. If a provider is
 unreachable, the issue stays parked. When GitHub reports a rate limit,
-OpenSymphony stops observing pull requests with that credential until the limit
-resets, for at least a minute and at most an hour. It sends conditional
-requests, which GitHub does not count against the limit when nothing has
-changed and the request is authenticated. Set `GITHUB_TOKEN` or a review
-credential: without one, GitHub allows 60 requests an hour.
+OpenSymphony pauses observation for that host and credential source. It uses
+the retry interval or quota reset, bounded between one minute and one hour.
+Check, review and comment reads use conditional requests. PR metadata is
+refreshed even when the PR activity timestamp is unchanged, since a sibling
+merge can change mergeability.
 
-Checks run between scheduling steps and are cut off after 10 seconds. After a
-timeout, OpenSymphony waits a minute before trying that provider again. A queued run also waits until Linear has
+Configure [GitHub observation](configuration.md#github-observation) before
+leaving a queue unattended. Authentication failures, denied reads, exhausted
+quota and outages appear in the desktop Log. OpenSymphony retries provider
+reads without starting a model. The scheduler allows ten seconds per issue,
+including six seconds for GitHub. A queued run also waits until Linear has
 confirmed the issue's current state.
 
 ### What ends a wait
@@ -55,9 +58,10 @@ confirmed the issue's current state.
 | Waiting for | Ends when |
 | --- | --- |
 | Human feedback | A person comments, reviews or replies inline, a reviewer bot files findings, checks fail, the issue text changes, or the pull request merges or closes |
-| Checks, or no progress | Any of the above, or the checks pass |
-| Review | Any of the above, a bot comments, or Codex reacts with 👍 |
-| External dependency | Same as checks |
+| Checks | The human feedback events above, passing checks or a confirmed merge conflict |
+| Review | Any event that ends a checks wait, a bot comment or a Codex 👍 |
+| Merge | A confirmed conflict, failed checks, a review finding, human feedback, an issue edit, merge or closure |
+| External dependency or no progress | The human feedback events above or passing checks |
 | Scheduled time | The time arrives, a person comments, or the issue text changes |
 | Repeated failures | A person comments or the issue text changes |
 | Used-up limit | The limit is raised |
@@ -80,24 +84,25 @@ begin again after a restart.
 
 ### Waits OpenSymphony cannot watch
 
-A wait for checks or a review needs an open GitHub pull request that
+Checks, review and merge waits need an open GitHub pull request that
 OpenSymphony can read. For a local project using a clone hook without a
 repository inventory, OpenSymphony reads the target repository's Git
 `origin` at startup. It watches only Linear links matching that GitHub.com
-owner and repository. It cannot watch a pull request when:
+owner and repository. A checks or review wait can fall back to a timed
+recheck in the following cases.
 
 - the issue is a parent issue
 - the configured checkout is missing, or a hook-based project lacks a
   single supported GitHub.com origin
 - the repository is not on GitHub
 - no open pull request of the repository is linked in Linear
-- the token may not read the checks or reviews
 - the latest commit has no checks, or only checks pending for over six hours
 
-The wait then shows the reason and gets a wake time: 30 minutes at first,
-doubling after each recheck that changes nothing, up to four hours. Each recheck
+The first recheck is due after 30 minutes. Each recheck that changes nothing
+doubles the delay, up to four hours. Each recheck
 is a model run and counts toward the no-progress limit. If the pull request
-becomes readable, the timer is removed.
+becomes readable, the timer is removed. A merge wait has no timed model
+recheck. If its PR link is missing, restore the link in Linear.
 
 When GitHub refuses only some requests, everything it did return still counts.
 OpenSymphony logs which part was refused.
@@ -106,8 +111,44 @@ Comments and issue edits made during a run under the worker's own Linear or
 GitHub account are treated as the worker's. If you share that account, comment after the run
 ends or move the issue to another state.
 
-OpenSymphony does not watch for merge conflicts. Move the issue or comment on it
-when a parked pull request needs a rebase.
+### Concurrent merges
+
+After signaling readiness through the trusted workflow, write this disposition.
+
+```json
+{
+  "schema_version": 1,
+  "status": "waiting",
+  "waiting_for": "merge",
+  "reason": "Ready and awaiting the trusted merge workflow"
+}
+```
+
+A successful check on the same head leaves this wait in place. A workflow
+failure reported as a failing check on that head wakes it. A repository-wide
+workflow run on the default branch cannot establish a failure for an individual
+PR. The observer uses the linked PR's own state and evidence.
+
+For an open, non-draft PR, the observer checks the repository, target branch
+and head. The PR must carry `symphony` or `symphony-ready`, match the issue's
+suggested branch, or use a recognized semantic branch with its identifier.
+GitHub's `dirty` state or an explicit `CONFLICTING` result signals rework.
+Unknown mergeability, a behind branch, pending checks and branch protection
+alone do not. A human hold (`human-review` or `do-not-merge`) blocks automated
+rework. Conflicts cannot release a Human Review state, scheduled wait, external
+dependency, budget stop, repeated failure or no-progress wait.
+
+The dispatch ledger remembers each conflict by host, repository, PR number,
+head SHA and target branch. The first confirmed observation can wake a parked
+worker even after an outage or restart. An unknown response, another sibling
+merge or a restart cannot renew the same head's conflict. A different head or
+target can qualify again. A conflict wake preserves the no-progress counters.
+
+The worker refreshes the PR, checks for holds and verifies the conflict before
+making changes. It removes readiness before pushing, integrates the latest
+target while preserving sibling changes, runs validation and obtains CI and
+review on the new head. The feedback sweep and trusted readiness procedure
+still apply. OpenSymphony grants no merge approval from this event.
 
 ### How a worker reports a wait
 
@@ -125,12 +166,12 @@ workflow text, and they override older instructions to poll. The worker writes
 }
 ```
 
-`waiting_for` is `human`, `checks`, `review`, `external` or `until`. The file is
+`waiting_for` is `human`, `checks`, `review`, `merge`, `external` or `until`. The file is
 read once and deleted, and any file left by an earlier run is deleted before a
 new one starts. If `wake_at` has already passed when the run ends, the issue
 continues at once. An invalid file is logged and ignored. The no-progress limit
 applies in both cases. Once it is reached, OpenSymphony also replaces a reported
-`checks`, `review` or `until` wait with the no-progress one.
+`checks`, `review`, `merge` or `until` wait with the no-progress one.
 
 ### Settings
 

@@ -269,6 +269,11 @@ impl WorkspaceManager {
         &self.config
     }
 
+    pub fn with_blocked_environment(mut self, variables: BTreeSet<String>) -> Self {
+        self.checkout_credential_envs.extend(variables);
+        self
+    }
+
     pub fn checkout_credential_envs(&self) -> &BTreeSet<String> {
         &self.checkout_credential_envs
     }

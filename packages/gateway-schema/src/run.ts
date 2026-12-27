@@ -136,6 +136,7 @@ export interface IssueWait {
   reason:
     | "human"
     | "checks"
+    | "merge"
     | "review"
     | "external_dependency"
     | "scheduled_time"

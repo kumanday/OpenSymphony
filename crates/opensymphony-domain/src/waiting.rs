@@ -13,6 +13,8 @@ pub enum WaitReason {
     Checks,
     /// An automated or human code review has to finish.
     Review,
+    /// Ready for the trusted merge workflow.
+    Merge,
     /// A credential, quota, permission or resource has to change.
     ExternalDependency,
     /// The issue resumes at `wake_at`.
@@ -30,6 +32,7 @@ impl WaitReason {
         match self {
             Self::Human => "Waiting for human feedback",
             Self::Checks => "Waiting for checks",
+            Self::Merge => "Ready and awaiting merge",
             Self::Review => "Waiting for review",
             Self::ExternalDependency => "Waiting for an external dependency",
             Self::ScheduledTime => "Waiting for a scheduled time",
@@ -98,6 +101,7 @@ pub enum ExternalEventKind {
     ChecksFailed,
     PullRequestMerged,
     PullRequestClosed,
+    PullRequestConflicting,
 }
 
 /// One externally observed fact. `id` must be stable across deliveries and
@@ -152,4 +156,25 @@ pub struct IssueObservation {
     /// Something could not be read this time, so an event missing here may
     /// still exist.
     pub partial: bool,
+    /// Display-only description of the current provider state.
+    pub pull_status: Option<String>,
+    /// An explicit hold blocks automated PR work.
+    pub held: bool,
+}
+
+/// Public provider telemetry. Credential values and upstream bodies never cross this boundary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderObservation {
+    pub provider: String,
+    pub repository: String,
+    pub credential_source: String,
+    pub authenticated: Option<bool>,
+    pub status: String,
+    pub last_success_at: Option<TimestampMs>,
+    pub last_error: Option<String>,
+    pub limit: Option<u64>,
+    pub remaining: Option<u64>,
+    pub reset_at: Option<TimestampMs>,
+    pub next_attempt_at: Option<TimestampMs>,
+    pub parked_tasks: usize,
 }

@@ -31,6 +31,8 @@ impl ControlPlaneDaemonSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ControlPlaneDaemonStatus {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_observations: Vec<crate::opensymphony_domain::ProviderObservation>,
     pub state: ControlPlaneDaemonState,
     pub last_poll_at: DateTime<Utc>,
     pub workspace_root: String,

@@ -464,6 +464,7 @@ fn gateway_envelope_from_raw_payload_roundtrips() {
 #[test]
 fn dashboard_snapshot_roundtrips() {
     let snapshot = DashboardSnapshot {
+        provider_observations: Vec::new(),
         schema_version: SchemaVersion::v1(),
         generated_at: Utc::now(),
         sequence: 1,

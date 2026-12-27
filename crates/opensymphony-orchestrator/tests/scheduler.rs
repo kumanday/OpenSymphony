@@ -452,6 +452,7 @@ struct FakeTracker {
     repair_review_budget_exhausted: bool,
     repair_merge_requests: usize,
     external_events: Vec<ExternalEvent>,
+    pull_events: HashMap<String, Vec<ExternalEvent>>,
     observe_errors: VecDeque<FakeError>,
     observe_hangs: bool,
     watch: Watch,
@@ -463,7 +464,7 @@ impl TrackerBackend for FakeTracker {
 
     async fn observe_issue(
         &mut self,
-        _issue: &NormalizedIssue,
+        issue: &NormalizedIssue,
     ) -> Result<IssueObservation, Self::Error> {
         self.observations += 1;
         if self.observe_hangs {
@@ -472,10 +473,15 @@ impl TrackerBackend for FakeTracker {
         match self.observe_errors.pop_front() {
             Some(error) => Err(error),
             None => Ok(IssueObservation {
-                events: self.external_events.clone(),
+                events: self
+                    .pull_events
+                    .get(issue.id.as_str())
+                    .unwrap_or(&self.external_events)
+                    .clone(),
                 checks: self.watch.clone(),
                 reviews: self.watch.clone(),
                 partial: self.partial_observations,
+                ..Default::default()
             }),
         }
     }
@@ -13457,4 +13463,358 @@ async fn incident_replay_runs_only_when_there_is_work() {
     assert!(before > 900, "{before} runs under the 4.2.3 rules");
     assert!(after <= useful + 3, "{after} runs for {useful} useful ones");
     assert!(without_reports <= useful * 4, "{without_reports} runs");
+}
+
+fn conflict_event(head: &str) -> ExternalEvent {
+    ExternalEvent {
+        id: format!("github.com/acme/app#7 at head {head} targeting develop"),
+        kind: ExternalEventKind::PullRequestConflicting,
+        at: None,
+        worker_identity: false,
+    }
+}
+
+#[tokio::test]
+async fn conflict_survives_provider_outage_restart_unknown_and_unchanged_replays() {
+    for reason in [WaitReason::Checks, WaitReason::Review, WaitReason::Merge] {
+        let mut sim = WaitSim::new("In Progress");
+        sim.tokens_per_run = 100;
+        sim.work = true;
+        sim.then_wait = Some(waiting_for(reason));
+        sim.scheduler.tracker_mut().partial_observations = true;
+        sim.run_minutes(90).await;
+        assert_eq!(sim.launches(), 1);
+        sim.restart(false);
+        sim.scheduler
+            .tracker_mut()
+            .external_events
+            .push(conflict_event("abc"));
+        sim.scheduler.tracker_mut().partial_observations = reason == WaitReason::Review;
+        sim.work = true;
+        sim.then_wait = Some(waiting_for(reason));
+        sim.run_minutes(5).await;
+        assert_eq!(sim.launches(), 2);
+        assert_eq!(
+            sim.scheduler.worker().launches[0].merge_conflict.as_deref(),
+            Some(conflict_event("abc").id.as_str())
+        );
+        sim.restart(false);
+        sim.scheduler.tracker_mut().partial_observations = false;
+        sim.scheduler.tracker_mut().external_events.clear();
+        sim.run_minutes(5).await;
+        sim.scheduler
+            .tracker_mut()
+            .external_events
+            .push(conflict_event("abc"));
+        sim.run_minutes(90).await;
+        assert_eq!(sim.launches(), 2);
+        assert_eq!(sim.wait_reason(), Some(reason));
+        sim.scheduler.tracker_mut().external_events = vec![conflict_event("def")];
+        sim.work = true;
+        sim.then_wait = Some(waiting_for(WaitReason::Checks));
+        sim.run_minutes(5).await;
+        assert_eq!(sim.launches(), 3);
+        sim.restart(false);
+        sim.run_minutes(5).await;
+        let snapshot = sim.scheduler.snapshot(ts(sim.now));
+        let usage = snapshot.issues[0].usage.as_ref().expect("usage");
+        assert_eq!(usage.model_runs, 3);
+        assert_eq!(usage.total_tokens, 300);
+    }
+}
+
+#[tokio::test]
+async fn conflicts_respect_holds_wait_mapping_and_budgets() {
+    for reason in [
+        WaitReason::ExternalDependency,
+        WaitReason::Human,
+        WaitReason::NoProgress,
+        WaitReason::RepeatedFailures,
+        WaitReason::ScheduledTime,
+    ] {
+        let mut sim = parked_after_one_run(reason).await;
+        sim.scheduler
+            .tracker_mut()
+            .external_events
+            .push(conflict_event("abc"));
+        sim.run_minutes(30).await;
+        assert_eq!(sim.launches(), 1, "{reason:?}");
+    }
+    let mut sim = WaitSim::new("Human Review");
+    sim.scheduler
+        .tracker_mut()
+        .external_events
+        .push(conflict_event("abc"));
+    sim.run_minutes(30).await;
+    assert_eq!(sim.launches(), 0);
+    let mut sim = WaitSim::with_policy(
+        "In Progress",
+        DispatchPolicy {
+            max_runs_per_issue: Some(1),
+            ..Default::default()
+        },
+    );
+    sim.work = true;
+    sim.then_wait = Some(waiting_for(WaitReason::Checks));
+    sim.run_minutes(5).await;
+    sim.scheduler
+        .tracker_mut()
+        .external_events
+        .push(conflict_event("abc"));
+    sim.run_minutes(5).await;
+    assert_eq!(sim.wait_reason(), Some(WaitReason::BudgetExhausted));
+    assert_eq!(sim.launches(), 1);
+}
+
+#[tokio::test]
+async fn merge_wait_ignores_green_and_wakes_on_failure_feedback_or_closure() {
+    for kind in [
+        ExternalEventKind::ChecksFailed,
+        ExternalEventKind::ReviewFinding,
+        ExternalEventKind::HumanFeedback,
+        ExternalEventKind::PullRequestClosed,
+        ExternalEventKind::PullRequestMerged,
+    ] {
+        let mut sim = parked_after_one_run(WaitReason::Merge).await;
+        sim.event("green", ExternalEventKind::ChecksPassed);
+        sim.run_minutes(5).await;
+        assert_eq!(sim.launches(), 1);
+        sim.event("change", kind);
+        sim.restart(false);
+        sim.work = true;
+        sim.then_wait = Some(waiting_for(WaitReason::Merge));
+        sim.run_minutes(5).await;
+        sim.restart(false);
+        sim.run_minutes(5).await;
+        assert_eq!(sim.launches(), 2, "{kind:?}");
+    }
+}
+
+/// Git supplies the conflicts. The fake workers integrate each branch, and
+/// the fake review gate accepts only evidence for the pushed commit.
+#[tokio::test]
+async fn sibling_merges_rework_each_conflicting_head_once_within_capacity() {
+    let root = tempfile::tempdir().expect("repository");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("LC_ALL", "C")
+            .current_dir(root.path())
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success() || (args[0] == "merge-tree" && out.status.code() == Some(1)),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("output")
+            .trim()
+            .to_owned()
+    };
+    let commit = |file: &str| {
+        std::fs::write(root.path().join("shared"), file).expect("write");
+        git(&["add", "shared"]);
+        git(&["commit", "-qm", file]);
+        git(&["rev-parse", "HEAD"])
+    };
+    git(&["init", "-q", "-b", "develop"]);
+    let base = commit("base");
+    let mut sim = WaitSim::new("In Progress");
+    let mut heads = BTreeMap::new();
+    let mut approved = BTreeMap::new();
+    let mut passed = BTreeMap::new();
+    for n in 30..34 {
+        let id = format!("lin-{n}");
+        let key = format!("COE-{n}");
+        git(&["checkout", "-qb", &id, &base]);
+        let head = commit(&id);
+        heads.insert(id.clone(), head.clone());
+        passed.insert(id.clone(), head.clone());
+        approved.insert(id.clone(), head);
+        if n != 30 {
+            let tracker = sim.scheduler.tracker_mut();
+            tracker
+                .active
+                .push(tracker_issue(&id, &key, "In Progress", 0));
+            tracker.states.insert(
+                id.clone(),
+                tracker_state_snapshot(&id, &key, "In Progress", "started", 0),
+            );
+        }
+    }
+    git(&["checkout", "-q", "develop"]);
+    let mut integrated = String::new();
+    let mut repairs = 0;
+    let mut max_running = 0;
+    for _ in 0..160 {
+        sim.now += POLL_MS;
+        let launched = sim.scheduler.worker().launches[sim.finished..].to_vec();
+        max_running = max_running.max(launched.len());
+        assert!(launched.len() <= 2);
+        sim.finish_runs();
+        for request in launched {
+            let id = request.issue.id.as_str();
+            if let Some(context) = request.merge_conflict {
+                assert!(context.contains(&heads[id]));
+                let previous = approved.remove(id).expect("old approval");
+                assert_eq!(passed.remove(id).as_ref(), Some(&previous));
+                git(&["checkout", "-q", id]);
+                git(&["reset", "--soft", "develop"]);
+                let head = commit(&format!("{integrated} {id}"));
+                assert_ne!(previous, head);
+                heads.insert(id.to_owned(), head.clone());
+                git(&["checkout", "-q", "develop"]);
+                repairs += 1;
+                // Simulate publishing a replacement head. The gate waits
+                // for independent check and review passes on later ticks.
+                git(&["update-ref", &format!("refs/remotes/origin/{id}"), &head]);
+                assert!(!approved.contains_key(id) && !passed.contains_key(id));
+            }
+            let workspace = sim.scheduler.workspace_mut();
+            workspace.content = Some(heads[id].clone());
+            workspace
+                .dispositions
+                .push_back(waiting_for(WaitReason::Merge));
+        }
+        sim.scheduler.tick(ts(sim.now)).await.expect("scheduler");
+        let snapshot = sim.scheduler.snapshot(ts(sim.now));
+        if heads.is_empty() {
+            break;
+        }
+        if !heads.keys().all(|id| {
+            snapshot.issues.iter().any(|i| {
+                i.issue.id.as_str() == id
+                    && i.wait
+                        .as_ref()
+                        .is_some_and(|w| w.reason == WaitReason::Merge)
+            })
+        }) {
+            continue;
+        }
+        let mut pending = false;
+        for (id, head) in &heads {
+            if !passed.contains_key(id) {
+                let pushed = git(&["rev-parse", &format!("refs/remotes/origin/{id}")]);
+                assert_eq!(&pushed, head);
+                git(&["diff", "--check", "develop", &pushed]);
+                passed.insert(id.clone(), pushed);
+                pending = true;
+            } else if !approved.contains_key(id) {
+                let content = git(&["show", &format!("{head}:shared")]);
+                assert_eq!(content, format!("{integrated} {id}"));
+                approved.insert(id.clone(), head.clone());
+                pending = true;
+            }
+        }
+        if pending {
+            continue;
+        }
+        let mut conflicts = false;
+        for (id, head) in &heads {
+            let result = git(&["merge-tree", "--write-tree", "develop", id]);
+            let events = sim
+                .scheduler
+                .tracker_mut()
+                .pull_events
+                .entry(id.clone())
+                .or_default();
+            events.clear();
+            if result.contains("CONFLICT") {
+                conflicts = true;
+                events.push(conflict_event(head));
+            }
+        }
+        if conflicts {
+            continue;
+        }
+        let (id, head) = heads.pop_first().expect("sibling");
+        assert_eq!(passed.remove(&id).as_ref(), Some(&head));
+        assert_eq!(approved.remove(&id), Some(head));
+        git(&["merge", "--ff-only", &id]);
+        integrated = git(&["show", "develop:shared"]);
+        let tracker = sim.scheduler.tracker_mut();
+        let index = tracker
+            .active
+            .iter()
+            .position(|i| i.id == id)
+            .expect("active");
+        let issue = tracker.active.remove(index);
+        tracker.states.insert(
+            id.clone(),
+            tracker_state_snapshot(&id, &issue.identifier, "Done", "completed", sim.now),
+        );
+        tracker
+            .terminal
+            .push(tracker_issue(&id, &issue.identifier, "Done", 0));
+    }
+    assert_eq!(max_running, 2);
+    assert!(heads.is_empty());
+    assert_eq!(integrated, "lin-30 lin-31 lin-32 lin-33");
+    assert_eq!(repairs, 6);
+    assert_eq!(sim.launches(), 10);
+}
+
+#[test]
+fn conflict_context_and_consumption_survive_each_dispatch_boundary() {
+    use crate::opensymphony_orchestrator::IssueDispatchLedger;
+    fn restart(ledger: &IssueDispatchLedger) -> IssueDispatchLedger {
+        serde_json::from_value(serde_json::to_value(ledger).expect("persist")).expect("restore")
+    }
+    let policy = DispatchPolicy::default();
+    let state = "in progress";
+    let mut ledger = IssueDispatchLedger::new(ts(1));
+    ledger.wait = Some(IssueWait {
+        reason: WaitReason::Merge,
+        detail: String::new(),
+        since: ts(2),
+        tracker_state: state.into(),
+        wake_at: None,
+    });
+    let mut observation = IssueObservation {
+        events: vec![conflict_event("abc")],
+        held: true,
+        ..Default::default()
+    };
+    let mut ledger = restart(&ledger);
+    assert!(!ledger.observe(&observation, ts(3)));
+    observation.held = false;
+    assert!(ledger.observe(&observation, ts(4)));
+    let mut ledger = restart(&ledger);
+    assert!(ledger.admit(state, ts(5), &policy));
+    ledger.launch_begins();
+    let mut ledger = restart(&ledger);
+    assert!(ledger.is_launching());
+    ledger.run_started(ts(6));
+    let mut ledger = restart(&ledger);
+    assert_eq!(
+        ledger.pending_conflict.as_deref(),
+        Some(observation.events[0].id.as_str())
+    );
+    assert!(ledger.has_unrecorded_run());
+    ledger.expect_settlement(
+        WorkerOutcomeKind::Succeeded,
+        Some(waiting_for(WaitReason::Checks)),
+        state.into(),
+        false,
+        false,
+        ts(7),
+    );
+    let mut ledger = restart(&ledger);
+    ledger.settle(Some("updated".into()), &policy);
+    let mut ledger = restart(&ledger);
+    assert_eq!(ledger.usage.model_runs, 1);
+    assert!(ledger.pending_conflict.is_none());
+    assert!(!ledger.observe(&observation, ts(8)));
+    assert_eq!(ledger.wait.expect("renewed CI").reason, WaitReason::Checks);
 }

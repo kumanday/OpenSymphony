@@ -488,6 +488,37 @@ python3 .agents/skills/linear/scripts/linear_graphql.py \
   --query-file .agents/skills/linear/queries/viewer.graphql
 ```
 
+## GitHub observation health
+
+At startup `opensymphony run` probes repository access, PR listing, reviews
+when a PR exists, comments, checks and statuses. A degraded observer leaves
+Linear polling and other credentials available. In the desktop open **Log**
+to inspect the repository, credential source, authentication, last successful
+read, last error, remaining allowance, reset time, next attempt and parked count.
+The dashboard health drops to `degraded` while a provider is failing or stale.
+
+```sh
+curl -fsS http://127.0.0.1:2468/api/v1/dashboard/snapshot |
+  jq '{health, provider_observations}'
+```
+
+Times are Unix milliseconds. A null value means the provider has not supplied
+the information or no attempt is scheduled. The next attempt is the earliest
+retry time. The scheduler spreads large queues across observation passes.
+The count covers parked issues linked to that repository, excluding spent
+budgets. A stale report means a linked issue has gone without a complete
+observation for more than three minutes plus fifteen seconds per parked task.
+
+- For missing, ambiguous or rejected authentication, check the variable name
+  and the environment of the running process. Restart after changing its
+  environment. A CLI login can recover on the next authentication attempt.
+- For denied access, verify repository visibility and read access to the
+  affected endpoint. GitHub can return 404 for a private repository.
+- For rate limits, check the reset and retry times. Leave workers parked during
+  backoff. A provider failure alone never qualifies as worker progress.
+- After recovery, confirm the success timestamp advances and a conflicting
+  head queues once. Verify fresh evidence before the next trusted merge.
+
 ## 6. Project memory
 
 For a migrated checkout, follow the [offline refresh sequence](graph-upgrade.md#refresh-an-existing-graph-and-its-markdown).

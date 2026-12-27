@@ -39,12 +39,29 @@ export interface SnapshotEventSummary {
   summary: string;
 }
 
+/** Read-only provider diagnostics. Times are Unix milliseconds. */
+export interface ProviderObservation {
+  provider: string;
+  repository: string;
+  credential_source: string;
+  authenticated: boolean | null;
+  status: string;
+  last_success_at: number | null;
+  last_error: string | null;
+  limit: number | null;
+  remaining: number | null;
+  reset_at: number | null;
+  next_attempt_at: number | null;
+  parked_tasks: number;
+}
+
 /** Dashboard-level snapshot delivered over REST or SSE. */
 export interface DashboardSnapshot {
   schema_version: SchemaVersion;
   generated_at: string;
   sequence: number;
   health: GatewayHealth;
+  provider_observations?: ProviderObservation[];
   metrics: GatewayMetrics;
   projects: ProjectSummary[];
   recent_events: SnapshotEventSummary[];

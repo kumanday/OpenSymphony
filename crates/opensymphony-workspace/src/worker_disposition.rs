@@ -33,7 +33,7 @@ Never poll or sleep for human review, CI, code review, quota, access or a later 
 
 {"schema_version": 1, "status": "waiting", "waiting_for": "human", "reason": "one sentence naming what has to change"}
 
-`waiting_for` is one of `human`, `checks`, `review`, `external` (quota, credentials, access) or `until` (also set `wake_at` to an RFC 3339 time). OpenSymphony watches the issue and its pull request without model use and starts you again when something relevant changes. Do not write the file while you still have work to do.
+`waiting_for` is one of `human`, `checks`, `review`, `merge` (ready and awaiting the trusted merge workflow), `external` (quota, credentials, access) or `until` (also set `wake_at` to an RFC 3339 time). OpenSymphony watches the issue and its pull request without model use and starts you again when something relevant changes. Do not write the file while you still have work to do.
 "#;
 
 /// Append the contract so customized workflows follow it without edits.
@@ -78,6 +78,7 @@ enum WaitingFor {
     Human,
     Checks,
     Review,
+    Merge,
     External,
     Until,
 }
@@ -112,6 +113,7 @@ pub fn take_worker_disposition(
         waiting_for: match file.waiting_for {
             WaitingFor::Human => WaitReason::Human,
             WaitingFor::Checks => WaitReason::Checks,
+            WaitingFor::Merge => WaitReason::Merge,
             WaitingFor::Review => WaitReason::Review,
             WaitingFor::Until if wake_at.is_some() => WaitReason::ScheduledTime,
             // Without a time only an outside change can end the wait.
@@ -334,6 +336,7 @@ mod tests {
             ("human", WaitReason::Human),
             ("checks", WaitReason::Checks),
             ("review", WaitReason::Review),
+            ("merge", WaitReason::Merge),
             ("external", WaitReason::ExternalDependency),
             ("until", WaitReason::ExternalDependency),
         ] {

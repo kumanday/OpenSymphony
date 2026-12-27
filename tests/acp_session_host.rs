@@ -1497,6 +1497,7 @@ async fn host_control_plane_authenticates_and_reaches_same_owner_over_http() {
     let snapshot = ControlPlaneDaemonSnapshot {
         generated_at: now,
         daemon: ControlPlaneDaemonStatus {
+            provider_observations: Vec::new(),
             state: ControlPlaneDaemonState::Ready,
             last_poll_at: now,
             workspace_root: String::new(),

@@ -484,6 +484,42 @@ Important fields:
 For Linear trackers, `tracker.project_slug` should store the project's
 `slugId`, not a `team/project` path.
 
+## GitHub observation
+
+For a single repository using a clone hook, add these fields under the existing
+`tracker` section of `WORKFLOW.md`. Supply the token in the named variable in
+the environment that starts `opensymphony run`.
+
+```yaml
+tracker:
+  github_credential_env: GH_TOKEN_TEAM
+  github_target_branch: develop
+```
+
+Use the variable name alone. The target branch is optional. Without it the
+observer uses each linked PR's base branch. A central installation uses the
+repository's `target_branch` and review profile credential.
+
+Credential selection starts with the repository review credential or the
+single-repository setting above. On GitHub.com the next choices are
+`OPENSYMPHONY_GITHUB_TOKEN_ENV` (another variable name), `GITHUB_TOKEN`, then
+`GH_TOKEN`. An explicitly named variable must contain a value. A missing or
+rejected explicit credential leaves observation degraded.
+
+With no selected variable, OpenSymphony asks `gh auth status --json hosts`
+for the configured host. It requests the token for a single active, healthy
+account by name. With multiple accounts, select a credential variable
+explicitly. OpenSymphony never switches CLI accounts or falls back to anonymous
+parked-issue requests. Enterprise repositories require central configuration.
+The observer uses the configured remote, never a host from an issue link.
+
+Use a dedicated credential with read access to repository metadata, pull
+requests, issue and review comments, checks and commit statuses. Observation
+does not grant parent repair or merge authority. The worker environment excludes
+the configured observer variable and both standard variables. Local workers
+still run under the host user's permissions and can access host tools and
+credential stores. See [provider diagnostics](operations.md#github-observation-health).
+
 ## Environment Variables
 
 OpenSymphony uses standard OpenHands environment variable names.

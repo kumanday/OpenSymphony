@@ -1,6 +1,8 @@
 //! Runtime backend adapters for tracker, workspace, and worker orchestration.
 
 mod acp;
+mod github_observation;
+use github_observation::{GitHubObserver, GitHubQuota};
 
 use futures_util::{FutureExt, StreamExt, stream};
 use serde::de::DeserializeOwned;
@@ -442,14 +444,25 @@ enum LaunchReport {
 
 pub(super) struct RuntimeTrackerBackend {
     client: LinearClient,
-    github_http: reqwest::Client,
-    github_token: Option<String>,
+    github: GitHubReads,
+    observers: BTreeMap<String, GitHubObserver>,
+    github_blocked_until: HashMap<(String, String), TimestampMs>,
     // Observation only. Never participates in checkout, routing, or merge evidence.
     legacy_watch: Option<CheckoutRepository>,
+    github_credential_env: Option<String>,
+    github_target_branch: Option<String>,
     repository_checkouts: BTreeMap<String, CheckoutRepository>,
     repository_routing: Option<RepositoryRouting>,
     active_states: HashSet<String>,
     terminal_states: HashSet<String>,
+}
+
+// The observer has its own read client. CLI and observation-only credentials
+// cannot authorize a parent repair mutation or satisfy its evidence policy.
+struct GitHubReads {
+    github_http: reqwest::Client,
+    github_token: Option<String>,
+    quota: Mutex<GitHubQuota>,
     /// Login behind each review credential, looked up once.
     github_logins: AsyncMutex<HashMap<Option<String>, Option<String>>>,
     /// Responses by credential and endpoint. GitHub does not count an
@@ -457,8 +470,19 @@ pub(super) struct RuntimeTrackerBackend {
     github_responses: Mutex<HashMap<(Option<String>, String), CachedGitHubResponse>>,
     /// When each unfinished check was first seen, by pull request and check ID.
     github_pending_checks: Mutex<HashMap<String, HashMap<u64, TimestampMs>>>,
-    /// Credentials not used for observation until the given time.
-    github_blocked_until: HashMap<Option<String>, tokio::time::Instant>,
+}
+
+impl GitHubReads {
+    fn new(github_http: reqwest::Client, github_token: Option<String>) -> Self {
+        Self {
+            github_http,
+            github_token,
+            quota: Mutex::default(),
+            github_logins: AsyncMutex::default(),
+            github_responses: Mutex::default(),
+            github_pending_checks: Mutex::default(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -706,16 +730,22 @@ pub(super) fn build_tracker_backend(
     oauth: Option<Arc<LinearOAuth>>,
 ) -> Result<RuntimeTrackerBackend, LinearError> {
     let github_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(GITHUB_ELIGIBILITY_TIMEOUT)
         .build()
         .map_err(|error| LinearError::InvalidConfiguration(format!("GitHub client: {error}")))?;
     Ok(RuntimeTrackerBackend {
         client: build_linear_client(workflow, oauth)?,
-        github_http,
+        observers: BTreeMap::new(),
         legacy_watch: None,
-        github_token: env::var("GITHUB_TOKEN")
-            .ok()
-            .filter(|token| !token.trim().is_empty()),
+        github_credential_env: workflow.config.tracker.github_credential_env.clone(),
+        github_target_branch: workflow.config.tracker.github_target_branch.clone(),
+        github: GitHubReads::new(
+            github_http,
+            env::var("GITHUB_TOKEN")
+                .ok()
+                .filter(|token| !token.trim().is_empty()),
+        ),
         repository_checkouts,
         repository_routing,
         active_states: workflow
@@ -732,9 +762,6 @@ pub(super) fn build_tracker_backend(
             .iter()
             .map(|state| normalized_state_name(state))
             .collect(),
-        github_logins: AsyncMutex::new(HashMap::new()),
-        github_responses: Mutex::new(HashMap::new()),
-        github_pending_checks: Mutex::new(HashMap::new()),
         github_blocked_until: HashMap::new(),
     })
 }
@@ -1271,7 +1298,7 @@ pub(super) async fn build_runtime_transport(
     config.command = local_server.command.clone();
     config.extra_env = local_server.env.clone();
     config.extra_env.extend(worker_env.clone());
-    config.env_remove = runtime_checkout_env_remove(runtime, &local_server.env);
+    config.env_remove = runtime_checkout_credential_envs(runtime);
     if let Some(conversation_store) = runtime.openhands_conversation_store.as_ref() {
         conversation_store.ensure_active_and_archived()?;
         config.extra_env.insert(
@@ -1290,24 +1317,23 @@ pub(super) async fn build_runtime_transport(
 }
 
 pub(super) fn runtime_checkout_credential_envs(runtime: &RunRuntimeConfig) -> BTreeSet<String> {
-    runtime
+    let mut blocked = runtime
         .repository_checkouts
         .as_ref()
         .map(checkout_credential_environment_variables)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    blocked.extend(
+        runtime
+            .workflow
+            .config
+            .tracker
+            .github_credential_env
+            .clone(),
+    );
+    checkout_env_remove_variables(blocked)
 }
 
-fn runtime_checkout_env_remove(
-    runtime: &RunRuntimeConfig,
-    local_server_env: &BTreeMap<String, String>,
-) -> BTreeSet<String> {
-    checkout_env_remove_variables(runtime_checkout_credential_envs(runtime), local_server_env)
-}
-
-fn checkout_env_remove_variables(
-    mut variables: BTreeSet<String>,
-    _local_server_env: &BTreeMap<String, String>,
-) -> BTreeSet<String> {
+pub(super) fn checkout_env_remove_variables(mut variables: BTreeSet<String>) -> BTreeSet<String> {
     // A local-server override must never reintroduce a checkout credential,
     // including when its value was resolved from that same environment
     // variable (for example `${GITHUB_TOKEN}`).
@@ -1315,6 +1341,7 @@ fn checkout_env_remove_variables(
     // it must never cross the worker boundary when it was not explicitly
     // configured as a worker credential.
     variables.insert("GITHUB_TOKEN".to_owned());
+    variables.insert("GH_TOKEN".to_owned());
     variables
 }
 
@@ -1357,72 +1384,34 @@ impl TrackerBackend for RuntimeTrackerBackend {
         {
             Ok(observable) => observable,
             Err(why) => {
+                self.forget_github_issue(&issue.id);
                 return Ok(IssueObservation {
                     events,
                     checks: Watch::Unwatchable(why.to_owned()),
                     reviews: Watch::Unwatchable(why.to_owned()),
                     partial: false,
+                    pull_status: Some(why.to_owned()),
+                    ..Default::default()
                 });
             }
         };
+        let repository = repository.clone();
         let mut observation = IssueObservation {
             events,
             partial: true,
-            ..IssueObservation::default()
+            ..Default::default()
         };
-        let credential = repository.review_credential_env.clone();
-        if self
-            .github_blocked_until
-            .get(&credential)
-            .is_some_and(|until| *until > tokio::time::Instant::now())
-        {
-            return Ok(observation);
-        }
-        let mut backoff = None;
-        let mut watches = Vec::new();
-        let mut partial = false;
-        let finished = timeout(GITHUB_OBSERVATION_TIMEOUT, async {
-            // The newest pull requests are the ones still in play.
-            for number in pull_requests
-                .into_iter()
-                .rev()
-                .take(MAX_OBSERVED_PULL_REQUESTS)
-            {
-                let observed = self
-                    .github_pull_request_events(&api, number, repository)
-                    .await;
-                observation.events.extend(observed.events);
-                partial |= observed.partial;
-                watches.push((observed.checks, observed.reviews));
-                if observed.backoff.is_some() {
-                    backoff = observed.backoff;
-                    break;
-                }
-            }
-        })
-        .await;
-        if finished.is_err() {
-            tracing::warn!(
-                issue = %issue.identifier,
-                "timed out observing the pull requests of a parked issue"
-            );
-            backoff = Some(GITHUB_OBSERVATION_BACKOFF);
-            watches.push((Watch::Unknown, Watch::Unknown));
-            partial = true;
-        }
-        observation.partial = partial;
-        if let Some((checks, reviews)) = watches
-            .into_iter()
-            .reduce(|left, right| (left.0.or(right.0), left.1.or(right.1)))
-        {
-            observation.checks = checks;
-            observation.reviews = reviews;
-        }
-        if let Some(backoff) = backoff {
-            self.github_blocked_until
-                .insert(credential, tokio::time::Instant::now() + backoff);
-        }
+        self.observe_github(&repository, &api, pull_requests, issue, &mut observation)
+            .await;
         Ok(observation)
+    }
+
+    fn provider_observations(
+        &self,
+        issues: &[crate::opensymphony_domain::IssueSnapshot],
+        now: TimestampMs,
+    ) -> Vec<crate::opensymphony_domain::ProviderObservation> {
+        self.github_status(issues, now)
     }
 
     async fn parent_eligibility(
@@ -1617,6 +1606,7 @@ impl TrackerBackend for RuntimeTrackerBackend {
                         )
                     })?;
                 let authenticated_login = self
+                    .github
                     .github_get_json::<GitHubReviewUser>(&format!("{api_root}/user"), repository)
                     .await?
                     .login
@@ -1628,6 +1618,7 @@ impl TrackerBackend for RuntimeTrackerBackend {
                         )
                     })?;
                 let comments = self
+                    .github
                     .github_issue_comments(
                         &api_root,
                         &owner,
@@ -1784,6 +1775,7 @@ impl RuntimeTrackerBackend {
             let endpoint =
                 format!("{api_root}/repos/{owner}/{repository_name}/pulls/{pull_number}");
             let pull = self
+                .github
                 .github_get_json::<GitHubPullRequest>(&endpoint, repository)
                 .await?;
             validate_github_parent_repair_pull_request(&pull, repair, &owner, &repository_name)?;
@@ -1798,6 +1790,7 @@ impl RuntimeTrackerBackend {
             .append_pair("base", &repair.target_branch)
             .append_pair("per_page", "100");
         let pulls = self
+            .github
             .github_get_json::<Vec<GitHubPullRequest>>(endpoint.as_ref(), repository)
             .await?;
         let mut matching = pulls
@@ -1868,6 +1861,7 @@ impl RuntimeTrackerBackend {
         let pull_number = pull.number.to_string();
         let head_commit = pull.head.sha.clone();
         let reviews = self
+            .github
             .github_reviews(
                 &api_root,
                 &owner,
@@ -1921,6 +1915,7 @@ impl RuntimeTrackerBackend {
             review_feedback,
         ) = if codex_review {
             let comments = self
+                .github
                 .github_issue_comments(
                     &api_root,
                     &owner,
@@ -1983,6 +1978,7 @@ impl RuntimeTrackerBackend {
         let (checks_passed, checks_failed) = if repair.policy.required_checks {
             if let Some(head) = head_commit.as_deref() {
                 let (total_count, check_runs) = self
+                    .github
                     .github_check_runs(&api_root, &owner, &repository_name, head, repository)
                     .await?;
                 let required = self
@@ -1995,6 +1991,7 @@ impl RuntimeTrackerBackend {
                     )
                     .await?;
                 let statuses = self
+                    .github
                     .github_commit_statuses(&api_root, &owner, &repository_name, head, repository)
                     .await?;
                 let failed =
@@ -2044,7 +2041,7 @@ impl RuntimeTrackerBackend {
                 review_rejected,
                 changes_requested,
                 review_feedback,
-                mergeable: pull.mergeable.unwrap_or(false),
+                mergeable: matches!(pull.mergeable, Some(Mergeability::Rest(true))),
                 merge_conflict: pull
                     .mergeable_state
                     .as_deref()
@@ -2099,6 +2096,12 @@ impl RuntimeTrackerBackend {
             self.legacy_watch = std::str::from_utf8(&output.stdout)
                 .ok()
                 .and_then(legacy_github_watch);
+            if let Some(repository) = &mut self.legacy_watch {
+                repository
+                    .review_credential_env
+                    .clone_from(&self.github_credential_env);
+                repository.target_branch = self.github_target_branch.clone().unwrap_or_default();
+            }
         }
     }
 
@@ -2137,7 +2140,9 @@ impl RuntimeTrackerBackend {
         }
         Ok((repository, api, pull_requests))
     }
+}
 
+impl GitHubReads {
     /// Reviews, comments, checks and the merge state of one pull request.
     /// Whatever GitHub does return counts, even when other parts are refused.
     async fn github_pull_request_events(
@@ -2145,6 +2150,7 @@ impl RuntimeTrackerBackend {
         (api_root, owner, name): &(String, String, String),
         number: u64,
         repository: &CheckoutRepository,
+        issue: &NormalizedIssue,
     ) -> PullRequestObservation {
         let mut observed = PullRequestObservation::default();
         let pull = match self
@@ -2187,20 +2193,30 @@ impl RuntimeTrackerBackend {
             observed.reviews = watch;
             return observed;
         }
+        observed.record_mergeability(&pull, repository, number, issue);
         let number_text = number.to_string();
         let head = pull.head.sha.as_deref().unwrap_or_default();
         let inline_endpoint = format!("{api_root}/repos/{owner}/{name}/pulls/{number}/comments");
         let reaction_endpoint =
             format!("{api_root}/repos/{owner}/{name}/issues/{number}/reactions");
-        let (own_login, reviews, comments, inline, reactions, checks, statuses) = tokio::join!(
-            self.github_own_login(api_root, repository),
-            self.github_reviews(api_root, owner, name, &number_text, repository),
-            self.github_issue_comments(api_root, owner, name, &number_text, repository),
-            self.github_list::<GitHubIssueComment>(&inline_endpoint, repository),
-            self.github_list::<GitHubReaction>(&reaction_endpoint, repository),
-            self.github_check_runs(api_root, owner, name, head, repository),
-            self.github_commit_statuses(api_root, owner, name, head, repository),
-        );
+        // Keep confirmed metadata even if an ancillary endpoint hangs.
+        let Ok((own_login, reviews, comments, inline, reactions, checks, statuses)) =
+            timeout(Duration::from_secs(4), async {
+                tokio::join!(
+                    self.github_own_login(api_root, repository),
+                    self.github_reviews(api_root, owner, name, &number_text, repository),
+                    self.github_issue_comments(api_root, owner, name, &number_text, repository),
+                    self.github_list::<GitHubIssueComment>(&inline_endpoint, repository),
+                    self.github_list::<GitHubReaction>(&reaction_endpoint, repository),
+                    self.github_check_runs(api_root, owner, name, head, repository),
+                    self.github_commit_statuses(api_root, owner, name, head, repository),
+                )
+            })
+            .await
+        else {
+            observed.failure = Some("unavailable");
+            return observed;
+        };
         let author = pull.user.and_then(|user| user.login);
         let mut reviews_watch = Watch::Watched;
         let own_login = observed.part(number, "own account", own_login, &mut reviews_watch);
@@ -2252,12 +2268,20 @@ impl RuntimeTrackerBackend {
             complete,
             now,
         );
+        let confirmed_conflict = observed
+            .events
+            .iter()
+            .any(|e| e.kind == ExternalEventKind::PullRequestConflicting);
         // A result put together while some checks are temporarily unreadable
         // would change once they are, and count twice.
         observed
             .events
             .extend(event.filter(|_| checks_watch != Watch::Unknown));
-        observed.checks = checks_watch.and(watch);
+        observed.checks = if confirmed_conflict {
+            Watch::Watched
+        } else {
+            checks_watch.and(watch)
+        };
         observed
     }
 
@@ -2282,13 +2306,20 @@ impl RuntimeTrackerBackend {
             .await
         {
             Ok(user) => user.login,
-            Err(error) if github_identity_refused(&error) => None,
+            Err(error)
+                if github_identity_refused(&error)
+                    && error.category() != TrackerErrorCategory::Auth =>
+            {
+                None
+            }
             Err(error) => return Err(error),
         };
         logins.insert(key, login.clone());
         Ok(login)
     }
+}
 
+impl RuntimeTrackerBackend {
     fn checkout_policy(
         &self,
         labels: &[String],
@@ -2396,6 +2427,7 @@ impl RuntimeTrackerBackend {
             LinearError::InvalidResponse(format!("invalid GitHub repository identity: {error}"))
         })?;
         let pull_request = match self
+            .github
             .github_get_json::<GitHubPullRequest>(&endpoint, repository)
             .await
         {
@@ -2409,7 +2441,8 @@ impl RuntimeTrackerBackend {
                 // token scope, which must remain an operational failure.
                 let repository_endpoint =
                     format!("{api_root}/repos/{}/{}", segments[0], segments[1]);
-                self.github_get_json::<GitHubRepository>(&repository_endpoint, repository)
+                self.github
+                    .github_get_json::<GitHubRepository>(&repository_endpoint, repository)
                     .await?;
                 return Ok(None);
             }
@@ -2536,6 +2569,7 @@ impl RuntimeTrackerBackend {
                     "{api_root}/repos/{owner}/{repository_name}/commits/{merge_commit_sha}"
                 );
                 let commit = match self
+                    .github
                     .github_get_json::<GitHubCommit>(&endpoint, repository)
                     .await
                 {
@@ -2545,7 +2579,8 @@ impl RuntimeTrackerBackend {
                     {
                         let repository_endpoint =
                             format!("{api_root}/repos/{owner}/{repository_name}");
-                        self.github_get_json::<GitHubRepository>(&repository_endpoint, repository)
+                        self.github
+                            .github_get_json::<GitHubRepository>(&repository_endpoint, repository)
                             .await?;
                         return Ok(None);
                     }
@@ -2587,11 +2622,14 @@ impl RuntimeTrackerBackend {
                 .push(&format!("{target_branch}...{merge_commit_sha}"));
         }
         let comparison = self
+            .github
             .github_get_json::<GitHubCompare>(endpoint.as_ref(), repository)
             .await?;
         Ok(Some(github_compare_contains_commit(&comparison)))
     }
+}
 
+impl GitHubReads {
     async fn github_get_json<T: DeserializeOwned>(
         &self,
         endpoint: &str,
@@ -2618,17 +2656,23 @@ impl RuntimeTrackerBackend {
             None => self.github_token.clone().unwrap_or_default(),
         };
         if !configured_token.is_empty() {
-            request = request.bearer_auth(configured_token);
+            request = request.bearer_auth(&configured_token);
         }
         let cache_key = (
             repository.review_credential_env.clone(),
             endpoint.to_owned(),
         );
+        // A target branch can advance without a PR activity update. Ask for
+        // fresh mergeability even when the metadata validator has not changed.
+        let pull_metadata = endpoint
+            .rsplit_once("/pulls/")
+            .is_some_and(|(_, tail)| tail.parse::<u64>().is_ok());
         let cached = self
             .github_responses
             .lock()
             .ok()
-            .and_then(|responses| responses.get(&cache_key).cloned());
+            .and_then(|responses| responses.get(&cache_key).cloned())
+            .filter(|_| !pull_metadata);
         if let Some(cached) = cached.as_ref() {
             request = request.header(reqwest::header::IF_NONE_MATCH, &cached.etag);
         }
@@ -2638,7 +2682,18 @@ impl RuntimeTrackerBackend {
             .map_err(|error| LinearError::Request(Box::new(error)))?;
         let status = response.status();
         let retry_after = github_retry_after(response.headers());
-        let headers_indicate_rate_limit = github_headers_indicate_rate_limit(response.headers());
+        let headers_indicate_rate_limit = github_headers_indicate_rate_limit(response.headers())
+            || response
+                .headers()
+                .contains_key(reqwest::header::RETRY_AFTER);
+        if let Ok(mut quota) = self.quota.lock() {
+            quota.record(response.headers());
+            if !configured_token.is_empty()
+                && (status.is_success() || status == reqwest::StatusCode::NOT_MODIFIED)
+            {
+                quota.authenticated = true;
+            }
+        }
         let etag = response
             .headers()
             .get(reqwest::header::ETAG)
@@ -2653,6 +2708,7 @@ impl RuntimeTrackerBackend {
                 .into(),
         };
         if status.is_success()
+            && !pull_metadata
             && let Some(etag) = etag
             && response_body.len() <= MAX_CACHED_GITHUB_RESPONSE_BYTES
             && let Ok(mut responses) = self.github_responses.lock()
@@ -2671,9 +2727,9 @@ impl RuntimeTrackerBackend {
                     .to_ascii_lowercase()
                     .contains("secondary rate limit");
             let body = if rate_limited {
-                format!("GitHub API rate limit response for {endpoint}: {response_body}")
+                "GitHub API rate limit".to_owned()
             } else {
-                format!("GitHub API lookup failed for {endpoint}: {response_body}")
+                "GitHub API lookup failed".to_owned()
             };
             return Err(LinearError::HttpStatus {
                 status,
@@ -2687,7 +2743,9 @@ impl RuntimeTrackerBackend {
             ))
         })
     }
+}
 
+impl RuntimeTrackerBackend {
     async fn github_send_json<T: DeserializeOwned>(
         &self,
         method: reqwest::Method,
@@ -2696,6 +2754,7 @@ impl RuntimeTrackerBackend {
         body: Option<&serde_json::Value>,
     ) -> Result<T, LinearError> {
         let mut request = self
+            .github
             .github_http
             .request(method, endpoint)
             .header(reqwest::header::USER_AGENT, "opensymphony-orchestrator")
@@ -2707,7 +2766,7 @@ impl RuntimeTrackerBackend {
                     "configured GitHub review credential variable `{name}` is not set"
                 ))
             })?,
-            None => self.github_token.clone().unwrap_or_default(),
+            None => self.github.github_token.clone().unwrap_or_default(),
         };
         if configured_token.trim().is_empty() {
             return Err(LinearError::InvalidConfiguration(
@@ -2756,6 +2815,7 @@ impl RuntimeTrackerBackend {
                 return Ok(false);
             };
             let reviews = self
+                .github
                 .github_reviews(api_root, owner, repository_name, pull_number, repository)
                 .await?;
             let latest_by_reviewer = latest_github_review_states(
@@ -2783,14 +2843,15 @@ impl RuntimeTrackerBackend {
                 .github_review_threads(api_root, owner, repository_name, pull_number, repository)
                 .await?;
             let comments = if repository.review_provider.eq_ignore_ascii_case("codex") {
-                self.github_issue_comments(
-                    api_root,
-                    owner,
-                    repository_name,
-                    pull_number,
-                    repository,
-                )
-                .await?
+                self.github
+                    .github_issue_comments(
+                        api_root,
+                        owner,
+                        repository_name,
+                        pull_number,
+                        repository,
+                    )
+                    .await?
             } else {
                 Vec::new()
             };
@@ -2809,6 +2870,7 @@ impl RuntimeTrackerBackend {
                 return Ok(false);
             };
             let (total_count, check_runs) = self
+                .github
                 .github_check_runs(
                     api_root,
                     owner,
@@ -2827,14 +2889,15 @@ impl RuntimeTrackerBackend {
                 )
                 .await?;
             let commit_statuses = if required_checks.is_some() {
-                self.github_commit_statuses(
-                    api_root,
-                    owner,
-                    repository_name,
-                    check_commit_sha,
-                    repository,
-                )
-                .await?
+                self.github
+                    .github_commit_statuses(
+                        api_root,
+                        owner,
+                        repository_name,
+                        check_commit_sha,
+                        repository,
+                    )
+                    .await?
             } else {
                 Vec::new()
             };
@@ -2851,7 +2914,9 @@ impl RuntimeTrackerBackend {
         }
         Ok(true)
     }
+}
 
+impl GitHubReads {
     async fn github_reviews(
         &self,
         api_root: &str,
@@ -2915,7 +2980,9 @@ impl RuntimeTrackerBackend {
             page += 1;
         }
     }
+}
 
+impl RuntimeTrackerBackend {
     async fn github_review_threads(
         &self,
         api_root: &str,
@@ -3016,7 +3083,9 @@ query OpenSymphonyReviewThreads(
             "GitHub review-thread lookup exceeded 1000 pages".to_owned(),
         ))
     }
+}
 
+impl GitHubReads {
     async fn github_check_runs(
         &self,
         api_root: &str,
@@ -3077,7 +3146,9 @@ query OpenSymphonyReviewThreads(
             page += 1;
         }
     }
+}
 
+impl RuntimeTrackerBackend {
     async fn github_required_check_contexts(
         &self,
         api_root: &str,
@@ -3092,7 +3163,7 @@ query OpenSymphonyReviewThreads(
             repository_name,
             target_branch,
         )?;
-        match self
+        match self.github
             .github_get_json::<GitHubRequiredStatusChecks>(&endpoint, repository)
             .await
         {
@@ -3449,8 +3520,9 @@ struct PullRequestObservation {
     events: Vec<ExternalEvent>,
     checks: Watch,
     reviews: Watch,
-    /// Something could not be read that may be readable later.
-    partial: bool,
+    status: Option<String>,
+    held: bool,
+    failure: Option<&'static str>,
     /// Set when GitHub asked for a pause.
     backoff: Option<Duration>,
 }
@@ -3477,19 +3549,17 @@ impl PullRequestObservation {
         tracing::warn!(
             pull_request = number,
             part,
-            %error,
+            category = ?error.category(),
             "failed to observe part of a parked issue's pull request"
         );
         if error.is_rate_limited() {
             let backoff = github_observation_backoff(error.retry_after());
             self.backoff = self.backoff.max(Some(backoff));
         }
-        if github_identity_refused(error) || matches!(error, LinearError::InvalidConfiguration(_)) {
-            Watch::Unwatchable(format!("GitHub did not allow reading the {part}"))
-        } else {
-            self.partial = true;
-            Watch::Unknown
+        if self.failure.is_none() || error.is_rate_limited() {
+            self.failure = Some(github_observation::failure_status(error));
         }
+        Watch::Unknown
     }
 }
 const CODEX_REVIEW_SUMMARY: &str = "<!-- codex-pull-request-review-summary -->";
@@ -3898,6 +3968,9 @@ fn github_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> 
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map(Duration::from_secs);
     retry_after.or_else(|| {
+        if !github_headers_indicate_rate_limit(headers) {
+            return None;
+        }
         let reset_at = headers
             .get("x-ratelimit-reset")
             .and_then(|value| value.to_str().ok())
@@ -4103,6 +4176,18 @@ fn parent_pull_request_candidates(issue: &TrackerIssue) -> Vec<String> {
 }
 
 #[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum Mergeability {
+    Rest(bool),
+    Graphql(String),
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GitHubLabel {
+    name: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
 struct GitHubPullRequest {
     #[serde(default)]
     number: u64,
@@ -4120,8 +4205,13 @@ struct GitHubPullRequest {
     base: GitHubPullRequestBase,
     head: GitHubPullRequestHead,
     #[serde(default)]
-    mergeable: Option<bool>,
+    mergeable: Option<Mergeability>,
+    #[serde(default, alias = "isDraft")]
+    draft: Option<bool>,
     #[serde(default)]
+    labels: Option<Vec<GitHubLabel>>,
+    #[serde(default)]
+    #[serde(alias = "mergeStateStatus")]
     mergeable_state: Option<String>,
 }
 
@@ -6664,6 +6754,7 @@ impl RuntimeWorkerBackend {
         let issue = request.issue.clone();
         let memory_grant_registry_recovered = request.memory_grant_registry_recovered;
         let expected_parent_conversation_id = request.expected_parent_conversation_id.clone();
+        let merge_conflict = request.merge_conflict.clone();
         let parent_repair = request.parent_repair.clone();
         let mut runner_config = self.runner_config.clone();
         let mut worker_env = self.worker_env.clone();
@@ -7897,7 +7988,7 @@ impl RuntimeWorkerBackend {
                     &parent_repository_instructions,
                 ));
             }
-            let continuation_prompt = parent_repair
+            let mut continuation_prompt = parent_repair
                 .as_ref()
                 .zip(parent_runtime_envelope.as_ref())
                 .map(|(repair, envelope)| {
@@ -7908,6 +7999,25 @@ impl RuntimeWorkerBackend {
                         .as_ref()
                         .map(compose_parent_continuation_prompt)
                 });
+            if let Some(conflict) = merge_conflict {
+                let guidance = conflict_guidance(&conflict);
+                if terminal_prompt.is_none() {
+                    match central_procedure() {
+                        Ok(prompt) => terminal_prompt = Some(prompt),
+                        Err(error) => {
+                            report_launch_failure(
+                                &mut launch_tx,
+                                format!("failed to render workflow prompt: {error}"),
+                            );
+                            return;
+                        }
+                    }
+                }
+                terminal_prompt.get_or_insert_default().push_str(&guidance);
+                continuation_prompt
+                    .get_or_insert_default()
+                    .push_str(&guidance);
+            }
             runner = runner.map(|runner| runner.with_terminal_prompt(terminal_prompt.clone()));
             runner =
                 runner.map(|runner| runner.with_continuation_prompt(continuation_prompt.clone()));
@@ -9555,6 +9665,12 @@ async fn try_run_codex_stdio_issue(
             .with_harness_stopped(),
         terminal.status,
     ))
+}
+
+fn conflict_guidance(conflict: &str) -> String {
+    format!(
+        "\n\nGitHub confirmed a merge conflict on {conflict}. Existing checks cover the pre-integration head only. Refresh the PR and target branch, respect all holds and verify the conflict still exists. Before pushing remove symphony-ready. Integrate the latest target, preserve sibling changes, resolve conflicts, run the required validation matrix and push. Obtain fresh CI and review for the new head, repeat the feedback sweep, then signal readiness through the trusted workflow only when eligible. Follow repository policy and review limits."
+    )
 }
 
 fn codex_continuation_prompt(
@@ -13973,7 +14089,7 @@ mod tests {
         }
     }
 
-    fn github_test_repository() -> CheckoutRepository {
+    pub(super) fn github_test_repository() -> CheckoutRepository {
         serde_json::from_value(serde_json::json!({
             "provider": "github",
             "remote_locator": "https://github.com/acme/repo",
@@ -14030,16 +14146,23 @@ mod tests {
         let workflow = sample_workflow(directory.path(), &directory.path().join("workspaces"));
         let mut tracker =
             build_tracker_backend(&workflow, BTreeMap::new(), None, None).expect("tracker");
-        tracker.github_token = Some("test-token".to_owned());
+        tracker.github.github_token = Some("test-token".to_owned());
         let repository = github_test_repository();
-        assert!(tracker.github_own_login(&root, &repository).await.is_err());
+        assert!(
+            tracker
+                .github
+                .github_own_login(&root, &repository)
+                .await
+                .is_err()
+        );
         for _ in 0..2 {
-            let login = tracker.github_own_login(&root, &repository).await;
+            let login = tracker.github.github_own_login(&root, &repository).await;
             assert_eq!(login.expect("login").as_deref(), Some("worker"));
         }
         assert_eq!(requests.load(Ordering::SeqCst), 2, "a success is cached");
         for _ in 0..2 {
             let items = tracker
+                .github
                 .github_get_json::<Vec<u64>>(&format!("{root}/items"), &repository)
                 .await;
             assert_eq!(items.expect("items"), [1, 2]);
@@ -14075,10 +14198,7 @@ mod tests {
                 .fallback(|| async { "[]" })
         };
         for (status, checks) in [
-            (
-                StatusCode::FORBIDDEN,
-                Watch::Unwatchable("GitHub did not allow reading the check runs".to_owned()),
-            ),
+            (StatusCode::FORBIDDEN, Watch::Unknown),
             (StatusCode::BAD_GATEWAY, Watch::Unknown),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -14091,10 +14211,11 @@ mod tests {
             let workflow = sample_workflow(directory.path(), &directory.path().join("workspaces"));
             let mut tracker =
                 build_tracker_backend(&workflow, BTreeMap::new(), None, None).expect("tracker");
-            tracker.github_token = Some("test-token".to_owned());
+            tracker.github.github_token = Some("test-token".to_owned());
             let api = (root, "acme".to_owned(), "repo".to_owned());
             let observed = tracker
-                .github_pull_request_events(&api, 7, &github_test_repository())
+                .github
+                .github_pull_request_events(&api, 7, &github_test_repository(), &sample_issue())
                 .await;
             // The passing status alone does not prove that all checks passed.
             let kinds = observed.events.iter().map(|event| event.kind);
@@ -14131,7 +14252,12 @@ mod tests {
                     .success()
             );
         }
+        tracker.github_credential_env = Some("GH_TEAM".into());
+        tracker.github_target_branch = Some("develop".into());
         tracker.discover_legacy_watch(directory.path()).await;
+        let repo = tracker.legacy_watch.as_ref().expect("watch");
+        assert_eq!(repo.review_credential_env.as_deref(), Some("GH_TEAM"));
+        assert_eq!(repo.target_branch, "develop");
         let mut issue = sample_issue();
         issue.pr_url = None;
         issue.pr_urls = Vec::new();
@@ -16401,6 +16527,7 @@ mod tests {
 
         let launch = backend
             .start_worker(WorkerStartRequest {
+                merge_conflict: None,
                 issue: issue.clone(),
                 workspace,
                 run,
@@ -16563,6 +16690,7 @@ mod tests {
 
         let launch = backend
             .recover_worker(WorkerStartRequest {
+                merge_conflict: None,
                 issue: issue.clone(),
                 workspace,
                 run,
@@ -16654,20 +16782,27 @@ mod tests {
     }
 
     #[test]
-    fn local_server_environment_keys_cannot_override_checkout_credential_scrubbing() {
-        let env_remove = checkout_env_remove_variables(
-            BTreeSet::from(["NODE_ENV".to_owned(), "CHECKOUT_TOKEN".to_owned()]),
-            &BTreeMap::from([(
-                String::from("CHECKOUT_TOKEN"),
-                String::from("${CHECKOUT_TOKEN}"),
-            )]),
-        );
-
+    fn worker_environment_excludes_observer_and_checkout_credentials() {
+        let env_remove = checkout_env_remove_variables(BTreeSet::from([
+            "GH_TEAM".to_owned(),
+            "CHECKOUT_TOKEN".to_owned(),
+        ]));
+        let mut command = Command::new("worker");
+        scrub_checkout_credentials(&mut command, &env_remove);
+        for variable in &env_remove {
+            assert!(
+                command
+                    .as_std()
+                    .get_envs()
+                    .any(|(k, v)| k == variable.as_str() && v.is_none())
+            );
+        }
         assert_eq!(
             env_remove,
             BTreeSet::from([
                 "GITHUB_TOKEN".to_owned(),
-                "NODE_ENV".to_owned(),
+                "GH_TOKEN".to_owned(),
+                "GH_TEAM".to_owned(),
                 "CHECKOUT_TOKEN".to_owned(),
             ])
         );
@@ -16870,6 +17005,7 @@ mod tests {
 
         let error = backend
             .start_worker(WorkerStartRequest {
+                merge_conflict: None,
                 issue,
                 workspace,
                 run,
@@ -18995,7 +19131,7 @@ Run the scheduler.
         server.abort();
     }
 
-    fn sample_workflow(base_dir: &Path, workspace_root: &Path) -> ResolvedWorkflow {
+    pub(super) fn sample_workflow(base_dir: &Path, workspace_root: &Path) -> ResolvedWorkflow {
         sample_workflow_with_prompt(
             base_dir,
             workspace_root,
@@ -19018,7 +19154,7 @@ Run the scheduler.
             .expect("workflow should resolve")
     }
 
-    fn sample_issue() -> NormalizedIssue {
+    pub(super) fn sample_issue() -> NormalizedIssue {
         NormalizedIssue {
             id: IssueId::new("issue-1").expect("issue id should be valid"),
             identifier: IssueIdentifier::new("COE-284").expect("issue identifier should be valid"),
@@ -19704,6 +19840,7 @@ exit 64
         let issue = sample_issue();
         let workspace = sample_workspace(root);
         WorkerStartRequest {
+            merge_conflict: None,
             run: RunAttempt::new(
                 WorkerId::new(format!("acp-worker-{ordinal}")).expect("worker"),
                 issue.id.clone(),

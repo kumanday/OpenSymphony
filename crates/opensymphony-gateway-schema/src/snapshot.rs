@@ -9,6 +9,8 @@ use super::{cursor::PageCursor, version::SchemaVersion};
 /// orchestrator internals (e.g. raw `IssueExecution`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DashboardSnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_observations: Vec<crate::opensymphony_domain::ProviderObservation>,
     pub schema_version: SchemaVersion,
     pub generated_at: DateTime<Utc>,
     pub sequence: u64,

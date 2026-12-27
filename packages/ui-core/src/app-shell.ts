@@ -416,6 +416,7 @@ export function renderOpenSymphonyApp(
 const WAIT_LABELS: Record<IssueWait["reason"], string> = {
   human: "Waiting for human feedback",
   checks: "Waiting for checks",
+  merge: "Ready and awaiting merge",
   review: "Waiting for review",
   external_dependency: "Waiting for an external dependency",
   scheduled_time: "Waiting for a scheduled time",
@@ -3295,8 +3296,12 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
         <span><strong>${formatNumber(totalTokens)}</strong> tokens</span>
       `
       : `<span>status loading</span>`;
+    const degraded = snapshot?.provider_observations?.find((provider) => provider.status !== "healthy");
+    const warning = degraded
+      ? `<li role="alert" class="os-provider-warning">GitHub ${escapeHtml(degraded.status.replaceAll("_", " "))} · ${degraded.parked_tasks} parked</li>`
+      : "";
     const events = statusEvents(snapshot)
-      .slice(0, 2)
+      .slice(0, degraded ? 1 : 2)
       .map((event) => `
         <li>
           <time datetime="${escapeAttr(event.happened_at)}">${escapeHtml(formatEventTime(event.happened_at))}</time>
@@ -3333,7 +3338,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
           <button type="button" class="os-icon-button os-glyph-button" data-toggle-settings="connection" aria-expanded="${this.state.profilePanelExpanded ? "true" : "false"}" aria-label="Connection settings" title="Connection settings">${connectionIconSvg()}</button>
         </div>
         <div class="os-event-mini" data-testid="event-log-mini">
-          <ol>${events || `<li>No recent events</li>`}</ol>
+          <ol>${warning}${events || (warning ? "" : `<li>No recent events</li>`)}</ol>
           <button type="button" class="os-icon-button" data-open-event-log aria-haspopup="dialog">Log</button>
         </div>
         <div class="os-strip-model">
@@ -3370,6 +3375,17 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
       return "";
     }
     const events = statusEvents(this.state.snapshot);
+    const time = (value: number | null) => value == null ? "—" : new Date(value).toLocaleString();
+    const providers = (this.state.snapshot?.provider_observations ?? []).map((p) => {
+      const auth = p.authenticated === null ? "unverified" : p.authenticated ? "authenticated" : "unauthenticated";
+      return `<section class="os-provider-report" data-testid="provider-observation">
+        <strong>${escapeHtml(p.repository)} · ${escapeHtml(p.status.replaceAll("_", " "))}</strong>
+        <div>${escapeHtml(p.credential_source)} · ${auth} · ${p.parked_tasks} parked</div>
+        <div>API remaining ${p.remaining ?? "—"} / ${p.limit ?? "—"} · Reset ${time(p.reset_at)}</div>
+        <div>Last success ${time(p.last_success_at)} · Next attempt ${time(p.next_attempt_at)}</div>
+        ${p.last_error ? `<div>Last error · ${escapeHtml(p.last_error.replaceAll("_", " "))}</div>` : ""}
+      </section>`;
+    }).join("");
     const items = events.map((event) => `
       <li>
         <time datetime="${escapeAttr(event.happened_at)}">${escapeHtml(formatEventTime(event.happened_at))}</time>
@@ -3390,6 +3406,7 @@ class OpenSymphonyApp implements OpenSymphonyAppHandle {
               <span aria-hidden="true">x</span>
             </button>
           </div>
+          ${providers}
           <ol class="os-events os-events-full" data-testid="event-log-modal">${items || `<li>No recent events</li>`}</ol>
         </section>
       </div>
@@ -7470,6 +7487,9 @@ function appShellStyles(): string {
     .os-strip-metrics span { white-space: nowrap; }
     .os-strip-metrics strong { color: #17202a; }
     .os-strip-connection > span, .os-strip-model > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .os-provider-warning { color: #a33d12; font-weight: 650; }
+    .os-provider-report { border-inline-start: 3px solid #8092a6; padding: 4px 10px; margin: 8px 0; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+    @media (prefers-color-scheme: dark) { .os-provider-warning { color: #ffb790; } }
     .os-event-mini ol { min-width: 0; display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
     .os-event-mini li { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .os-event-mini time { color: #667788; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; margin-right: 4px; }

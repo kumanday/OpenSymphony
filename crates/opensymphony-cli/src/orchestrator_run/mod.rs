@@ -38,7 +38,7 @@ use crate::opensymphony_orchestrator::{
     IssueStateCategory, OperatorResponseDelivery, OrchestratorSnapshot, Scheduler, SchedulerConfig,
     SchedulerError, TrackerBackend, WorkerBackend, WorkspaceBackend,
 };
-use crate::opensymphony_workspace::{WorkspaceError, checkout_credential_environment_variables};
+use crate::opensymphony_workspace::WorkspaceError;
 use chrono::{DateTime, Utc};
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -1128,6 +1128,7 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
     if runtime.repository_checkouts.is_none() && runtime.repository_routing.is_none() {
         tracker.discover_legacy_watch(&runtime.target_repo).await;
     }
+    tracker.preflight_github().await;
     let legacy_repository = runtime.repository_routing.as_ref().and_then(|routing| {
         routing
             .legacy_repository
@@ -1150,7 +1151,8 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
                 crate::opensymphony_domain::RepositoryRoutingMode::LegacySingle
             )
         }))
-        .with_repository_checkouts(runtime.repository_checkouts.clone().unwrap_or_default()),
+        .with_repository_checkouts(runtime.repository_checkouts.clone().unwrap_or_default())
+        .with_blocked_environment(backends::runtime_checkout_credential_envs(&runtime)),
     );
     workspace_manager
         .recover_abandoned_staging_checkouts()
@@ -1289,13 +1291,7 @@ async fn run_orchestrator(args: RunArgs) -> Result<(), RunCommandError> {
     .with_openhands_conversation_store(runtime.openhands_conversation_store.clone())
     .with_acp_host(acp_host)
     .with_integration_instructions(runtime.integration_instructions.clone())
-    .with_checkout_credential_envs(
-        runtime
-            .repository_checkouts
-            .as_ref()
-            .map(checkout_credential_environment_variables)
-            .unwrap_or_default(),
-    );
+    .with_checkout_credential_envs(backends::runtime_checkout_credential_envs(&runtime));
     let operator_update_notify = worker.operator_update_notify();
     let mut scheduler_config = SchedulerConfig::from_workflow(&runtime.workflow)?;
     scheduler_config.max_retry_attempts = runtime.retry_max_attempts;

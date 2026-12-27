@@ -164,7 +164,16 @@ fn resolve_tracker<E: Environment>(
     }
     let api_key = resolve_tracker_api_key(tracker, env)?;
 
+    let github_credential_env = tracker
+        .github_credential_env
+        .clone()
+        .or_else(|| env.get("OPENSYMPHONY_GITHUB_TOKEN_ENV"));
+    if let Some(name) = &github_credential_env {
+        validate_env_name(name, "tracker.github_credential_env")?;
+    }
     Ok(TrackerConfig {
+        github_credential_env,
+        github_target_branch: normalize_optional_literal(&tracker.github_target_branch),
         kind,
         endpoint,
         api_key,

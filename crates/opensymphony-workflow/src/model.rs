@@ -81,6 +81,8 @@ pub struct WorkflowFrontMatter {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TrackerFrontMatter {
+    pub github_credential_env: Option<String>,
+    pub github_target_branch: Option<String>,
     pub kind: Option<String>,
     pub endpoint: Option<String>,
     pub api_key: Option<String>,
@@ -303,6 +305,8 @@ pub enum TrackerKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackerConfig {
+    pub github_credential_env: Option<String>,
+    pub github_target_branch: Option<String>,
     pub kind: TrackerKind,
     pub endpoint: String,
     pub api_key: String,
